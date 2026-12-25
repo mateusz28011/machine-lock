@@ -494,7 +494,7 @@ fn list(value: &Value) -> Option<Vec<String>> {
             texts.collect()
         }
         (_, Some("")) => Some(Vec::new()),
-        (_, Some(text)) => Some(text.split(',').map(str::to_owned).collect()),
+        (_, Some(text)) => Some(text.split(',').map(|part| part.trim().to_owned()).collect()),
         _ => None,
     }
 }
@@ -620,6 +620,9 @@ mod tests {
             assert_eq!(row(&settings, name), expected, "{name}");
         }
         assert_eq!(settings.unknown, ["later.thing", "answer.colour"]);
+        // As `set` writes it, which people give a list with commas.
+        let settings = Settings::parse("rules.wrappers = \"env, my-timer on\"", LAPTOP).unwrap();
+        assert_eq!(settings.wrappers, ["env", "my-timer on"]);
     }
 
     #[test]

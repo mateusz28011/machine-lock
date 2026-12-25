@@ -138,6 +138,9 @@ fn a_job_of_another_session_stays_theirs_without_its_supervisor() {
     let (answer, errors) = cancel(&place, 1);
     assert_eq!(answer.status, Some(2), "{errors}");
     assert!(errors.contains("it belongs to another session"), "{errors}");
+    // The same for a command that has closed everything it was given, and so has lost its place.
+    fs::remove_file(place.requests().join("1.lease")).unwrap();
+    assert_eq!(cancel(&place, 1).0.status, Some(2));
     assert!(!is_gone(command));
     let answer = place.answer(&["cancel", "--force", "1"]);
     answer.expect(0, "interrupted");
