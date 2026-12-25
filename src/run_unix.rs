@@ -304,8 +304,32 @@ fn why_nothing_was_told(pid: u32) -> io::Error {
 /// system refuses to tell.
 #[cfg(target_os = "macos")]
 pub fn process(pid: u32) -> io::Result<Relative> {
-    // `struct kinfo_proc`, which the libc crate does not have. `libproc` would refuse to tell about
-    // another user's process, such as the `login` between a terminal and its shell.
+    // Every waiting job asks this all the time. The other way goes through all processes there are.
+    let mut data: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = size_of_val(&data) as i32;
+    let read = unsafe {
+        let data = (&raw mut data).cast();
+        libc::proc_pidinfo(pid as i32, libc::PROC_PIDTBSDINFO, 0, data, size)
+    };
+    if read != size {
+        return process_of_anybody(pid);
+    }
+    let name = data.pbi_name.iter().map(|byte| *byte as u8);
+    let name: Vec<u8> = name.take_while(|byte| *byte != 0).collect();
+    Ok(Relative {
+        process: Process {
+            pid,
+            start: data.pbi_start_tvsec * 1_000_000 + data.pbi_start_tvusec,
+        },
+        parent: data.pbi_ppid,
+        names: vec![String::from_utf8_lossy(&name).into_owned()],
+    })
+}
+
+/// The same, also for another user's process, such as the `login` between a terminal and its shell.
+#[cfg(target_os = "macos")]
+fn process_of_anybody(pid: u32) -> io::Result<Relative> {
+    // `struct kinfo_proc`, which the libc crate does not have.
     const SIZE: usize = 648;
     const STATE: usize = 36;
     const PID: usize = 40;
@@ -403,6 +427,17 @@ mod tests {
         assert_eq!((found.parent, found.names), (7, vec!["a) b (c".to_owned()]));
         assert!(from_stat(42, &text.replace(" S ", " Z ")).is_none());
         assert!(from_stat(42, "").is_none());
+    }
+
+    /// The one may write down whose job it is, and the other look for it later.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn both_ways_say_the_same_about_a_process() {
+        let (own, same) = (std::process::id(), process_of_anybody(std::process::id()));
+        let (own, same) = (process(own).unwrap(), same.unwrap());
+        assert_eq!((own.process, own.parent), (same.process, same.parent));
+        // This way cuts a long name later.
+        assert!(own.names[0].starts_with(&same.names[0]), "{:?}", own.names);
     }
 
     #[test]
