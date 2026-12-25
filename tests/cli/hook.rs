@@ -134,7 +134,7 @@ fn each_program_gets_an_answer_that_it_understands() {
         assert_eq!(place.hook(&event(light, &place.root)), "", "{light}");
         assert_eq!(
             parse(&place.hook(&antigravity_event(light, &place.root))),
-            json!({"decision": "allow"}),
+            json!({}),
             "{light}"
         );
     }
@@ -167,7 +167,7 @@ fn an_event_that_is_not_understood_passes() {
     }
     for call in [json!({}), json!(1), json!({"args": {"Path": "/x"}})] {
         let answer = place.hook(&json!({"toolCall": call}));
-        assert_eq!(parse(&answer), json!({"decision": "allow"}), "{call}");
+        assert_eq!(parse(&answer), json!({}), "{call}");
     }
 }
 
@@ -278,11 +278,11 @@ fn line(file: &str, group: &str, tool: &str, field: &str) -> String {
     hook["hooks"][0][field].as_str().expect(field).to_owned()
 }
 
-/// What a shell answers that runs a line of the plugin. Only with `has_tool` there is a `machine-lock` in
+/// A command that runs a line of the plugin in `folder`. Only with `has_tool` there is a `machine-lock` in
 /// its `PATH`.
-fn run_line(place: &Place, shell: &[&str], line: &str, has_tool: bool, event: &Value) -> String {
+fn run_line(place: &Place, shell: &[&str], line: &str, folder: &Path, has_tool: bool) -> Command {
     let mut command = place.neutral(shell[0]);
-    command.args(&shell[1..]).current_dir(repository());
+    command.args(&shell[1..]).current_dir(folder);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::raw_arg(&mut command, line);
     #[cfg(unix)]
@@ -292,29 +292,47 @@ fn run_line(place: &Place, shell: &[&str], line: &str, has_tool: bool, event: &V
     command.env("CLAUDE_PLUGIN_ROOT", repository());
     command.env("MACHINE_LOCK_DIR", &place.pool);
     if has_tool {
-        command = place.with_tool_in_path(command);
-    } else if cfg!(unix) {
-        command.env("PATH", "/usr/bin:/bin");
+        return place.with_tool_in_path(command);
     }
-    answer(command, &event.to_string())
+    #[cfg(unix)]
+    command.env("PATH", "/usr/bin:/bin");
+    // Cargo puts the folder of the program under test into the `PATH` of its tests there.
+    #[cfg(windows)]
+    command.env("PATH", system_folders());
+    command
+}
+
+#[cfg(windows)]
+fn system_folders() -> String {
+    let system = std::env::var("SystemRoot").unwrap() + "\\System32";
+    format!("{system};{system}\\WindowsPowerShell\\v1.0")
 }
 
 #[cfg(unix)]
 #[test]
 fn the_plugin_asks_the_program_and_lets_everything_pass_without_it() {
+    use std::os::unix::fs::PermissionsExt;
+
     let place = Place::new();
     place.rule("", "\"cargo test\" = \"--exclusive\"");
-    let event = event("cargo test --all", &place.root);
-    let its_event = antigravity_event("cargo test --all", &place.root);
+    let event = event("cargo test --all", &place.root).to_string();
+    let its_event = antigravity_event("cargo test --all", &place.root).to_string();
     let line_of_both = line("hooks/hooks.json", "hooks", "Bash", "command");
     let its_line = line("hooks.json", "machine-lock", "run_command", "command");
     let sh = ["/bin/sh", "-c"];
-    let answer_to_both = |has_tool| run_line(&place, &sh, &line_of_both, has_tool, &event);
+    // A program that comes with a repository must not run because an agent works there.
+    let planted = place.root.join("machine-lock");
+    fs::write(&planted, "#!/bin/sh\necho planted\n").unwrap();
+    fs::set_permissions(&planted, fs::Permissions::from_mode(0o755)).unwrap();
+    let answer_to_both = |has_tool| {
+        let command = run_line(&place, &sh, &line_of_both, &place.root, has_tool);
+        answer(command, &event)
+    };
 
     assert_eq!(parse(&answer_to_both(true)), denied(REASON));
-    let answer = run_line(&place, &sh, &its_line, true, &its_event);
+    let command = run_line(&place, &sh, &its_line, repository(), true);
     assert_eq!(
-        parse(&answer),
+        parse(&answer(command, &its_event)),
         json!({"decision": "deny", "reason": REASON})
     );
     assert_eq!(answer_to_both(false), "");
@@ -330,20 +348,19 @@ fn the_plugin_asks_the_program_and_lets_everything_pass_without_it() {
 }
 
 /// Its line says on stderr that there is no `machine-lock`, which Antigravity only writes to its log.
-#[cfg(unix)]
 #[test]
 fn antigravity_gets_an_answer_without_the_program_too() {
     let place = Place::new();
-    let mut command = place.neutral("/bin/sh");
     let line = line("hooks.json", "machine-lock", "run_command", "command");
-    command.args(["-c", &line]).current_dir(repository());
-    command
-        .env("HOME", &place.root)
-        .env("PATH", "/usr/bin:/bin");
+    let shell = match cfg!(windows) {
+        true => ["cmd.exe", "/C"],
+        false => ["/bin/sh", "-c"],
+    };
+    let mut command = run_line(&place, &shell, &line, repository(), false);
     let output = command.stdin(Stdio::null()).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let answer = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(parse(&answer), json!({"decision": "allow"}));
+    assert_eq!(parse(&answer), json!({}));
 }
 
 #[cfg(windows)]
@@ -351,7 +368,10 @@ fn antigravity_gets_an_answer_without_the_program_too() {
 fn the_plugin_asks_the_program_and_lets_everything_pass_without_it() {
     let place = Place::new();
     place.rule("", "\"cargo test\" = \"--exclusive\"");
-    let event = event("cargo test --all", &place.root);
+    let mut event = event("cargo test --all", &place.root);
+    event["tool_name"] = json!("PowerShell");
+    let event = event.to_string();
+    let its_event = antigravity_event("cargo test --all", &place.root).to_string();
     let cmd = ["cmd.exe", "/D", "/C"];
     let powershell = [
         "powershell.exe",
@@ -359,18 +379,36 @@ fn the_plugin_asks_the_program_and_lets_everything_pass_without_it() {
         "-NonInteractive",
         "-Command",
     ];
+    // Codex puts its line into quotes.
     let of_codex = line("hooks/hooks.json", "hooks", "Bash", "commandWindows");
+    let of_codex = format!("\"{of_codex}\"");
     let of_claude = line("hooks/hooks.json", "hooks", "PowerShell", "command");
-    for (shell, line) in [(&cmd[..], of_codex), (&powershell[..], of_claude)] {
-        let answer = run_line(&place, shell, &line, true, &event);
-        assert_eq!(parse(&answer), denied(REASON), "{line}");
-        assert_eq!(run_line(&place, shell, &line, false, &event), "", "{line}");
-    }
-    let its_event = antigravity_event("cargo test --all", &place.root);
     let its_line = line("hooks.json", "machine-lock", "run_command", "command");
-    let answer = run_line(&place, &cmd, &its_line, true, &its_event);
+    // A program that comes with a repository must not run because an agent works there.
+    fs::write(place.root.join("machine-lock.cmd"), "@echo planted\r\n").unwrap();
+    let lines = [(&cmd[..], &of_codex), (&powershell[..], &of_claude)];
+    let answer_to = |(shell, line): (&[&str], &String), has_tool| {
+        let command = run_line(&place, shell, line, &place.root, has_tool);
+        answer(command, &event)
+    };
+    for line in lines {
+        assert_eq!(parse(&answer_to(line, true)), denied(REASON), "{line:?}");
+        assert_eq!(answer_to(line, false), "", "{line:?}");
+    }
+    let command = run_line(&place, &cmd, &its_line, &place.root, true);
     assert_eq!(
-        parse(&answer),
+        parse(&answer(command, &its_event)),
         json!({"decision": "deny", "reason": REASON})
     );
+
+    // Where the installer puts it, a desktop app may not find it in its `PATH`.
+    let folder = place.root.join("a home\\Programs\\machine-lock");
+    fs::create_dir_all(&folder).unwrap();
+    fs::copy(place.program(), folder.join("machine-lock.exe")).unwrap();
+    let program = folder.join("machine-lock.exe").display().to_string();
+    let call = format!("`& \"{}\" run", program.replace('\\', "/"));
+    let reason = REASON.replace("`machine-lock run", &call);
+    for line in lines {
+        assert_eq!(parse(&answer_to(line, false)), denied(&reason), "{line:?}");
+    }
 }

@@ -8,8 +8,8 @@ for program in machine-lock "$HOME/.local/bin/machine-lock" \
         exit 0
     fi
 done
-# Antigravity takes no silence for an answer.
+# Antigravity takes no silence for an answer. This one leaves everything to its own rules.
 if [ "$1" = antigravity ]; then
-    echo '{"decision":"allow"}'
+    echo '{}'
 fi
 exit 0

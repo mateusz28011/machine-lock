@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "machine-lock hook || sh hooks/pre-tool-use.sh antigravity",
+            "command": "set NoDefaultCurrentDirectoryInExePath=1 && machine-lock hook || sh hooks/pre-tool-use.sh antigravity || echo {}",
             "timeout": 10
           }
         ]
