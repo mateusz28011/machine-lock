@@ -10,8 +10,9 @@ use serde_json::{Value, json};
 use crate::support::Place;
 
 const REASON: &str = "`cargo test` goes through the queue that all agents on this machine share. Call \
-    `machine-lock run cargo test --all` instead, in the background if you can: it answers with a short \
-    result when the job has ended, so leave out `| tail` and `> file`.";
+    `machine-lock run cargo test --all` instead, in the background if you can. `run` prints a short result \
+    when its job has ended, so `| tail` is not needed. If a file or another program needs the whole \
+    output, leave out `run`.";
 
 /// What Claude Code tells before a command. Codex tells the same and more.
 pub fn event(command: &str, folder: &Path) -> Value {
@@ -101,18 +102,24 @@ fn each_program_gets_an_answer_that_it_understands() {
     let place = Place::new();
     place.rule("", "\"cargo test\" = \"--use cores=4\"");
     let heavy = "cd . && cargo test --all 2>&1 | tail -5";
+    let call = "cd . && machine-lock run cargo test --all 2>&1 | tail -5";
+    let reason = REASON.replace("machine-lock run cargo test --all", call);
     let of_claude = event(heavy, &place.root);
     let mut of_codex = event(heavy, &place.root);
     of_codex["turn_id"] = json!("2");
     of_codex["model"] = json!("some-model");
     let mut of_powershell = event("cargo test --all", &place.root);
     of_powershell["tool_name"] = json!("PowerShell");
-    for event in [of_claude, of_codex, of_powershell] {
-        assert_eq!(parse(&place.hook(&event)), denied(REASON), "{event}");
+    for (event, reason) in [
+        (of_claude, reason.as_str()),
+        (of_codex, &reason),
+        (of_powershell, REASON),
+    ] {
+        assert_eq!(parse(&place.hook(&event)), denied(reason), "{event}");
     }
     assert_eq!(
         parse(&place.hook(&antigravity_event(heavy, &place.root))),
-        json!({"decision": "deny", "reason": REASON})
+        json!({"decision": "deny", "reason": reason})
     );
     // No answer leaves the decision to the program. Only Antigravity wants one in any case.
     for light in [
@@ -222,7 +229,7 @@ fn what_only_starts_another_program_is_a_setting() {
     assert_eq!(place.hook(&command), "");
     place.set("rules.wrappers", "[\"my-timer\"]");
     let answer = place.hook(&command);
-    let call = "`my-timer -v machine-lock run make`";
+    let call = "`machine-lock run my-timer -v make`";
     assert!(answer.contains(call), "{answer}");
 }
 

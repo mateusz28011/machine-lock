@@ -304,10 +304,17 @@ says the same for all projects:
 shell command, once [the plugin](../README.md#tell-your-agents) is installed. It reads what they tell on
 stdin, and refuses a command that has a rule and does not go through the queue. The agent then reads:
 
-    `cargo test` goes through the queue that all agents on this machine share. Call `machine-lock run cargo test --all` instead, in the background if you can: it answers with a short result when the job has ended, so leave out `| tail` and `> file`.
+    `cargo test` goes through the queue that all agents on this machine share. Call `cd api && machine-lock run cargo test --all | tail` instead, in the background if you can. `run` prints a short result when its job has ended, so `| tail` is not needed. If a file or another program needs the whole output, leave out `run`.
 
 - **Refused** is a command that [has a rule](#rules-for-commands), wherever a shell would start it: after `&&`
   or `|`, in `$(...)`, in `if` and in loops.
+- **The call to make instead** is the text of the agent with `machine-lock run` in it. If that text is longer
+  than 200 characters, the reason only names the commands in front of which it belongs.
+- **What only starts the command** becomes part of the job: `machine-lock run timeout 600 cargo test` stops the
+  job after ten minutes, while a `timeout` in front of `machine-lock run` would only stop the waiting. Behind
+  `xargs`, `time`, `exec` and `command` it goes in front of the command itself.
+- **Without `run`** it is where the output or the input counts: in `$(...)`, backticks and `<(...)`, and for a
+  command that reads from `|` or `<`.
 - **What passes:** everything without a rule, a rule that asks for nothing (`--use none`), and words that
   are only text, such as `git commit -m "cargo test"` or the lines of a heredoc.
 - **To run one beside the queue** all the same, put `MACHINE_LOCK=off` in front of it.
