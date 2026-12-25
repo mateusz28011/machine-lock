@@ -94,7 +94,7 @@ On Unix, a command killed by a signal ends `machine-lock` by the same signal.
 | `CI` | When it is set, and not to `0` or `false`, the limit is 45 minutes unless you give another. Otherwise there is none. |
 | `MACHINE_LOCK_REQUESTER` | The id of a process to watch as well as the parent. When either ends, the waiting command leaves the queue. |
 
-The command gets these. With `MACHINE_LOCK=off` it gets only `MACHINE_LOCK_JOBS`.
+`machine-lock` sets these for the command. With `MACHINE_LOCK=off` it sets only `MACHINE_LOCK_JOBS`.
 
 | Variable | Meaning |
 |---|---|
@@ -109,9 +109,10 @@ The lock file is `machine.lock` in a directory of the user, with mode 0700 on ma
 - Windows: `%LOCALAPPDATA%\machine-lock`
 
 So by default each user has a lock of their own. To share one between users, set `MACHINE_LOCK_FILE`
-to a path that all of them can reach. The files that `machine-lock` creates can be written by
-everyone who can reach the directory. Do not delete them while a command holds the lock or waits for
-it: the next command would create new ones and run beside it.
+to a path that all of them can reach. On macOS and Linux everyone who can reach the directory can
+write to the files that `machine-lock` creates; on Windows the directory's permissions decide. Do not
+delete the files while a command holds the lock or waits for it: the next command would create new
+ones and run beside it.
 
 ## When things end early
 
@@ -127,8 +128,8 @@ it up. The busy line of a waiting command says that the pid is no longer running
 command and what it started are ended together with `machine-lock`; they may run a moment longer than
 the lock is held.
 
-**`kill -9` of a waiting command.** Its place in the queue expires: the next command that looks at the
-queue more than 10 seconds later removes it.
+**`kill -9` of a waiting command.** Its place in the queue expires after 10 seconds, and the next
+command that wants the lock removes it.
 
 **The terminal or script that asked is gone.** A waiting command leaves the queue instead of running
 later for nobody. This looks at the process that started `machine-lock` itself, so do not start it in

@@ -75,7 +75,8 @@ fn description_file(file: &Path) -> PathBuf {
 }
 
 /// Opens a file of the lock. The directory may be shared with other users, so a link to another file
-/// is refused, and so is anything that is not a regular file.
+/// is refused, and so is anything that is not a regular file. A second name (a hard link) could be a
+/// trap: writing to the lock file would empty somebody's other file.
 fn open(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
     let mut tries = 0;
     let file = loop {
@@ -88,7 +89,7 @@ fn open(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
             result => break result?,
         }
     };
-    if !system::is_plain_file(&file.metadata()?) {
+    if !file.metadata()?.is_file() || system::names(&file)? > 1 {
         return Err(io::Error::other(
             "not a regular file, or one with two names",
         ));

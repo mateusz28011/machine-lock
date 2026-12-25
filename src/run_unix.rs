@@ -4,7 +4,7 @@
 //! so a server that it left behind holds nothing. If the tool is killed instead, the inherited files
 //! keep the lock until the command is gone.
 
-use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io;
 use std::mem::zeroed;
 use std::os::fd::AsRawFd;
@@ -150,9 +150,9 @@ pub fn without_following_links(options: &mut OpenOptions) -> &mut OpenOptions {
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
 }
 
-/// A second name could be a trap: writing to the lock file would empty somebody's other file.
-pub fn is_plain_file(data: &Metadata) -> bool {
-    data.is_file() && data.nlink() <= 1
+/// How many names (hard links) the file has.
+pub fn names(file: &File) -> io::Result<u64> {
+    Ok(file.metadata()?.nlink())
 }
 
 /// Works on the open file, because another user could put a link in the place of its path.
@@ -201,7 +201,11 @@ pub fn default_directory() -> Option<PathBuf> {
 
 pub fn create_private_directory(path: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)?;
-    // The directory is this tool's own, and one that was there already may be open to others.
+    // The directory is this tool's own, and one that was there already may be open to others. If the
+    // user put a link in its place, the mode of the directory behind it is theirs to choose.
+    if fs::symlink_metadata(path)?.is_symlink() {
+        return Ok(());
+    }
     fs::set_permissions(path, Permissions::from_mode(0o700))
 }
 

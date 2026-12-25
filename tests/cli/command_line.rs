@@ -161,11 +161,43 @@ fn a_link_to_another_file_is_no_lock_file() {
     fs::write(&target, "precious").unwrap();
     std::os::unix::fs::symlink(&target, &place.lock).unwrap();
     place.start(&[], "go", "never").exit_with(2);
-    fs::remove_file(&place.lock).unwrap();
+    assert!(!place.has("never", "started"));
+    assert_eq!(fs::read_to_string(&target).unwrap(), "precious");
+}
+
+#[test]
+fn a_file_with_a_second_name_is_no_lock_file() {
+    let place = Place::new();
+    let target = place.root.join("target");
+    fs::write(&target, "precious").unwrap();
     fs::hard_link(&target, &place.lock).unwrap();
     place.start(&[], "go", "never").exit_with(2);
     assert!(!place.has("never", "started"));
     assert_eq!(fs::read_to_string(&target).unwrap(), "precious");
+}
+
+/// The user who put a link there chose the other directory and its mode.
+#[cfg(unix)]
+#[test]
+fn a_default_directory_behind_a_link_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let place = Place::new();
+    let shared = place.root.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+    for parent in ["Library/Application Support", ".local/state"] {
+        let parent = place.root.join(parent);
+        fs::create_dir_all(&parent).unwrap();
+        std::os::unix::fs::symlink(&shared, parent.join("machine-lock")).unwrap();
+    }
+    let mut command = place.tool();
+    command.env_remove("MACHINE_LOCK_FILE");
+    command.env_remove("XDG_STATE_HOME");
+    command.env("HOME", &place.root);
+    command.args(place.helper("go", "linked"));
+    Job::new(command).succeed();
+    assert!(shared.join("machine.lock").is_file());
+    assert_eq!(mode(&shared), 0o755);
 }
 
 #[cfg(unix)]

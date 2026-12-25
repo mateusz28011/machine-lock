@@ -5,7 +5,7 @@
 //! starts is in the job too, so a killed tool leaves no command running without the lock.
 
 use std::ffi::{OsStr, c_void};
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::windows::fs::OpenOptionsExt;
@@ -16,6 +16,9 @@ use std::ptr::null;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+};
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -152,12 +155,18 @@ impl Supervisor {
             .map_err(|error| format!("cannot set up the job for the command: {error}"))?;
         // If this fails, Ctrl-C ends the tool at once, and the job ends the command.
         unsafe { SetConsoleCtrlHandler(Some(on_console_event), 1) };
-        let requester = requester.map(|pid| open_process(pid as u32));
-        let gone = Some(ERROR_INVALID_PARAMETER as i32);
-        let requester_was_gone =
-            matches!(&requester, Some(Err(error)) if error.raw_os_error() == gone);
-        let requester = requester.and_then(Result::ok);
-        let watched = open_parent().into_iter().chain(requester).collect();
+        let mut watched: Vec<_> = open_parent().into_iter().collect();
+        let mut requester_was_gone = false;
+        if let Some(pid) = requester {
+            match open_process(pid as u32) {
+                Ok(process) => watched.push(process),
+                // Windows says this when there is no such process.
+                Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
+                    requester_was_gone = true;
+                }
+                Err(error) => return Err(format!("cannot watch process {pid}: {error}")),
+            }
+        }
         Ok(Supervisor {
             job,
             watched,
@@ -255,8 +264,11 @@ pub fn without_following_links(options: &mut OpenOptions) -> &mut OpenOptions {
     options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
 }
 
-pub fn is_plain_file(data: &Metadata) -> bool {
-    data.is_file()
+/// How many names (hard links) the file has.
+pub fn names(file: &File) -> io::Result<u64> {
+    let mut data: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    succeeded(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut data) })?;
+    Ok(data.nNumberOfLinks.into())
 }
 
 /// Files here take their permissions from the directory.
