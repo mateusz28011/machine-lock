@@ -25,36 +25,24 @@ On Windows:
 
     powershell -c "irm https://github.com/mateusz28011/machine-lock/releases/latest/download/install.ps1 | iex"
 
-Then once, for the agents:
+Then once, for Claude Code, Codex and Antigravity, whichever of them you have:
 
     machine-lock setup
 
-It gives Claude Code, Codex and Antigravity, whichever you have, a plugin that teaches them to use the queue.
-`machine-lock update` gets the newest version of the program and of these plugins.
+`machine-lock update` gets the newest version, for them too.
 
 The installer needs no rights of an administrator, and compares the checksum. To choose the folder, or to
 build it yourself, see [the reference](docs/reference.md#install-update-and-remove).
 
 ## Tell your agents
 
-This repository is also a plugin for them. Its [skill](skills/machine-lock/SKILL.md) teaches an agent when
-to use the queue, how to get its answers, and how to tune it. Its hook refuses a heavy command that the
-agent starts without `machine-lock`, and tells it what to call instead. Heavy is what has a
-[rule](#say-what-a-command-needs), and everything else passes. [More about the hook](docs/reference.md#the-hook)
+`machine-lock setup` gives them a plugin with two parts:
 
-For Claude Code:
-
-    claude plugin marketplace add mateusz28011/machine-lock
-    claude plugin install machine-lock@machine-lock
-
-For Codex, which asks at its next start whether you trust the hook, and does not run it before that:
-
-    codex plugin marketplace add mateusz28011/machine-lock
-    codex plugin add machine-lock@machine-lock
-
-For Antigravity:
-
-    agy plugin install https://github.com/mateusz28011/machine-lock
+- A [skill](skills/machine-lock/SKILL.md) teaches an agent when to use the queue, how to get its answers, and
+  how to tune it.
+- A [hook](docs/reference.md#the-hook) refuses a heavy command that the agent starts without `machine-lock`, and
+  tells it what to call instead. Heavy is what has a [rule](#say-what-a-command-needs); everything else passes.
+  Codex asks once, at its next start, whether you trust the hook, and does not run it before that.
 
 For other agents there is the skill alone:
 
@@ -136,9 +124,9 @@ starts the command, as in `CI=true cargo bench`, `timeout 900 cargo bench` or `s
 A script has its rule by its path in the repository, however you call it.
 [How rules are compared](docs/reference.md#rules-for-commands)
 
-A command that nobody says anything about asks for one slot. One that asks for `cores=6` takes six cores and no slot; for both, write
-`--use cores=6,slots=1`. A script that puts `machine-lock` in front of its own parts asks for nothing itself:
-`"scripts/verify" = "--use none"`.
+A command that nobody says anything about asks for one slot. One that asks for `cores=6` takes six cores and
+no slot; for both, write `--use cores=6,slots=1`. A script that puts `machine-lock` in front of its own
+parts asks for nothing itself: `"scripts/verify" = "--use none"`.
 
 These are budgets: `machine-lock` adds them up, and does not measure or limit what a command really takes.
 
@@ -151,11 +139,11 @@ These are budgets: `machine-lock` adds them up, and does not measure or limit wh
     machine-lock set queue.max_passed 20          # how many may pass a command that does not fit yet
     machine-lock set slots 0                      # pause: what runs goes on, what waits keeps its place
 
-A setting holds for everybody, at once. Without any, there is one slot per six cores, and commands start
-in the order in which they came, except that up to five that fit may pass one that does not fit yet. While
-a command runs, the machine does not fall asleep. Each command finds its share of the cores in `MACHINE_LOCK_JOBS`,
-`CARGO_BUILD_JOBS` and `CMAKE_BUILD_PARALLEL_LEVEL`, so that builds side by side do not start twelve jobs
-each. [All settings](docs/reference.md#settings)
+A setting holds for everybody, at once. Without any, there is one slot per six cores, and commands start in
+the order in which they came, except that up to five that fit may pass one that does not fit yet. While a
+command runs, the machine does not fall asleep. Each command finds its share of the cores in
+`MACHINE_LOCK_JOBS`, `CARGO_BUILD_JOBS` and `CMAKE_BUILD_PARALLEL_LEVEL`, so that builds side by side do not
+start twelve jobs each. [All settings](docs/reference.md#settings)
 
 ## In the foreground
 

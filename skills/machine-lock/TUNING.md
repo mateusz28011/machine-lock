@@ -48,7 +48,8 @@ thing, such as an agent that keeps a simulator for an hour, does not hold up an 
 thing works hard, add its `cores`.
 
 Give a server its place only for as long as it is needed, and in the foreground of its job:
-`machine-lock run --answer-in 0s --use docker=3,cores=1 docker compose up`, without `-d`, so that `cancel` ends it.
+`machine-lock run --answer-in 0s --use docker=3,cores=1 docker compose up`, without `-d`, so that `cancel`
+ends it.
 
 ## 3. Then the machine
 
