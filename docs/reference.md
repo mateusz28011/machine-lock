@@ -324,6 +324,8 @@ stdin, and refuses a command that has a rule and does not go through the queue. 
 - It is never in the way. If the event, a rule or the settings cannot be read, or the text is longer than
   100 KB or has a quote or bracket that never closes, the command passes.
 - It only refuses. It never approves a command, so your own permissions stay as they are.
+- It is looked for in the `PATH` and where the installer puts it, and never in the folder in which the agent
+  works: a program there with this name does not run. For Antigravity on Windows it has to be in the `PATH`.
 - It does not look into scripts: a script that starts a heavy command needs a rule itself.
 
 ## One inside another

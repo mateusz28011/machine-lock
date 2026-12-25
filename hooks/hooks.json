@@ -7,7 +7,7 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/pre-tool-use.sh\"",
-            "commandWindows": "where /q machine-lock && machine-lock hook & exit 0",
+            "commandWindows": "set NoDefaultCurrentDirectoryInExePath=1& machine-lock hook 2>nul || \"%LOCALAPPDATA%\\Programs\\machine-lock\\machine-lock.exe\" hook 2>nul & exit 0",
             "timeout": 10,
             "statusMessage": "machine-lock: does this command belong in the queue?"
           }
@@ -19,7 +19,7 @@
           {
             "type": "command",
             "shell": "powershell",
-            "command": "if (Get-Command machine-lock -ErrorAction SilentlyContinue) { machine-lock hook }; exit 0",
+            "command": "$program = Get-Command machine-lock, $env:LOCALAPPDATA\\Programs\\machine-lock\\machine-lock.exe -ErrorAction SilentlyContinue | Select-Object -First 1; if ($program) { & $program hook }; exit 0",
             "timeout": 10,
             "statusMessage": "machine-lock: does this command belong in the queue?",
             "onFailure": "continue"

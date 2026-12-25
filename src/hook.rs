@@ -26,9 +26,9 @@ pub fn answer(event: &str) -> Option<String> {
         let folders = [&args["Cwd"], &event["cwd"], &event["workspacePaths"][0]];
         let folder = folders.into_iter().find_map(folder);
         let reason = refusal(&args["CommandLine"], Language::Sh, folder);
-        // Antigravity needs an answer. This one leaves the decision to its other hooks and settings.
+        // Antigravity needs an answer. An empty one leaves the decision to its own rules.
         let answer = reason.map_or(
-            json!({"decision": "allow"}),
+            json!({}),
             |reason| json!({"decision": "deny", "reason": reason}),
         );
         return Some(answer.to_string());
