@@ -90,6 +90,11 @@ pub fn standard_output() -> io::Result<File> {
     Ok(io::stdout().as_fd().try_clone_to_owned()?.into())
 }
 
+/// Every write goes to the end.
+pub fn create_log(path: &Path) -> io::Result<File> {
+    File::options().append(true).create_new(true).open(path)
+}
+
 /// Makes the log this process's standard output and error.
 pub fn write_to(log: &File) -> io::Result<()> {
     for stream in [1, 2] {

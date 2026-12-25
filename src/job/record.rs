@@ -260,10 +260,7 @@ impl Jobs {
     fn furnish(folder: &Path, record: Record) -> io::Result<Own> {
         let lock = File::create_new(folder.join("lock"))?;
         lock.lock()?;
-        let log = File::options()
-            .append(true)
-            .create_new(true)
-            .open(folder.join("log"))?;
+        let log = system::create_log(&folder.join("log"))?;
         let own = Own {
             folder: folder.to_owned(),
             record,
