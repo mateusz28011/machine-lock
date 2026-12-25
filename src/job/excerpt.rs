@@ -10,12 +10,17 @@ use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 const PIECE: u64 = 64 * 1024;
 /// A longer line is cut here before anybody looks at it.
 const LONGEST_LINE: usize = 8 * 1024;
+/// And here when somebody asked for the last lines as they are.
+const LONGEST_WHOLE_LINE: usize = 1024 * 1024;
+const CUT: &str = " … (cut here, after 1 MB; the whole log has the rest)";
 /// And here when it is shown in an answer.
 const SHOWN_OF_A_LINE: usize = 400;
 /// The last lines are looked for in this much of the log's end.
 const END: u64 = 256 * 1024;
 /// And the lines with errors in this much of it, which takes a third of a second.
 const SEARCHED: u64 = 32 * 1024 * 1024;
+/// And in this much of its beginning: what follows the first error can be very long.
+const BEGINNING: u64 = 8 * 1024 * 1024;
 /// So many lines may continue a line that names an error.
 const CONTINUED: usize = 3;
 /// Stands in an excerpt for the lines that are not in it.
@@ -27,6 +32,7 @@ struct Line {
     /// Where the next one begins.
     end: u64,
     text: String,
+    is_cut: bool,
     /// Whether an excerpt leaves something out in front of it.
     is_after_a_gap: bool,
 }
@@ -42,31 +48,54 @@ impl Line {
 struct Lines<R> {
     log: BufReader<R>,
     at: u64,
+    longest: usize,
+    /// A part of the log to leave out, from the first line that begins in it.
+    without: Option<(u64, u64)>,
 }
 
 impl<R: Read + Seek> Lines<R> {
     fn from(mut log: R, at: u64) -> io::Result<Self> {
         log.seek(SeekFrom::Start(at))?;
         let log = BufReader::with_capacity(PIECE as usize, log);
-        Ok(Lines { log, at })
+        Ok(Lines {
+            log,
+            at,
+            longest: LONGEST_LINE,
+            without: None,
+        })
     }
 
     /// The same, from the first line that begins behind `at`, unless that is the start.
     fn from_whole_line(log: R, at: u64) -> io::Result<Self> {
-        let mut lines = Self::from(log, at.saturating_sub(1))?;
-        if at > 0 {
-            lines.at += lines.log.skip_until(b'\n')? as u64;
-        }
+        let mut lines = Self::from(log, 0)?;
+        lines.go_to_whole_line(at)?;
         Ok(lines)
+    }
+
+    fn go_to_whole_line(&mut self, at: u64) -> io::Result<()> {
+        self.at = self.log.seek(SeekFrom::Start(at.saturating_sub(1)))?;
+        if at > 0 {
+            self.at += self.log.skip_until(b'\n')? as u64;
+        }
+        Ok(())
     }
 }
 
-impl<R: Read> Iterator for Lines<R> {
+impl<R: Read + Seek> Iterator for Lines<R> {
     type Item = Line;
 
     fn next(&mut self) -> Option<Line> {
+        if let Some((from, to)) = self.without
+            && self.at >= from
+        {
+            self.without = None;
+            if self.at < to {
+                self.go_to_whole_line(to).ok()?;
+            }
+        }
         let at = self.at;
         let mut line = Vec::new();
+        let mut is_cut = false;
         loop {
             // A log that cannot be read further ends here.
             let read = self.log.by_ref().take(PIECE).read_until(b'\n', &mut line);
@@ -76,15 +105,22 @@ impl<R: Read> Iterator for Lines<R> {
                 return None;
             }
             let is_whole = read == 0 || line.last() == Some(&b'\n');
-            if is_whole || line.len() > LONGEST_LINE {
-                line.drain(..start_of_what_is_seen(&line));
-                line.truncate(LONGEST_LINE);
+            if is_whole || line.len() > self.longest {
+                let start = start_of_what_is_seen(&line);
+                line.drain(..start);
+                // What was cut before is written over.
+                is_cut &= start == 0;
+                if line.trim_ascii_end().len() > self.longest {
+                    is_cut = true;
+                }
+                line.truncate(self.longest);
             }
             if is_whole {
                 return Some(Line {
                     at,
                     end: self.at,
                     text: clean(&line),
+                    is_cut,
                     is_after_a_gap: false,
                 });
             }
@@ -258,12 +294,18 @@ fn continues(line: &str, next: &str) -> bool {
 
 /// The first lines that name an error, each with what continues it, up to `lines` and `bytes`. The
 /// marks for what is left out between them count too.
-fn errors(log: Lines<impl Read>, lines: usize, bytes: usize) -> Vec<Line> {
+fn errors(log: Lines<impl Read + Seek>, lines: usize, bytes: usize) -> Vec<Line> {
     let mut found: Vec<Line> = Vec::new();
     let (mut count, mut size) = (0, 0);
     let mut continued = CONTINUED;
-    let mut is_after_a_gap = log.at > 0;
+    let mut is_after_a_gap = false;
+    let mut end = 0;
     for mut line in log {
+        if line.at > end {
+            continued = CONTINUED;
+            is_after_a_gap = true;
+        }
+        end = line.end;
         if names_an_error(&line.text) {
             continued = 0;
         } else if continued < CONTINUED
@@ -298,8 +340,18 @@ fn errors(log: Lines<impl Read>, lines: usize, bytes: usize) -> Vec<Line> {
     found
 }
 
+/// The lines of the log, without those in its middle if it is longer than these two parts.
+fn both_ends<R: Read + Seek>(mut log: R, beginning: u64, end: u64) -> io::Result<Lines<R>> {
+    let size = log.seek(SeekFrom::End(0))?;
+    let mut lines = Lines::from(log, 0)?;
+    if size > beginning + end {
+        lines.without = Some((beginning, size - end));
+    }
+    Ok(lines)
+}
+
 /// The last lines that are not empty, up to `lines`.
-fn last(log: Lines<impl Read>, lines: usize) -> VecDeque<Line> {
+fn last(log: Lines<impl Read + Seek>, lines: usize) -> VecDeque<Line> {
     let mut last = VecDeque::new();
     for mut line in log.filter(|line| !line.text.is_empty()) {
         if last.len() == lines {
@@ -357,13 +409,14 @@ pub fn of_failure(
     lines: usize,
     bytes: usize,
 ) -> io::Result<Vec<String>> {
+    // Even the shortest line needs two bytes.
+    let lines = lines.min(bytes / 2);
+    if lines == 0 {
+        return Ok(Vec::new());
+    }
     let size = log.seek(SeekFrom::End(0))?;
-    let start = size.saturating_sub(SEARCHED);
-    let first = errors(
-        Lines::from_whole_line(&mut log, start)?,
-        lines / 2,
-        bytes / 2,
-    );
+    let searched = both_ends(&mut log, BEGINNING, SEARCHED)?;
+    let first = errors(searched, lines / 2, bytes / 2);
     let mut last = end_of(&mut log, size, lines)?;
     // The end gives way to the errors in front of it.
     loop {
@@ -384,15 +437,18 @@ pub fn of_failure(
     }
 }
 
-/// Writes the last `count` lines, cleaned like the others but not cut to fit an answer.
+/// Writes the last `count` lines, cleaned like the others but as long as they are.
 pub fn write_last(
     mut log: impl Read + Seek,
     count: usize,
     out: &mut impl io::Write,
 ) -> io::Result<()> {
     let start = start_of_last(&mut log, count)?;
-    for line in Lines::from(log, start)? {
-        writeln!(out, "{}", line.text)?;
+    let mut lines = Lines::from(log, start)?;
+    lines.longest = LONGEST_WHOLE_LINE;
+    for line in lines {
+        let mark = if line.is_cut { CUT } else { "" };
+        writeln!(out, "{}{mark}", line.text)?;
     }
     Ok(())
 }
@@ -557,6 +613,8 @@ mod tests {
         assert_eq!(text[..9], expected);
         assert_eq!(text[9..19], ["c ok"; 10]);
         assert_eq!(text[19], "the end");
+        // As many as there is room for, and not as many as there are.
+        assert_eq!(excerpt(&log, usize::MAX, 400).len(), 58);
         // Half of the lines at most are for the errors.
         let text = excerpt(&log, 5, 4000);
         assert_eq!(text, ["...", expected[1], "...", "c ok", "the end"]);
@@ -618,6 +676,45 @@ mod tests {
         assert_eq!(last_line(Cursor::new("a\nb\n \n\n")).unwrap(), "b");
         assert_eq!(last_line(Cursor::new("\n")), None);
         assert_eq!(last_line(Cursor::new("")), None);
+    }
+
+    #[test]
+    fn an_error_at_the_beginning_of_a_huge_log_is_found() {
+        let search = |log: &str| {
+            let lines = both_ends(Cursor::new(log.as_bytes()), 20, 30).unwrap();
+            let found = errors(lines, 10, 4000);
+            as_shown(&found)
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let fine = "fine\n".repeat(20);
+        let log = format!("start\nerror: a\n{fine}error: b\n  help: c\nend\n");
+        let expected = ["...", "error: a", "...", "error: b", "  help: c"];
+        assert_eq!(search(&log), expected);
+        // Between the two parts nobody looks, and what comes behind continues nothing.
+        let log = format!("{fine}error: a\n{fine}end\n");
+        assert_eq!(search(&log), [""; 0]);
+        let log = format!("start\n12345678\nerror:\n{fine}  no help\n");
+        assert_eq!(search(&log), ["...", "error:"]);
+        // Nor is anything read twice if one line reaches from the one into the other.
+        let log = format!("start\nerror: {}\nerror: b\n", "x".repeat(60));
+        assert_eq!(search(&log).len(), 3);
+    }
+
+    #[test]
+    fn a_long_line_is_whole_in_the_last_lines_or_says_that_it_is_cut() {
+        let last = |log: &str| {
+            let mut out = Vec::new();
+            write_last(Cursor::new(log.as_bytes()), 1, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let whole = "x".repeat(LONGEST_WHOLE_LINE) + "\n";
+        assert!(last(&format!("a\n{whole}")) == whole);
+        let cut = last(&format!("a\n{}{whole}", "x".repeat(200_000)));
+        assert!(cut == whole.trim_end().to_owned() + CUT + "\n");
+        // What was cut is written over.
+        assert_eq!(last(&format!("xx{}\rdone\n", whole.trim_end())), "done\n");
     }
 
     #[test]

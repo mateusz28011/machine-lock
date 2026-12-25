@@ -1,23 +1,34 @@
 //! What is kept of a job, in `jobs/ID/` of the pool's directory: `record.json`, the `log` of the
-//! command, `lock`, and `cancel` once somebody wants the job to stop.
+//! command, `lock`, `cancel` once somebody wants the job to stop, and `reserve` until its end.
 //!
 //! The supervisor has `lock` locked for as long as it lives, and it alone writes the record. So a
-//! record without an end whose lock is free was left by a supervisor that was killed.
+//! record without an end whose lock is free was left by a supervisor that was killed, or that could
+//! not write any more. In the second case the reserve is gone, whose room the end was to have.
+//!
+//! In a pool that others can write to, somebody can put something else where a job of this user was.
+//! So only a real folder of this user is taken for a job, and no link in it is followed.
 
+use std::cmp::Reverse;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use super::system;
-use crate::ledger::{self, now};
+use crate::ledger::{self, Ledger, now};
 use crate::owner::Process;
 use crate::pool::Pool;
 use crate::{files, record};
+
+/// Room for the end of a job on a disk that is full by then.
+const RESERVE: usize = 32 * 1024;
+/// More than any reason to cancel a job needs.
+const LONGEST_REASON: u64 = 200;
+const NOT_SAVED: &str = "its result could not be saved, maybe because the disk is full";
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,6 +57,9 @@ pub struct Record {
     pub ran_ms: Option<u64>,
     /// The first process of the command.
     pub process: Option<Process>,
+    /// Some of its processes were still there after they were killed.
+    #[serde(default)]
+    pub is_left: bool,
 }
 
 impl Record {
@@ -59,6 +73,7 @@ impl Record {
             waited_ms: None,
             ran_ms: None,
             process: None,
+            is_left: false,
         }
     }
 
@@ -87,6 +102,7 @@ impl Record {
 /// The jobs of a pool.
 pub struct Jobs {
     directory: PathBuf,
+    ledger: Ledger,
 }
 
 impl Jobs {
@@ -97,6 +113,9 @@ impl Jobs {
     pub fn of_directory(pool: &Path) -> Self {
         Jobs {
             directory: pool.join("jobs"),
+            ledger: Ledger {
+                directory: pool.to_owned(),
+            },
         }
     }
 
@@ -104,31 +123,54 @@ impl Jobs {
         self.directory.join(id.to_string())
     }
 
+    /// The same, if a job of this user is there.
+    fn own_folder(&self, id: u64) -> io::Result<PathBuf> {
+        let folder = self.folder(id);
+        system::check_own_directory(&folder)?;
+        Ok(folder)
+    }
+
+    fn open(&self, id: u64, name: &str) -> io::Result<File> {
+        files::open(File::options().read(true), &self.own_folder(id)?.join(name))
+    }
+
     pub fn log(&self, id: u64) -> PathBuf {
         self.folder(id).join("log")
     }
 
+    pub fn open_log(&self, id: u64) -> io::Result<File> {
+        self.open(id, "log")
+    }
+
     /// Its path, or nothing once it was removed.
     pub fn kept_log(&self, id: u64) -> Option<String> {
-        let log = self.log(id);
-        log.exists().then(|| log.to_string_lossy().into_owned())
+        let log = self.open_log(id).ok();
+        log.map(|_| self.log(id).to_string_lossy().into_owned())
     }
 
     fn read(&self, id: u64) -> Option<Record> {
         // Not as the files of the pool are read, which are never as long as some command lines.
-        let text = fs::read(self.folder(id).join("record.json")).ok()?;
+        let mut text = Vec::new();
+        let mut file = self.open(id, "record.json").ok()?;
+        file.read_to_end(&mut text).ok()?;
         serde_json::from_slice(&text).ok()
     }
 
-    pub fn is_supervised(&self, id: u64) -> bool {
-        files::is_locked(&self.folder(id).join("lock")).unwrap_or(false)
+    /// Whether the job's supervisor lives. An error says that nobody can tell.
+    fn is_supervised(&self, id: u64) -> io::Result<bool> {
+        files::is_locked(&self.own_folder(id)?.join("lock"))
+    }
+
+    /// Whether anything of the job may still run. Its command can outlive its supervisor.
+    pub fn may_be_live(&self, id: u64) -> bool {
+        self.is_supervised(id).unwrap_or(true) || self.ledger.is_held(id).unwrap_or(true)
     }
 
     /// Hears when the job's supervisor is gone, right after the end was written. It never does when the
     /// job is not there.
     pub fn when_over(&self, id: u64) -> Receiver<()> {
         let (sender, over) = channel();
-        if let Ok(lock) = File::open(self.folder(id).join("lock")) {
+        if let Ok(lock) = self.open(id, "lock") {
             thread::spawn(move || lock.lock_shared().map(|()| sender.send(())));
         }
         over
@@ -137,42 +179,71 @@ impl Jobs {
     /// The job as it is now, or nothing when it is unknown.
     pub fn look(&self, id: u64) -> Option<Record> {
         let record = self.read(id)?;
-        if record.is_over() || self.is_supervised(id) {
+        if record.is_over() || self.is_supervised(id).unwrap_or(true) {
             return Some(record);
         }
         // The end may have been written since the first look. After this one it cannot be.
         let mut record = self.read(id)?;
-        record.result.get_or_insert(State::Interrupted);
+        if !record.is_over() {
+            record.result = Some(State::Interrupted);
+            let is_spent = !self.folder(id).join("reserve").exists();
+            record.request.reason = is_spent.then(|| NOT_SAVED.to_owned());
+        }
         Some(record)
     }
 
-    /// The numbers of the jobs, newest first.
+    /// The numbers of the jobs, in order.
     pub fn numbers(&self) -> Vec<u64> {
-        let mut numbers = ledger::numbers(&self.directory).unwrap_or_default();
-        numbers.reverse();
-        numbers
+        ledger::numbers(&self.directory).unwrap_or_default()
+    }
+
+    /// The time of the last word about a job, which is its end if it has one. A folder without a
+    /// record is of a job that is just being made, or whose supervisor was killed in that moment.
+    pub fn last_word(&self, id: u64) -> io::Result<SystemTime> {
+        let folder = self.own_folder(id)?;
+        let data = fs::symlink_metadata(folder.join("record.json"));
+        data.or_else(|_| fs::symlink_metadata(folder))?.modified()
+    }
+
+    /// The jobs of this user with the times of their last words, the last one first.
+    pub fn by_last_word(&self) -> Vec<(SystemTime, u64)> {
+        let numbers = self.numbers().into_iter();
+        let mut jobs: Vec<_> = numbers
+            .filter_map(|id| Some((self.last_word(id).ok()?, id)))
+            .collect();
+        jobs.sort_unstable_by_key(|job| Reverse(*job));
+        jobs
     }
 
     /// Asks the job's supervisor to stop it. The first reason counts.
     pub fn ask_to_cancel(&self, id: u64, reason: &str) -> io::Result<()> {
-        let folder = self.folder(id);
+        let folder = self.own_folder(id)?;
+        let cancel = folder.join("cancel");
+        if cancel.exists() {
+            return Ok(());
+        }
         // Renamed, so that the supervisor never reads half a reason.
         let draft = folder.join(format!("cancel-{}", std::process::id()));
-        fs::write(&draft, reason)?;
-        let result = match folder.join("cancel") {
-            path if path.exists() => Ok(()),
-            path => fs::rename(&draft, path),
-        };
+        let written = files::create(&draft).and_then(|mut file| file.write_all(reason.as_bytes()));
+        let result = written.and_then(|()| fs::rename(&draft, &cancel));
         let _ = fs::remove_file(draft);
-        result
+        // A new name needs no room on a disk that is full. The reason is lost, and not the request.
+        result.or_else(|error| fs::rename(folder.join("reserve"), cancel).map_err(|_| error))
     }
 
     /// Makes the folder of a new job, which belongs to this process from now on. Only its user can
     /// read it, even when the pool is shared.
     pub fn create(&self, record: Record) -> io::Result<Own> {
-        crate::system::create_shared_directory(&self.directory)?;
+        system::create_directory_of_jobs(&self.directory)?;
         let folder = self.folder(record.id());
         system::create_closed_directory(&folder)?;
+        // Without this, a job that was refused would be shown as interrupted.
+        Self::furnish(&folder, record).inspect_err(|_| {
+            let _ = fs::remove_dir_all(&folder);
+        })
+    }
+
+    fn furnish(folder: &Path, record: Record) -> io::Result<Own> {
         let lock = File::create_new(folder.join("lock"))?;
         lock.lock()?;
         let log = File::options()
@@ -180,12 +251,14 @@ impl Jobs {
             .create_new(true)
             .open(folder.join("log"))?;
         let own = Own {
-            folder,
+            folder: folder.to_owned(),
             record,
             log,
             _lock: lock,
         };
-        own.save()?;
+        let size = own.save()?;
+        let mut reserve = File::create_new(own.reserve())?;
+        reserve.write_all(&vec![b' '; size + RESERVE])?;
         Ok(own)
     }
 }
@@ -199,14 +272,28 @@ pub struct Own {
 }
 
 impl Own {
-    pub fn save(&self) -> io::Result<()> {
-        let text = serde_json::to_string(&self.record)?;
-        files::replace(&self.folder.join("record.json"), &text)
+    fn reserve(&self) -> PathBuf {
+        self.folder.join("reserve")
     }
 
-    /// Writes the end. A disk that is full for a moment must not turn it into an interruption.
-    pub fn save_end(&self) {
+    /// Returns the length of what it wrote.
+    pub fn save(&self) -> io::Result<usize> {
+        let text = serde_json::to_string(&self.record)?;
+        files::replace(&self.folder.join("record.json"), &text)?;
+        Ok(text.len())
+    }
+
+    /// Writes the end into the room of the reserve. If that is not enough, `make_room` can help, or
+    /// somebody else does while this goes on trying.
+    pub fn save_end(&self, make_room: impl Fn()) {
+        let _ = files::remove(&self.reserve());
+        // It can be the reserve under another name, and nobody asks for it any more.
+        let _ = files::remove(&self.folder.join("cancel"));
         for _ in 0..20 {
+            if self.save().is_ok() {
+                return;
+            }
+            make_room();
             if self.save().is_ok() {
                 return;
             }
@@ -214,15 +301,16 @@ impl Own {
         }
     }
 
-    pub fn empty_log(&self) -> io::Result<()> {
-        // Windows does not let a file that is open for appending be cut.
-        let log = File::options().write(true).open(self.folder.join("log"))?;
-        log.set_len(0)
-    }
-
     /// Why somebody wants the job to stop, if so.
     pub fn cancel_request(&self) -> Option<String> {
-        fs::read_to_string(self.folder.join("cancel")).ok()
+        let path = self.folder.join("cancel");
+        let cancel = files::open(File::options().read(true), &path).ok()?;
+        let mut reason = String::new();
+        let _ = cancel.take(LONGEST_REASON).read_to_string(&mut reason);
+        Some(match reason.trim() {
+            "" => "on request".to_owned(),
+            reason => reason.to_owned(),
+        })
     }
 
     /// Takes back a job that nobody was told about.
@@ -270,12 +358,50 @@ pub mod tests {
         assert_eq!(jobs.look(7).unwrap().state(), State::Running);
         drop(running);
         assert_eq!(jobs.look(7).unwrap().state(), State::Interrupted);
+        assert_eq!(jobs.look(7).unwrap().request.reason, None);
         passed.record.result = Some(State::Passed);
-        passed.save_end();
+        passed.save_end(|| panic!("there is room"));
         drop(passed);
         assert_eq!(jobs.look(8).unwrap().state(), State::Passed);
-        assert_eq!(jobs.numbers(), [8, 7]);
+        assert_eq!(jobs.numbers(), [7, 8]);
         assert!(jobs.look(9).is_none());
+        fs::remove_dir_all(pool).unwrap();
+    }
+
+    #[test]
+    fn an_end_that_finds_no_room_waits_for_it_and_is_told_from_a_kill() {
+        let pool = std::env::temp_dir().join(format!("machine-lock-room-{}", std::process::id()));
+        fs::create_dir(&pool).unwrap();
+        let jobs = Jobs::of_directory(&pool);
+        let mut own = jobs.create(record(1, State::Running)).unwrap();
+        // Nothing can be written while this is in the way.
+        let obstacle = jobs.folder(1).join("record.new");
+        fs::create_dir(&obstacle).unwrap();
+        own.record.result = Some(State::Passed);
+        own.save_end(|| fs::remove_dir(&obstacle).unwrap());
+        assert_eq!(jobs.look(1).unwrap().state(), State::Passed);
+
+        // As if it had given up.
+        let own = jobs.create(record(2, State::Running)).unwrap();
+        fs::remove_file(own.reserve()).unwrap();
+        assert_eq!(jobs.look(2).unwrap().state(), State::Running);
+        drop(own);
+        let left = jobs.look(2).unwrap();
+        assert_eq!(left.state(), State::Interrupted);
+        assert_eq!(left.request.reason.as_deref(), Some(NOT_SAVED));
+        fs::remove_dir_all(pool).unwrap();
+    }
+
+    #[test]
+    fn a_request_to_cancel_needs_no_room() {
+        let pool = std::env::temp_dir().join(format!("machine-lock-ask-{}", std::process::id()));
+        fs::create_dir(&pool).unwrap();
+        let jobs = Jobs::of_directory(&pool);
+        let own = jobs.create(record(1, State::Running)).unwrap();
+        let draft = format!("cancel-{}", std::process::id());
+        fs::create_dir(jobs.folder(1).join(draft)).unwrap();
+        jobs.ask_to_cancel(1, "a reason").unwrap();
+        assert_eq!(own.cancel_request().as_deref(), Some("on request"));
         fs::remove_dir_all(pool).unwrap();
     }
 

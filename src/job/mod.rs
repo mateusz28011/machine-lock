@@ -13,8 +13,8 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+use std::cmp::Reverse;
 use std::ffi::OsString;
-use std::fs::File;
 use std::io::{self, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
@@ -26,12 +26,17 @@ use unix as system;
 #[cfg(windows)]
 use windows as system;
 
-use crate::duration::{parse_limit, show};
+use serde_json::json;
+
+use crate::duration::{parse_limit, show, show_limit};
 use crate::ledger::now;
 use crate::options::{self, Given, Until, split_args};
 use crate::owner::{self, Owner};
 use crate::pool::{Pool, Snapshot, look_after};
-use crate::{End, command_of, print, report, requester, variable, wrong_usage};
+use crate::request::Request;
+use crate::{
+    End, command_of, open_for_control, print, report, requester, say, variable, wrong_usage,
+};
 use record::{Jobs, Record, State};
 pub use supervisor::supervise;
 use supervisor::{BY_CANCEL, BY_INTERRUPT, Word};
@@ -40,12 +45,22 @@ use supervisor::{BY_CANCEL, BY_INTERRUPT, Word};
 pub const SUPERVISE: &str = "__supervise";
 /// The exit status for a job that is not known, or not any more.
 const UNKNOWN: i32 = 3;
-/// How many earlier jobs are looked at for the times of earlier runs and for the same command.
+/// How many earlier jobs are looked at for the times of earlier runs, and how long that may take.
 const EARLIER: usize = 500;
+const EARLIER_LIMIT: Duration = Duration::from_millis(500);
 /// How many jobs `status --recent` shows.
 const RECENT: usize = 20;
 /// A supervisor needs a moment to start. One that needs longer than this never will.
 const START_LIMIT: Duration = Duration::from_secs(60);
+/// Whoever wants an answer sooner than this still waits so long for the number of the job, because an
+/// answer without it is worth nothing. A pool that lets nobody in names the reason after 10 s.
+const LEAST_START_LIMIT: Duration = Duration::from_secs(15);
+/// A supervisor accepts no job in this last part of the limit, so that its word comes in time.
+const FOR_THE_WORD: Duration = Duration::from_secs(3);
+/// What a supervisor needs to end a job besides the time that the job itself gets for it.
+const SETTLING: Duration = Duration::from_secs(20);
+/// An answer takes a moment itself: the reasons and the log have to be looked up.
+const FOR_THE_ANSWER: Duration = Duration::from_millis(500);
 
 /// What `run` is asked for.
 #[derive(Default)]
@@ -96,8 +111,8 @@ fn answer_limit(
         return Ok((limit, "the command line"));
     }
     // The usual limit is that of whoever called the outer command, and a script inside it would take
-    // the early answer for a failure.
-    if variable("MACHINE_LOCK_HELD").is_some() {
+    // the early answer for a failure. If nobody can tell whether that has ended, it has not.
+    if !matches!(pool.around(), Ok(None)) {
         return Ok((None, "inside another command"));
     }
     match variable(VARIABLE) {
@@ -128,46 +143,94 @@ fn find_owner(options: &Options) -> Result<io::Result<Option<Owner>>, String> {
 pub fn run(args: &[OsString]) -> Result<End, String> {
     let begun = Instant::now();
     let (options, _) = parse(args)?;
-    let pool = Pool::open()?;
-    let (limit, _) = answer_limit(options.answer_in, &pool)?;
-    let owner = find_owner(&options)?;
-    system::catch_interrupt();
-    let is_refused = owner.is_err();
-    let (id, why) = match submit(args, owner.ok().flatten())? {
+    // With `--json` there is an object on stdout whatever happens.
+    let no_job = |status, state, reason: String| match options.json {
+        true => {
+            print(&json!({ "id": null, "state": state, "reason": reason }).to_string());
+            End::Exit(status)
+        }
+        false => End::Failed(status, reason),
+    };
+    let submitted = || {
+        let pool = Pool::open()?;
+        let (limit, _) = answer_limit(options.answer_in, &pool)?;
+        let owner = find_owner(&options)?;
+        system::catch_interrupt();
+        let is_refused = owner.is_err();
+        let start_limit = start_limit(limit);
+        let word = submit(args, owner.ok().flatten(), start_limit)?;
+        Ok((pool, limit, is_refused, start_limit, word))
+    };
+    let (pool, limit, is_refused, start_limit, word) = match submitted() {
+        Ok(submitted) => submitted,
+        Err(reason) => return Ok(no_job(2, "refused", reason)),
+    };
+    let (id, why) = match word {
         Word::Accepted(id, why) => (id, why),
-        Word::NoRoom(why) => return Ok(End::Failed(4, format!("no room now · {why}"))),
-        Word::Refused(text) => return Err(text),
+        Word::NoRoom(why) => return Ok(no_job(4, "refused", format!("no room now · {why}"))),
+        Word::Refused(reason) => return Ok(no_job(2, "refused", reason)),
+        Word::Silence => {
+            let reason = format!(
+                "the job's supervisor has not answered within {}; the command may have started: \
+                 look at machine-lock status --recent before you start it again",
+                show(start_limit)
+            );
+            return Ok(no_job(2, "unknown", reason));
+        }
     };
     let mut watch = Watch::new(id, &pool, limit.map(|limit| begun + limit));
     watch.json = options.json;
     watch.announce_and_answer(why, is_refused)
 }
 
-/// What `explain` adds for a command that `run` would start.
-pub fn explain(options: &Options, pool: &Pool) -> Result<String, String> {
+/// How long to wait for the number of a job whose answer has to come within `limit`.
+fn start_limit(limit: Option<Duration>) -> Duration {
+    limit.map_or(START_LIMIT, |limit| {
+        limit.clamp(LEAST_START_LIMIT, START_LIMIT)
+    })
+}
+
+/// What `explain` adds for a command that `run` would start. `outer` is the command around it.
+pub fn explain(
+    options: &Options,
+    pool: &Pool,
+    request: &Request,
+    outer: Option<u64>,
+) -> Result<String, String> {
     let (limit, source) = answer_limit(options.answer_in, pool)?;
     let answers = match limit {
         Some(limit) => format!("after {} at the latest", show(limit)),
         None => "when the job has ended".to_owned(),
     };
-    let ends_with = match find_owner(options)? {
-        _ if options.outlive_session => "nobody  (--outlive-session)".to_owned(),
-        Ok(Some(owner)) => owner.describe(),
-        Ok(None) => "nobody  (no agent or terminal is behind this call)".to_owned(),
-        Err(_) => "nobody  (the system refuses information about processes)".to_owned(),
+    let owner = match find_owner(options)? {
+        _ if options.outlive_session => Err("--outlive-session"),
+        Ok(Some(owner)) => Ok(owner.describe()),
+        Ok(None) => Err("no agent or terminal is behind this call"),
+        Err(_) => Err("the system refuses information about processes"),
     };
+    let ends_with = match (outer, owner) {
+        (None, Ok(owner)) => owner,
+        (None, Err(why)) => format!("nobody  ({why})"),
+        (Some(outer), Ok(owner)) => format!("command {outer}, around it, or {owner}"),
+        (Some(outer), Err(_)) => format!("command {outer}, around it"),
+    };
+    let run_limit = show_limit(request.run_limit);
+    let limit_from = &request.sources[3];
     Ok(format!(
-        "answers     {answers}  ({source})\n\
+        "run limit   {run_limit}  ({limit_from})\n\
+         answers     {answers}  ({source})\n\
          ends with   {ends_with}"
     ))
 }
 
 /// Starts the supervisor and waits for its word.
-fn submit(args: &[OsString], owner: Option<Owner>) -> Result<Word, String> {
+fn submit(args: &[OsString], owner: Option<Owner>, limit: Duration) -> Result<Word, String> {
     let cannot = |error| format!("cannot start the job's supervisor: {error}");
+    let until = now() + (limit - FOR_THE_WORD).as_millis() as u64;
     let mut command = Command::new(std::env::current_exe().map_err(cannot)?);
     command
         .arg(SUPERVISE)
+        .arg(until.to_string())
         .arg(serde_json::to_string(&owner).expect("numbers and text"))
         .args(args)
         .stdin(Stdio::null())
@@ -177,11 +240,7 @@ fn submit(args: &[OsString], owner: Option<Owner>) -> Result<Word, String> {
     let words = child.stdout.take().expect("a pipe was asked for");
     let (sender, word) = channel();
     thread::spawn(move || sender.send(Word::hear(BufReader::new(words))));
-    // Without its word there is no job: the supervisor cannot give it once this process is gone.
-    word.recv_timeout(START_LIMIT).map_err(|_| {
-        let limit = show(START_LIMIT);
-        format!("the job's supervisor did not answer within {limit}; no job was started")
-    })
+    Ok(word.recv_timeout(limit).unwrap_or(Word::Silence))
 }
 
 /// `ID`, and no other word.
@@ -222,9 +281,10 @@ pub fn wait(args: &[OsString]) -> Result<End, String> {
         return Err(wrong_usage("wait takes the number of one job"));
     };
     let id = number(id)?;
-    let pool = Pool::open()?;
+    let begun = Instant::now();
+    let pool = open_for_control()?;
     let (limit, _) = answer_limit(answer_in, &pool)?;
-    let mut watch = Watch::new(id, &pool, limit.map(|limit| Instant::now() + limit));
+    let mut watch = Watch::new(id, &pool, limit.map(|limit| begun + limit));
     watch.json = json;
     watch.until_the_answer()
 }
@@ -237,11 +297,19 @@ struct Watch<'a> {
     json: bool,
     until: Option<Instant>,
     over: Receiver<()>,
+    /// Whether the job was asked to stop. Then its end is near, and that is the answer.
+    is_asked: bool,
+    /// Whether it was said that this is not possible.
+    has_complained: bool,
 }
 
 impl<'a> Watch<'a> {
     fn new(id: u64, pool: &'a Pool, until: Option<Instant>) -> Self {
         let jobs = Jobs::of_pool(pool);
+        let until = until.map(|until| {
+            let left = until.saturating_duration_since(Instant::now());
+            until - (left / 10).min(FOR_THE_ANSWER)
+        });
         Watch {
             id,
             pool,
@@ -249,29 +317,46 @@ impl<'a> Watch<'a> {
             jobs,
             json: false,
             until,
+            is_asked: false,
+            has_complained: false,
         }
+    }
+
+    fn ask_to_cancel(&mut self, reason: &str) -> Result<(), String> {
+        let id = self.id;
+        self.jobs
+            .ask_to_cancel(id, reason)
+            .map_err(|error| format!("cannot cancel job {id}, which goes on: {error}"))?;
+        self.is_asked = true;
+        let limit = self.pool.settings.stop_after + SETTLING;
+        self.until = Some(Instant::now() + limit);
+        Ok(())
     }
 
     /// Returns the job as soon as `is_news` likes it, or as it is when the time is up. The end of a job
     /// is heard at once; the looks are for its start and for Ctrl-C.
-    fn look_until(&self, is_news: impl Fn(&Record) -> bool) -> Option<Record> {
+    fn look_until(&mut self, is_news: impl Fn(&Record) -> bool) -> Option<Record> {
         let begun = Instant::now();
-        let mut asked = false;
         loop {
             let record = self.jobs.look(self.id)?;
-            if !asked && system::interrupted() && !record.is_over() {
-                // From now on the end is near, and it is the answer.
-                asked = self.jobs.ask_to_cancel(self.id, BY_INTERRUPT).is_ok();
+            if !self.is_asked
+                && system::interrupted()
+                && !record.is_over()
+                && let Err(problem) = self.ask_to_cancel(BY_INTERRUPT)
+                // The next look tries again.
+                && !std::mem::replace(&mut self.has_complained, true)
+            {
+                say(&problem);
             }
             let left = self
                 .until
                 .map(|until| until.saturating_duration_since(Instant::now()));
-            let is_late = left.is_some_and(|left| left.is_zero()) && !asked;
-            if record.is_over() || is_late || (is_news(&record) && !asked) {
+            let is_late = left.is_some_and(|left| left.is_zero());
+            if record.is_over() || is_late || (is_news(&record) && !self.is_asked) {
                 return Some(record);
             }
             let pause = look_after(begun.elapsed());
-            let pause = left.filter(|_| !asked).unwrap_or(pause).min(pause);
+            let pause = left.unwrap_or(pause).min(pause);
             if let Err(RecvTimeoutError::Disconnected) = self.over.recv_timeout(pause) {
                 thread::sleep(pause);
             }
@@ -280,12 +365,13 @@ impl<'a> Watch<'a> {
 
     /// Says at once which job it is and `why` it waits, and then when it starts. `is_refused` when the
     /// system did not tell whose job it is.
-    fn announce_and_answer(self, why: Option<String>, is_refused: bool) -> Result<End, String> {
+    fn announce_and_answer(mut self, why: Option<String>, is_refused: bool) -> Result<End, String> {
         let id = self.id;
         if self.until.is_none_or(|until| until > Instant::now()) {
             let begins = answer::begins(id, why.as_deref());
+            let starts = why.as_ref().map_or("", |_| " · starts by itself");
             self.mention(&format!(
-                "{begins} · if this call is cut off: machine-lock wait {id}"
+                "{begins}{starts} · if this call is cut off: machine-lock wait {id}"
             ));
         }
         if is_refused {
@@ -294,9 +380,10 @@ impl<'a> Watch<'a> {
                  processes. To stop the job: machine-lock cancel {id}"
             ));
         }
-        let same = self.same_command();
-        if !same.is_empty() {
-            self.mention(&format!("The same command in this folder: {same}"));
+        if let Some(same) = self.same_command() {
+            self.mention(&format!(
+                "{same} · this is a separate run; to stop it: machine-lock cancel {id}"
+            ));
         }
         if why.is_some() {
             let next = self.look_until(|record| record.state() == State::Running);
@@ -307,9 +394,16 @@ impl<'a> Watch<'a> {
         self.until_the_answer()
     }
 
-    fn until_the_answer(self) -> Result<End, String> {
+    fn until_the_answer(mut self) -> Result<End, String> {
         let last = self.look_until(|_| false);
-        self.answer(last)
+        let last = last.map(|record| match self.is_asked {
+            true => self.without_what_is_left(record),
+            false => record,
+        });
+        let does_not_react = last.as_ref().filter(|record| !record.is_over());
+        let does_not_react = does_not_react.filter(|_| self.is_asked).map(no_reaction);
+        let end = self.answer(last)?;
+        does_not_react.map_or(Ok(end), Err)
     }
 
     /// Something that is not the answer. With `--json` there is only the answer on stdout.
@@ -335,7 +429,7 @@ impl<'a> Watch<'a> {
             let fields = answer::fields(&record, self.jobs.kept_log(self.id), now());
             serde_json::to_string(&fields).expect("numbers and text")
         } else {
-            let log = File::open(self.jobs.log(self.id)).ok();
+            let log = self.jobs.open_log(self.id).ok();
             let note = self.note(&record);
             let lines = self.pool.settings.lines;
             answer::answer(&record, log, lines, note.as_deref(), now())
@@ -353,43 +447,62 @@ impl<'a> Watch<'a> {
         }
     }
 
-    /// Other jobs with the same words in the same folder, newest first.
-    fn alike(&self, record: &Record) -> impl Iterator<Item = Record> {
-        let (id, words) = (self.id, record.request.words.clone());
-        let folder = record.request.folder.clone();
-        let numbers = self.jobs.numbers().into_iter();
-        numbers
-            .filter(move |number| *number < id)
-            .take(EARLIER)
-            .filter_map(|number| self.jobs.look(number))
-            .filter(move |other| other.request.words == words && other.request.folder == folder)
-    }
-
-    /// The newest jobs that do the same and are not over, in words.
-    fn same_command(&self) -> String {
-        let Some(record) = self.jobs.look(self.id) else {
-            return String::new();
+    /// The newest earlier jobs that do the same and are not over, and what they do.
+    fn same_command(&self) -> Option<String> {
+        let own = self.jobs.look(self.id)?;
+        let snapshot = self.pool.snapshot().ok()?;
+        let waiting = snapshot.waiting.iter().map(|(record, _)| record);
+        let earlier =
+            snapshot.running.iter().chain(waiting).filter(|other| {
+                other.job && other.id < self.id && other.folder == own.request.folder
+            });
+        // The pool has only the beginning of a very long command.
+        let mut same: Vec<Record> = earlier
+            .filter_map(|other| self.jobs.look(other.id))
+            .filter(|other| !other.is_over() && is_alike(other, &own))
+            .collect();
+        same.sort_unstable_by_key(|other| Reverse(other.id()));
+        same.truncate(3);
+        let runs = same.iter().any(|other| other.state() == State::Running);
+        let ids: Vec<_> = same.iter().map(|other| other.id().to_string()).collect();
+        let does = match (&ids[..], runs) {
+            ([], _) => return None,
+            ([_], true) => "runs",
+            ([_], false) => "waits to run",
+            (_, true) => "run",
+            (_, false) => "wait to run",
         };
-        let live = self.alike(&record).filter(|other| !other.is_over());
-        let name = |other: Record| {
-            let why = (other.state() == State::Waiting).then_some("");
-            answer::begins(other.id(), why)
-        };
-        live.take(3).map(name).collect::<Vec<_>>().join(", ")
+        let jobs = if ids.len() == 1 { "job" } else { "jobs" };
+        Some(format!(
+            "{jobs} {} {does} the same command here",
+            ids.join(", ")
+        ))
     }
 
     /// How long the earlier runs took that passed.
     fn earlier_runs(&self, record: &Record) -> Vec<u64> {
-        let passed = self
-            .alike(record)
-            .filter(|other| other.state() == State::Passed);
-        passed.filter_map(|other| other.ran_ms).collect()
+        let begun = Instant::now();
+        let numbers = self.jobs.numbers().into_iter().rev();
+        numbers
+            .filter(|number| *number < self.id)
+            .take(EARLIER)
+            .take_while(|_| begun.elapsed() < EARLIER_LIMIT)
+            .filter_map(|number| self.jobs.look(number))
+            .filter(|other| other.state() == State::Passed && is_alike(other, record))
+            .filter_map(|other| other.ran_ms)
+            .collect()
     }
+}
+
+/// Whether two jobs run the same words in the same folder.
+fn is_alike(a: &Record, b: &Record) -> bool {
+    let (a, b) = (&a.request, &b.request);
+    a.words == b.words && a.folder == b.folder
 }
 
 /// As it is now: the settings may have changed since this process began.
 fn why_it_waits(id: u64) -> Option<String> {
-    let snapshot = Pool::open().ok()?.snapshot().ok()?;
+    let snapshot = Pool::open_with_any_settings().ok()?.snapshot().ok()?;
     let mut waiting = snapshot.waiting.iter();
     let why = waiting.find(|(record, _)| record.id == id);
     snapshot
@@ -413,7 +526,7 @@ pub fn log(args: &[OsString]) -> Result<End, String> {
         return Err(wrong_usage("log takes the number of one job"));
     };
     let id = number(id)?;
-    let pool = Pool::open()?;
+    let pool = open_for_control()?;
     let jobs = Jobs::of_pool(&pool);
     if jobs.look(id).is_none() {
         // Not on stdout, where the log would be.
@@ -421,7 +534,7 @@ pub fn log(args: &[OsString]) -> Result<End, String> {
     }
     let path = jobs.log(id);
     let cannot = |error| format!("cannot read {}: {error}", path.display());
-    let mut log = match File::open(&path) {
+    let mut log = match jobs.open_log(id) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Err(format!(
                 "the log of job {id} was removed to make room (answer.keep_mb)"
@@ -441,56 +554,92 @@ pub fn log(args: &[OsString]) -> Result<End, String> {
     }
 }
 
-/// Stops jobs and says how each of them ended. The status is 0 when none of them runs any more.
+/// Stops jobs and says how each of them ended. The status is 0 when nothing of them runs any more.
 pub fn cancel(args: &[OsString]) -> Result<End, String> {
     if args.is_empty() {
         return Err(wrong_usage("cancel needs the number of a job"));
     }
     let ids: Vec<u64> = args.iter().map(number).collect::<Result<_, _>>()?;
-    let pool = Pool::open()?;
-    let jobs = Jobs::of_pool(&pool);
-    let mut status = 0;
+    let pool = open_for_control()?;
     // All are asked first, so that they end side by side.
-    let mut asked = Vec::new();
-    for id in ids {
-        match jobs.look(id) {
-            None => {
-                status = UNKNOWN;
-                print(&no_job(&pool, id)?);
-            }
-            Some(record) if record.is_over() => {
-                stop_what_is_left(&record, &pool);
-                print(&answer::headline(&record, None, now()));
-            }
-            Some(_) => {
-                jobs.ask_to_cancel(id, BY_CANCEL)
-                    .map_err(|error| format!("cannot cancel job {id}: {error}"))?;
-                asked.push(id);
+    let ask = |id| {
+        let mut watch = Watch::new(id, &pool, None);
+        let is_live = watch.jobs.look(id).is_some_and(|record| !record.is_over());
+        let asked = match is_live {
+            true => watch.ask_to_cancel(BY_CANCEL),
+            false => Ok(()),
+        };
+        asked.map(|()| watch)
+    };
+    let (mut is_unknown, mut is_left) = (false, false);
+    for watch in ids.into_iter().map(ask).collect::<Vec<_>>() {
+        match watch.and_then(Watch::see_it_end) {
+            Ok(is_known) => is_unknown |= !is_known,
+            Err(problem) => {
+                say(&problem);
+                is_left = true;
             }
         }
     }
-    for id in asked {
-        let limit = pool.settings.stop_after + Duration::from_secs(10);
-        let watch = Watch::new(id, &pool, Some(Instant::now() + limit));
-        if let Some(record) = watch.look_until(|_| false) {
-            if !record.is_over() {
-                let supervisor = record.request.pid;
-                return Err(format!(
-                    "job {id} did not end; its supervisor, process {supervisor}, does not react"
-                ));
-            }
-            watch.answer(Some(record))?;
-        }
-    }
-    Ok(End::Exit(status))
+    // What still runs is worse than a wrong number.
+    Ok(End::Exit(match (is_left, is_unknown) {
+        (true, _) => 2,
+        (false, true) => UNKNOWN,
+        (false, false) => 0,
+    }))
 }
 
-/// A supervisor that was killed left its command running, which still has its place.
-fn stop_what_is_left(record: &Record, pool: &Pool) {
-    if record.state() == State::Interrupted
-        && let Some(group) = record.process.and_then(system::Group::left_by_a_supervisor)
-    {
-        supervisor::stop(&group, pool.settings.stop_after);
+impl Watch<'_> {
+    /// Waits for the end of a job that was asked to stop and says how it ended. False if there is no
+    /// such job, and an error if something of it may still run.
+    fn see_it_end(mut self) -> Result<bool, String> {
+        let Some(record) = self.look_until(|_| false) else {
+            print(&no_job(self.pool, self.id)?);
+            return Ok(false);
+        };
+        if !record.is_over() {
+            return Err(no_reaction(&record));
+        }
+        let record = self.without_what_is_left(record);
+        print(&answer::headline(&record, None, now()));
+        match record.is_left {
+            true => Err(how_to_find_what_is_left(self.id, self.pool)),
+            false => Ok(true),
+        }
+    }
+
+    /// Ends what is left of a job that is over: a supervisor that was killed left its command running,
+    /// and even a killed process can stay. The record then says whether something is still there.
+    fn without_what_is_left(&self, mut record: Record) -> Record {
+        // One that was asked just now has done it all itself.
+        let is_new = record.is_left && self.is_asked;
+        if record.state() == State::Interrupted || (record.is_left && !is_new) {
+            let group = record.process.and_then(system::Group::left_by_a_supervisor);
+            let stop_after = self.pool.settings.stop_after;
+            let has_stopped = group.is_none_or(|group| supervisor::stop(&group, stop_after));
+            // Others than those of the group can have the place too.
+            record.is_left = !(has_stopped && self.pool.has_ended(self.id));
+        }
+        record
+    }
+}
+
+fn no_reaction(record: &Record) -> String {
+    let (id, supervisor) = (record.id(), record.request.pid);
+    format!(
+        "job {id} does not end: its supervisor, process {supervisor}, does not react; end that process \
+         and cancel the job again"
+    )
+}
+
+fn how_to_find_what_is_left(id: u64, pool: &Pool) -> String {
+    match cfg!(unix) && !pool.has_ended(id) {
+        true => format!(
+            "job {id} still has its place, and only you can tell whether its processes may be killed; \
+             to see them: lsof '{}'",
+            pool.lease_file(id).display()
+        ),
+        false => format!("some processes of job {id} did not end when they were killed"),
     }
 }
 
@@ -501,7 +650,7 @@ pub fn recent(jobs: &Jobs, snapshot: &Snapshot) -> Vec<Record> {
     let live: Vec<u64> = running
         .chain(snapshot.waiting.iter().map(|(record, _)| record.id))
         .collect();
-    let numbers = jobs.numbers().into_iter();
+    let numbers = jobs.by_last_word().into_iter().map(|(_, id)| id);
     numbers
         .filter(|id| !live.contains(id))
         .filter_map(|id| jobs.look(id))

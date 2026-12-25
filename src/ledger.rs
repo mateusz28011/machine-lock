@@ -276,6 +276,11 @@ impl Ledger {
             .map_err(self.cannot("write to"))
     }
 
+    /// Whether the command, or what is left of it, has its lease.
+    pub fn is_held(&self, id: u64) -> io::Result<bool> {
+        files::is_locked(&self.lease_file(id))
+    }
+
     /// The record of a command, or nothing if it has ended. It is an error if nobody can say what a
     /// command has that has not ended.
     pub fn live(&self, id: u64) -> Result<Option<Record>, String> {
@@ -285,10 +290,7 @@ impl Ledger {
                 format!("command {id} has not ended, but {path} cannot be read: {error}")
             }
         };
-        let is_live = || {
-            let path = self.lease_file(id);
-            files::is_locked(&path).map_err(cannot(path))
-        };
+        let is_live = || self.is_held(id).map_err(cannot(self.lease_file(id)));
         if !is_live()? {
             return Ok(None);
         }
@@ -312,7 +314,7 @@ impl Ledger {
         let mut records = Vec::new();
         let mut problem = None;
         for id in numbers(&self.requests()).map_err(&cannot)? {
-            let record = match files::is_locked(&self.lease_file(id)) {
+            let record = match self.is_held(id) {
                 Ok(true) => self.read_record(id),
                 Ok(false) => {
                     if clean.is_some() {

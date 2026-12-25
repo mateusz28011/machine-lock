@@ -67,6 +67,45 @@ fn set_says_what_it_did_and_refuses_what_it_does_not_know() {
 }
 
 #[test]
+fn unset_takes_a_setting_away_and_says_what_counts_now() {
+    let place =
+        Place::with("slots 2000\nresources.tape 1\ncommands.make --exclusive\njobs.memory 0.5");
+    let first = place.hold(&["--exclusive"], "first");
+    let (mut next, _) = place.queue_up(&["--use", "slots=1000"], "go", "next");
+    let usual = Place::new().ask(&["settings"]);
+    let slots = usual
+        .lines()
+        .find_map(|line| line.strip_prefix("resources.slots "))
+        .and_then(|line| line.split_whitespace().next())
+        .unwrap();
+    for (name, expected) in [
+        ("slots", format!("resources.slots = {slots}\n")),
+        ("slots", format!("resources.slots = {slots}\n")),
+        ("jobs.memory", "jobs.memory = 2.0\n".to_owned()),
+        ("tape", "resources.tape is gone\n".to_owned()),
+        ("commands.make", "commands.make is gone\n".to_owned()),
+    ] {
+        assert_eq!(place.ask(&["unset", name]), expected);
+    }
+    // It counts for those that wait already.
+    next.exit_with(2);
+    assert_eq!(
+        place.ask(&["settings"]).lines().count(),
+        usual.lines().count()
+    );
+    for name in ["tape", "commands.make", "slot"] {
+        let errors = place.refused(&["unset", name], 2);
+        let expected = format!("there is no setting named {name}");
+        assert!(errors.contains(&expected), "{errors}");
+    }
+    for words in [&["unset"][..], &["unset", "slots", "3"]] {
+        let errors = place.refused(words, 2);
+        assert!(errors.contains("unset needs the name of a setting"));
+    }
+    place.let_go("first", first);
+}
+
+#[test]
 fn a_file_changed_by_hand_counts_too() {
     let place = Place::with("slots 1");
     let first = place.hold(&[], "first");

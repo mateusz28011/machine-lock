@@ -19,12 +19,13 @@ use crate::jobs::{flood, look};
 pub const HANG: Duration = Duration::from_secs(30);
 
 /// The variables that a command may be told, in the order in which its markers have them.
-const TOLD: [&str; 6] = [
+const TOLD: [&str; 7] = [
     "MACHINE_LOCK_HELD",
     "MACHINE_LOCK_JOBS",
     "MACHINE_LOCK_REQUESTER",
     "CMAKE_BUILD_PARALLEL_LEVEL",
     "CARGO_BUILD_JOBS",
+    "PYTEST_XDIST_AUTO_NUM_WORKERS",
     "OWN_JOBS",
 ];
 
@@ -303,6 +304,15 @@ impl Place {
         value.cloned().unwrap_or_default()
     }
 
+    /// When a command that adds the time to its file did so last.
+    pub fn last_beat(&self, name: &str) -> u128 {
+        let beats = fs::read_to_string(self.marker(name, "beat")).expect("a file");
+        // The last line may be cut.
+        let whole = beats.rsplit_once('\n').expect("a line").0;
+        let last = whole.lines().last().expect("a line");
+        last.parse().expect("a time")
+    }
+
     /// Checks that `earlier` had ended before `later` started.
     pub fn assert_order(&self, earlier: &str, later: &str) {
         let end = self.wait_for(earlier, "done").time;
@@ -414,7 +424,8 @@ pub fn without_times(text: &str) -> String {
 ///   that code
 /// - `leave`: starts `hold` as `NAME-left`, which nobody waits for, and ends
 /// - `launch WORDS`: runs the words as a command of its own and waits for it
-/// - `stubborn`: `hold`, but it does not listen to TERM once it wrote `NAME.ready`
+/// - `stubborn`: `hold`, but it does not listen to TERM once it wrote `NAME.ready`, and it adds the
+///   time to `NAME.beat` for as long as it runs
 /// - `tree`: `hold` together with a child that holds as `NAME-child`
 /// - `serve`: `leave`, and what stays keeps the output open
 /// - `say CODE LINES`: writes the lines to its output and ends with that code
@@ -464,6 +475,7 @@ pub fn helper() {
     mark("started");
     let deadline = Instant::now() + 2 * HANG;
     let mut code = 0;
+    let beats = || fs::File::create(place.marker(&name, "beat")).expect("a file");
     match mode.as_str() {
         "go" => {}
         "exit" => code = words.next().and_then(|word| word.parse().ok()).unwrap(),
@@ -481,7 +493,11 @@ pub fn helper() {
                 interrupts::catch();
                 mark("ready");
             }
+            let mut beats = (mode == "stubborn").then(beats);
             while !place.has(&name, "release") {
+                if let Some(beats) = &mut beats {
+                    let _ = writeln!(beats, "{}", now());
+                }
                 if interrupts::CAUGHT.swap(false, Ordering::SeqCst) {
                     mark("interrupted");
                 }
@@ -505,7 +521,7 @@ pub fn helper() {
             code = status.expect("a command").code().unwrap_or(92);
         }
         "beat" => {
-            let mut beats = fs::File::create(place.marker(&name, "beat")).expect("a file");
+            let mut beats = beats();
             while place.root.exists() && Instant::now() < deadline {
                 let _ = writeln!(beats, "{}", now());
                 thread::sleep(Duration::from_millis(1));

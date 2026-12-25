@@ -118,7 +118,7 @@ mod tests {
             "cargo" = "--use cores=1"
             "cargo bench" = "--exclusive"
             "pytest tests/timing" = "--exclusive"
-            "./gradlew" = "--use cores=6,memory=8"
+            "./gradlew" = "--use cores=6,memory=8 --run-limit 1h"
         "#;
         let rules = parse(text).unwrap();
         for (command, expected) in [

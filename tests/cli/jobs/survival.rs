@@ -9,7 +9,7 @@ use super::support::Watcher;
 use crate::support::{HANG, Place};
 
 /// Runs the command below a helper, which owns the job. On Unix there is a shell between them.
-fn owned(place: &Place, command: &Command) -> Watcher {
+pub fn owned(place: &Place, command: &Command) -> Watcher {
     let words = place.helper("launch", "owner");
     let mut owner = Command::new(&words[0]);
     owner.args(&words[1..]);

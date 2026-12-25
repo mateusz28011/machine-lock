@@ -15,7 +15,7 @@ fn a_waiting_job_says_so_then_that_it_runs_and_then_how_it_ended() {
     let why = "a command runs alone on the machine · in the way: 1";
     let first_line = |id, ahead| {
         let how = format!("if this call is cut off: machine-lock wait {id}");
-        format!("job {id} waiting · {ahead} ahead · {why} · {how}\n")
+        format!("job {id} waiting · {ahead} ahead · {why} · starts by itself · {how}\n")
     };
     assert_eq!(second.text, first_line(2, 0));
     assert_eq!(third.text, first_line(3, 1));
@@ -110,10 +110,14 @@ fn a_job_that_does_the_same_is_named_and_not_joined() {
     let mut first = place.hold_job(&[], "same");
     let mut second = Watcher::new(place.run(&["--label", "again"], "hold", "same"));
     second.expect_line("job 2 running");
-    second.expect_line("The same command in this folder: job 1 running");
+    second.expect_line(
+        "job 1 runs the same command here · this is a separate run; to stop it: machine-lock \
+         cancel 2",
+    );
     let third = place.run(&["--answer-in", "0s"], "hold", "same");
     let third = Watcher::new(third).finish();
-    let expected = "The same command in this folder: job 2 running, job 1 running\n\
+    let expected = "jobs 2, 1 run the same command here · this is a separate run; to stop it: \
+                    machine-lock cancel 3\n\
                     job 3 waiting · 0 ahead · needs slots=1, 0 of 2 free · in the way: 1, 2 · \
                     waiting 0s\n\
                     Continue: machine-lock wait 3\n";
@@ -125,6 +129,89 @@ fn a_job_that_does_the_same_is_named_and_not_joined() {
     first.finish().expect(0, "passed");
     second.finish().expect(0, "passed");
     place.wait(3).expect(0, "passed");
+}
+
+#[test]
+fn a_job_that_waits_to_do_the_same_is_named_too() {
+    let place = Place::for_jobs();
+    let mut first = place.hold_job(&["--exclusive"], "first");
+    let mut second = place.queue_job(&[], "go", "same");
+    let mut third = place.queue_job(&[], "go", "same");
+    third.expect_line("job 2 waits to run the same command here");
+    place.release("first");
+    for job in [&mut first, &mut second, &mut third] {
+        job.finish().expect(0, "passed");
+    }
+}
+
+#[test]
+fn a_command_that_has_ended_does_not_keep_the_usual_limit_away() {
+    let place = Place::for_jobs();
+    place.start(&[], "go", "ended").succeed();
+    let mut command = place.run(&[], "hold", "job");
+    command
+        .env("MACHINE_LOCK_HELD", format!("1:{}", place.pool.display()))
+        .env("MACHINE_LOCK_ANSWER_IN", "0s");
+    Watcher::new(command).finish().expect(75, "job 2 running");
+    place.release("job");
+    place.wait(2).expect(0, "passed");
+}
+
+#[test]
+fn a_run_limit_ends_a_job_and_does_not_count_the_time_in_the_queue() {
+    let place = Place::for_jobs();
+    let mut first = place.hold_job(&["--exclusive"], "first");
+    let mut second = place.queue_job(&["--run-limit", "0.3s"], "tree", "second");
+    let queued_at = place.job_record(2)["request"]["queued_at"].as_u64();
+    let limit_ago = || crate::support::now() / 1_000_000 - 300;
+    wait_until("more than its limit", || {
+        (limit_ago() > queued_at.unwrap().into()).then_some(())
+    });
+    place.release("first");
+    first.finish().expect(0, "passed");
+    let answer = second.finish();
+    let reason = "stopped after 0.3s (--run-limit)";
+    answer.expect(1, &format!("job 2 failed · {reason} · waited "));
+    assert!(
+        answer.text.contains(&format!("\nmachine-lock: {reason}\n")),
+        "{answer:?}"
+    );
+    assert!(place.job_record(2)["ran_ms"].as_u64() >= Some(300));
+    assert!(!place.has("second", "done"));
+    let json = place.answer(&["wait", "2", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+    assert_eq!(
+        (&json["state"], &json["reason"], &json["exit_code"]),
+        (&"failed".into(), &reason.into(), &serde_json::Value::Null)
+    );
+    // Its place is free, and nothing of it runs.
+    let options = ["--try", "--exclusive", "--run-limit", "1h"];
+    let next = Watcher::new(place.run(&options, "go", "next")).finish();
+    next.expect(0, "passed");
+}
+
+#[test]
+fn a_run_limit_can_be_a_setting_or_a_rule_and_means_nothing_without_run() {
+    let place = Place::with("defaults.run_limit 0.1s\njobs.stop_after 0.3s");
+    let answer = Watcher::new(place.run(&[], "hold", "usual")).finish();
+    answer.expect(1, "failed · stopped after 0.1s (defaults.run_limit)");
+    let program = place.helper("hold", "ruled").remove(0);
+    let rule = format!("commands.{}", program.display());
+    place.set(&rule, "--run-limit 0.2s");
+    let answer = Watcher::new(place.run(&[], "hold", "ruled")).finish();
+    answer.expect(1, "failed · stopped after 0.2s (--run-limit)");
+    let mut unlimited = Watcher::new(place.run(&["--run-limit", "none"], "hold", "unlimited"));
+    let wrapped = place.hold(&[], "wrapped");
+    let begun = place.record("wrapped").unwrap()["granted_at"].as_u64();
+    wait_until("more than its limit", || {
+        (crate::support::now() / 1_000_000 - 300 > begun.unwrap().into()).then_some(())
+    });
+    place.let_go("wrapped", wrapped);
+    place.release("unlimited");
+    unlimited.finish().expect(0, "passed");
+    let errors = place.refused(&["--run-limit", "1h", "program"], 2);
+    let expected = "machine-lock: --run-limit is only for `machine-lock run`\nusage: ";
+    assert!(errors.starts_with(expected), "{errors}");
 }
 
 #[test]

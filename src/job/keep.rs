@@ -1,47 +1,40 @@
 //! What is kept of jobs that are over, and for how long.
 
 use std::fs;
-use std::io;
 use std::time::{Duration, SystemTime};
 
 use super::record::Jobs;
 use crate::settings::Settings;
 
-/// Whoever asked for a job may still be about to read its log.
+/// Whoever asked for a job may still be about to read its end and its log.
 const FRESH: Duration = Duration::from_secs(10 * 60);
 
-/// Removes jobs that ended more than `keep_days` ago, and the oldest logs beyond `keep_mb`. The result
-/// of a job whose log had to go can still be asked for.
+/// Removes jobs that ended more than `keep_days` ago, and then the logs beyond `keep_mb` of those that
+/// ended first. The result of a job whose log had to go can still be asked for.
 pub fn tidy(jobs: &Jobs, settings: &Settings) {
-    let oldest = Duration::from_secs(settings.keep_days.saturating_mul(24 * 60 * 60));
+    let days = Duration::from_secs(settings.keep_days.saturating_mul(24 * 60 * 60));
     let mut room = settings.keep_mb.saturating_mul(1_000_000);
-    for id in jobs.numbers() {
-        // Newest first, so the room is for the newest. What is live takes room and stays.
-        let size = fs::metadata(jobs.log(id)).map_or(0, |data| data.len());
-        let fits = size <= room;
-        room = room.saturating_sub(size);
-        if jobs.is_supervised(id) {
-            continue;
-        }
-        let Ok(age) = age(jobs, id) else {
-            continue;
-        };
+    let size = |id| fs::symlink_metadata(jobs.log(id)).map_or(0, |data| data.len());
+    let mut ended = Vec::new();
+    for (last_word, id) in jobs.by_last_word() {
+        let age = SystemTime::now().duration_since(last_word);
+        let age = age.unwrap_or_default();
         // What cannot be removed now has another chance after the next job.
-        if age > oldest {
+        if jobs.may_be_live(id) {
+            room = room.saturating_sub(size(id));
+        } else if age > days.max(FRESH) {
             let _ = fs::remove_dir_all(jobs.folder(id));
-        } else if !fits && age > FRESH {
-            let _ = fs::remove_file(jobs.log(id));
+        } else {
+            ended.push((id, age));
         }
     }
-}
-
-/// The time since the last word about the job. A folder without a record is of a job that is just
-/// being made, or whose supervisor was killed in that moment.
-fn age(jobs: &Jobs, id: u64) -> io::Result<Duration> {
-    let folder = jobs.folder(id);
-    let data = fs::metadata(folder.join("record.json")).or_else(|_| fs::metadata(folder))?;
-    let age = SystemTime::now().duration_since(data.modified()?);
-    Ok(age.unwrap_or_default())
+    for (id, age) in ended {
+        let size = size(id);
+        if size > room && age > FRESH {
+            let _ = fs::remove_file(jobs.log(id));
+        }
+        room = room.saturating_sub(size);
+    }
 }
 
 #[cfg(test)]
@@ -91,10 +84,53 @@ mod tests {
         drop(owns);
         let limits = built_in_settings();
         tidy(&jobs, &limits);
-        assert_eq!(jobs.numbers(), [3, 1]);
+        assert_eq!(jobs.numbers(), [1, 3]);
         drop(live);
         tidy(&jobs, &limits);
         assert_eq!(jobs.numbers(), [3]);
+        fs::remove_dir_all(pool).unwrap();
+    }
+
+    #[test]
+    fn nobody_loses_the_end_of_a_job_that_was_just_over() {
+        let (pool, jobs, owns) = pool("machine-lock-keep-none", &[(1, 1), (1, 11)]);
+        drop(owns);
+        let mut limits = built_in_settings();
+        (limits.keep_days, limits.keep_mb) = (0, 0);
+        tidy(&jobs, &limits);
+        assert_eq!((jobs.numbers(), logs(&jobs)), (vec![1], vec![1]));
+        fs::remove_dir_all(pool).unwrap();
+    }
+
+    /// The supervisor was killed, and the command still has its place in the pool.
+    #[test]
+    fn a_job_stays_as_long_as_its_command_may_run() {
+        let ended = [(1, 9 * DAY), (1, 9 * DAY), (1, 9 * DAY)];
+        let (pool, jobs, owns) = pool("machine-lock-keep-live", &ended);
+        drop(owns);
+        let requests = pool.join("requests");
+        fs::create_dir(&requests).unwrap();
+        let lease = fs::File::create(requests.join("1.lease")).unwrap();
+        lease.lock().unwrap();
+        // Nobody can tell what this one is.
+        fs::create_dir(requests.join("2.lease")).unwrap();
+        tidy(&jobs, &built_in_settings());
+        assert_eq!((jobs.numbers(), logs(&jobs)), (vec![1, 2], vec![1, 2]));
+        drop(lease);
+        tidy(&jobs, &built_in_settings());
+        assert_eq!(jobs.numbers(), [2]);
+        fs::remove_dir_all(pool).unwrap();
+    }
+
+    #[test]
+    fn the_first_to_end_makes_room_first_and_old_jobs_take_none() {
+        let ended = [(400, 20), (400, 60), (400, 40), (900, 9 * DAY)];
+        let (pool, jobs, owns) = pool("machine-lock-keep-order", &ended);
+        drop(owns);
+        let mut limits = built_in_settings();
+        limits.keep_mb = 1;
+        tidy(&jobs, &limits);
+        assert_eq!((jobs.numbers(), logs(&jobs)), (vec![1, 2, 3], vec![1, 3]));
         fs::remove_dir_all(pool).unwrap();
     }
 
@@ -108,7 +144,7 @@ mod tests {
         limits.keep_mb = 1;
         // The last one has just ended. It takes most of the room, and is not removed itself.
         tidy(&jobs, &limits);
-        assert_eq!(logs(&jobs), [5, 1]);
+        assert_eq!(logs(&jobs), [1, 5]);
         assert_eq!(jobs.look(2).unwrap().state(), State::Passed);
         drop(live);
         tidy(&jobs, &limits);

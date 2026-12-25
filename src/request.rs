@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::ledger::now;
-use crate::options::{Amount, Need, Options};
+use crate::options::{Amount, Need, Options, RUN_LIMIT};
 use crate::owner::Owner;
 use crate::project::{Project, best};
 use crate::record::{Record, State};
@@ -13,16 +13,20 @@ use crate::settings::Settings;
 /// A pass reads the records of everybody, so a very long command line is cut in them.
 const LONGEST_COMMAND: usize = 1000;
 const LONGEST_LABEL: usize = 200;
+/// The source of what nobody asked for.
+const DEFAULT: &str = "the default";
 
 /// A command, with everything decided that it asks for.
 pub struct Request {
     pub need: Need,
     pub priority: i64,
     pub timeout: Option<Duration>,
+    /// How long it may run if it is a job.
+    pub run_limit: Option<Duration>,
     pub only_now: bool,
     label: Option<String>,
-    /// Where the need, the priority and the timeout come from.
-    pub sources: [String; 3],
+    /// Where the need, the priority, the timeout and the limit come from.
+    pub sources: [String; 4],
     /// Whether anybody asked for this need, or it is only the default.
     pub own_need: bool,
     project: String,
@@ -53,7 +57,7 @@ impl Request {
             places.push((place(&rule.key, settings_file), rule.options.clone()));
         }
 
-        let default = || "the default".to_owned();
+        let default = || DEFAULT.to_owned();
         let need = first(&places, |options| options.need.clone());
         let own_need = need.is_some();
         let (need, need_from) = need.unwrap_or_else(|| (settings.need.clone(), default()));
@@ -61,14 +65,18 @@ impl Request {
         let (priority, priority_from) = priority.unwrap_or_else(|| (0, default()));
         let timeout = first(&places, |options| options.timeout);
         let (timeout, timeout_from) = timeout.unwrap_or_else(|| (settings.timeout, default()));
+        let run_limit = first(&places, |options| options.run_limit);
+        let (run_limit, run_limit_from) =
+            run_limit.unwrap_or_else(|| (settings.run_limit, default()));
         let label = first(&places, |options| options.label.clone());
         Ok(Request {
             need,
             priority,
             timeout,
+            run_limit,
             only_now: places.iter().any(|(_, options)| options.only_now),
             label: label.map(|(label, _)| label.chars().take(LONGEST_LABEL).collect()),
-            sources: [need_from, priority_from, timeout_from],
+            sources: [need_from, priority_from, timeout_from, run_limit_from],
             own_need,
             project: project.root.to_string_lossy().into_owned(),
             folder: folder.to_string_lossy().into_owned(),
@@ -94,11 +102,21 @@ impl Request {
             owner: self.owner.clone(),
             pid: std::process::id(),
             without_place: None,
+            inside: None,
             queued_at: now(),
             granted_at: None,
             reason: None,
             other: Default::default(),
         }
+    }
+
+    /// The time that the command may run as a job, and who says so.
+    pub fn limit_of_the_run(&self) -> Option<(Duration, &'static str)> {
+        let source = match self.sources[3] == DEFAULT {
+            true => "defaults.run_limit",
+            false => RUN_LIMIT,
+        };
+        self.run_limit.map(|limit| (limit, source))
     }
 
     /// Whether the command can run with what `outer` has.
@@ -159,6 +177,7 @@ mod tests {
             ("exclusive", "cores=64,tape=all", true),
             ("cores=all", "exclusive", false),
             ("cores=8,memory=16", "cores=8", true),
+            ("cores=8", "none", true),
             ("cores=8,memory=16", "cores=2,memory=16", true),
             ("cores=8", "cores=9", false),
             ("cores=8", "cores=2,gpu=1", false),

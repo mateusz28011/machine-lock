@@ -22,8 +22,8 @@ const ENOUGH_RUNS: usize = 3;
 pub fn status(record: &Record) -> i32 {
     match record.state() {
         State::Passed => 0,
-        // Without either, it was not the command that failed.
-        State::Failed if record.exit_code.is_none() && record.signal.is_none() => 2,
+        // Then it was not the command that failed.
+        State::Failed if record.ran_ms.is_none() => 2,
         State::Failed => 1,
         State::Waiting | State::Running => 75,
         State::GaveUp => 124,
@@ -117,6 +117,10 @@ pub fn headline(record: &Record, note: Option<&str>, now: u64) -> String {
     let ran = ran(record, now);
     let ran_text = precisely(ran.unwrap_or_default());
     let reason = record.request.reason.as_deref();
+    let left = match record.is_left {
+        true => " · some of its processes did not end",
+        false => "",
+    };
     match record.state() {
         State::Waiting => {
             let begins = begins(id, note.or(Some("")));
@@ -129,15 +133,20 @@ pub fn headline(record: &Record, note: Option<&str>, now: u64) -> String {
         State::Passed => format!("job {id} passed · waited {waited} · ran {ran_text}"),
         State::Failed => {
             let failure = failure(record);
-            format!("job {id} failed · {failure} · waited {waited} · ran {ran_text}")
+            format!("job {id} failed · {failure} · waited {waited} · ran {ran_text}{left}")
         }
         State::Cancelled => {
             let reason = reason.unwrap_or("by somebody");
             let after = record.waited_ms.unwrap_or_default() + ran.unwrap_or_default();
-            format!("job {id} cancelled · {reason} · after {}", precisely(after))
+            let after = precisely(after);
+            format!("job {id} cancelled · {reason} · after {after}{left}")
         }
         State::Interrupted => {
-            format!("job {id} interrupted · its supervisor disappeared; the result is unknown")
+            let reason = reason.unwrap_or("nobody knows its result");
+            format!(
+                "job {id} interrupted · {reason}{left} · look at machine-lock status before you start \
+                 it again"
+            )
         }
         State::GaveUp => {
             let why = reason.map(|why| format!(" · {why}")).unwrap_or_default();
@@ -261,6 +270,14 @@ mod tests {
             signal,
             ..over(State::Failed)
         };
+        let never_ran = Record {
+            ran_ms: None,
+            ..over(State::Failed)
+        };
+        let is_left = |record: Record| Record {
+            is_left: true,
+            ..record
+        };
         let cancelled = Record {
             waited_ms: Some(2_000),
             ran_ms: Some(70_000),
@@ -294,20 +311,38 @@ mod tests {
                  error[E0308]: mismatched types\n218 passed\nLog: machine-lock log 12",
             ),
             (
-                because("the lock is gone", failed(None, None)),
+                because("the lock is gone", never_ran),
                 2,
-                "job 12 failed · the lock is gone · waited 42s · ran 3m 18s\n\
+                "job 12 failed · the lock is gone · waited 42s · ran 0s\n\
                  error[E0308]: mismatched types\n218 passed\nLog: machine-lock log 12",
             ),
             (
-                because("by `machine-lock cancel`", cancelled),
+                because("stopped after 3m (--run-limit)", failed(None, None)),
+                1,
+                "job 12 failed · stopped after 3m (--run-limit) · waited 42s · ran 3m 18s\n\
+                 error[E0308]: mismatched types\n218 passed\nLog: machine-lock log 12",
+            ),
+            (
+                because("by `machine-lock cancel`", cancelled.clone()),
                 130,
                 "job 12 cancelled · by `machine-lock cancel` · after 1m 12s",
             ),
             (
+                because("by Ctrl-C", is_left(cancelled)),
+                130,
+                "job 12 cancelled · by Ctrl-C · after 1m 12s · some of its processes did not end",
+            ),
+            (
                 over(State::Interrupted),
                 125,
-                "job 12 interrupted · its supervisor disappeared; the result is unknown",
+                "job 12 interrupted · nobody knows its result · look at machine-lock status before \
+                 you start it again",
+            ),
+            (
+                because("a reason", is_left(over(State::Interrupted))),
+                125,
+                "job 12 interrupted · a reason · some of its processes did not end · look at \
+                 machine-lock status before you start it again",
             ),
             (
                 because("2 ahead", gave_up),
