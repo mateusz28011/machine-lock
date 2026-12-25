@@ -339,6 +339,10 @@ mod tests {
             "RUN make | grep -c error | tail -1",
             "{ RUN make && RUN cargo test; } 2>&1 | tee log",
             "results=($(ML cargo test -- --list) make)",
+            // The last assignment counts.
+            "export MACHINE_LOCK=off; export MACHINE_LOCK=on; RUN make",
+            "export MACHINE_LOCK=off A=1 MACHINE_LOCK=; RUN make",
+            "MACHINE_LOCK=off MACHINE_LOCK=on RUN make",
         ];
         for case in cases {
             let text = case.replace("RUN ", "").replace("ML ", "");
@@ -374,6 +378,7 @@ mod tests {
             "env MACHINE_LOCK=off cargo test",
             "export MACHINE_LOCK=off; make && cargo test",
             "export MACHINE_LOCK=off; (make); cargo test",
+            "export MACHINE_LOCK=on; export A=1 MACHINE_LOCK=off; make",
             "(export MACHINE_LOCK=off; make)",
             "MACHINE_LOCK=off sh -c 'cargo test'",
             // They ask for nothing.
@@ -411,6 +416,8 @@ mod tests {
             "ls # then: ; make",
             "bash scripts/ci.sh make",
             "bash -n scripts/test.sh",
+            "bash -nc 'make'",
+            "bash -n -c 'make'",
             "cat scripts/test.sh",
             "chmod +x scripts/test.sh && git add scripts/test.sh",
             "python3 -m py_compile tools/bench.py",
@@ -438,6 +445,10 @@ mod tests {
             ("git commit -m @'\nfix: don't run\ncargo test\n'@", 0),
             ("$env:MACHINE_LOCK='off'; cargo test", 0),
             ("$env:MACHINE_LOCK = \"off\"; make; cargo test", 0),
+            (
+                "$env:MACHINE_LOCK='off'; make; $env:MACHINE_LOCK=''; cargo test",
+                1,
+            ),
             ("$env:MACHINE_LOCK='off'; $env:A='b'; cargo test", 0),
             ("Write-Host @\"\n$(cargo test)\n\"@", 1),
         ] {

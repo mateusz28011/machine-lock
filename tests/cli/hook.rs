@@ -214,6 +214,9 @@ fn the_rules_count_of_the_folder_in_which_the_command_runs() {
     assert!(!is_refused("make", &web));
     assert!(!is_refused("make", nowhere));
     assert!(is_refused("cd ../api && make", &web));
+    assert!(is_refused("cd -- ../api && make", &web));
+    assert!(is_refused("cd -P ../api && make", &web));
+    assert!(is_refused("cd -L -- ../api && make", &web));
     assert!(!is_refused("(cd ../api && ls) && make", &web));
     let absolute = format!("cd '{}' && npm test", web.display());
     assert!(is_refused(&absolute, &api));

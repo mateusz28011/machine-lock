@@ -13,9 +13,8 @@ use crate::shell::{self, Call, Language, Step};
 const DEEPEST: usize = 5;
 /// No `cd` leads to a longer path than macOS has. Each folder on the way is searched for rules.
 const LONGEST_PATH: usize = 1024;
-/// The way past the queue for somebody who knows better, in front of the command. PowerShell has it as
-/// `$env:MACHINE_LOCK = 'off'`, a command of its own.
-const OFF: &str = "MACHINE_LOCK=off";
+/// The options of `cd` that do not change where it goes.
+const OF_CD: [&str; 3] = ["--", "-P", "-L"];
 /// The words of a shell among the wrappers: no other program can start them.
 const OF_SHELLS: [&str; 3] = ["time", "exec", "command"];
 
@@ -104,12 +103,19 @@ impl<'a> Search<'a> {
     fn follow(&mut self, words: &[String]) -> bool {
         match words {
             [export, variables @ ..] if export == "export" => {
-                self.is_off = self.is_off || variables.iter().any(|word| word == OFF);
+                let last = variables.iter().rev().find_map(|word| switch(word));
+                self.is_off = last.unwrap_or(self.is_off);
             }
             [variable, ..] if variable.starts_with("$env:") => {
-                self.is_off = self.is_off || words.concat() == format!("$env:{OFF}");
+                let assignment = words.concat().replacen("$env:", "", 1);
+                self.is_off = switch(&assignment).unwrap_or(self.is_off);
             }
-            [cd, folder] if cd == "cd" || cd == "Set-Location" => {
+            [cd, options @ .., folder]
+                if (cd == "cd" || cd == "Set-Location")
+                    && options
+                        .iter()
+                        .all(|option| OF_CD.contains(&option.as_str())) =>
+            {
                 // A folder that cannot be known leaves the last one.
                 let current = self.folder.clone().unwrap_or_default();
                 let is_real =
@@ -127,10 +133,14 @@ impl<'a> Search<'a> {
     pub fn command(&mut self, words: &[String]) -> Result<Option<Found>, String> {
         let is_assignment = |word: &&String| shell::assignment(word).is_some();
         let start = words.iter().take_while(is_assignment).count();
-        let off = words.iter().position(|word| word == OFF);
         let places = places(words, start, &self.settings.wrappers);
+        let (mut is_off, mut seen) = (self.is_off, 0);
         for (count, &place) in places.iter().enumerate() {
-            let is_off = self.is_off || off.is_some_and(|off| off < place);
+            let last = words[seen..place]
+                .iter()
+                .rev()
+                .find_map(|word| switch(word));
+            (is_off, seen) = (last.unwrap_or(is_off), place);
             let program = name(&words[place]);
             if is_off || program == "machine-lock" {
                 break;
@@ -308,6 +318,14 @@ fn wrapper(words: &[String], wrappers: &[String]) -> Option<usize> {
     wrappers.iter().filter_map(length).max()
 }
 
+/// Whether an assignment such as `MACHINE_LOCK=off` switches the queue off, the way past it for somebody
+/// who knows better, or on again. None if it is about something else. PowerShell has it as
+/// `$env:MACHINE_LOCK = 'off'`, a command of its own.
+fn switch(assignment: &str) -> Option<bool> {
+    let (name, value) = shell::assignment(assignment)?;
+    (name == "MACHINE_LOCK").then_some(value == "off")
+}
+
 /// The name of a program without its folder.
 fn name(program: &str) -> &str {
     let name = program.rsplit(std::path::is_separator).next();
@@ -337,7 +355,7 @@ fn interpreted(words: &[String]) -> Interpreted<'_> {
         if option.starts_with('-') {
             continue;
         }
-        if is_shell && option.contains('c') {
+        if is_shell && option.contains('c') && !option.contains('n') {
             let text = words.get(place + 1);
             return text.map_or(Interpreted::Other, |text| Interpreted::Text(text));
         }
