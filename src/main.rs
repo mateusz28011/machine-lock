@@ -97,7 +97,7 @@ Settings hold for everybody in the pool. `machine-lock settings` lists them with
   defaults.answer_in   how long `run` and `wait` take at most before they answer
   defaults.run_limit   how long a job may run before it is ended and counts as failed
   jobs.overcommit      how many build jobs a core gets when all slots are taken
-  jobs.memory          the GB that one build job is thought to need; more memory, more jobs
+  jobs.memory          the GB that one build job is thought to need; with a higher number fewer start
   jobs.variables       the variables that tell a command how many build jobs to start
   jobs.stop_after      how long a cancelled job has to end by itself before it is killed
   answer.lines         lines of output in the answer about a job that failed
