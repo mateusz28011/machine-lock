@@ -118,6 +118,7 @@ fn the_documents_name_only_options_that_there_are() {
         "--help",
         "--build",
         "--git",
+        "--global",
         "--interactive",
         "--locked",
         "--parallel",

@@ -41,33 +41,35 @@ usage: machine-lock [run] [options] [--] <command> [args...]
 Everything else is in `machine-lock --help`.";
 
 const HELP: &str = "\
-machine-lock runs the heavy commands of everybody on this machine, as many at once as there is room
-for. Put it in front of builds, tests and benchmarks.
+machine-lock is the queue for the heavy commands of everybody on this machine. As many run at once as
+there is room for. Put it in front of builds, tests and benchmarks.
 
-  machine-lock run [options] <command>   run it as a job and print a short result when it has ended
-  machine-lock wait ID                   the answer about a job that `run` did not wait for
-  machine-lock log ID [--tail N]         everything a job printed, or its last lines
+  machine-lock run [options] <command>   run it as a job, and print a short result when it has ended
+  machine-lock wait ID                   the result of a job, if the call of `run` was cut off
+  machine-lock log ID [--tail N]         everything that a job printed, or its last lines
   machine-lock cancel ID...              stop jobs
-  machine-lock status [--recent]         what runs, what waits and why, and what ended
-  machine-lock [options] <command>       run it here, with its own output and exit status
+  machine-lock status [--recent]         what runs, what waits and why, and which jobs have ended
+  machine-lock [options] <command>       run it here, for programs that need a terminal or input
   machine-lock explain [run] [options] <command>    what it would ask for and wait for; runs nothing
   machine-lock priority ID N             let a waiting command go earlier or later
   machine-lock settings                  every setting; to change one: machine-lock help settings
 
-`run` can take long: start it in the background if you can, and do not poll. If it is cut off, or
-says that the job goes on (status 75), call `machine-lock wait ID`. A job ends with the session that
-started it.
+`run` answers when the job has ended: start it in the background if you can, and leave it running. Its
+first line has the ID. If the call is cut off or ends with status 75, the job goes on: `machine-lock
+wait ID`. If the ID is lost: `machine-lock status --recent`. A job ends with the session that started it.
 
 Options, with or without `run`:
-  --use NAME[=N],...    what it needs, such as cores=4,memory=8
+  --use NAME[=N],...    what it needs, such as cores=4,memory=8. Each counts by itself: cores take no
+                        slot
   --all NAME            all there is of one resource
   --exclusive           the machine alone, for benchmarks. Without any of these three the project's
-                        .machine-lock.toml or the settings decide
+                        .machine-lock.toml or the settings decide; otherwise it is one slot
   --priority N          go before waiting commands with a lower number; 0 if not given
   --timeout DURATION    give up after 90s, 5m or 1h in the queue
   --try                 do not wait in the queue: status 4 if there is no room now
   --label TEXT          a name to show in `status`
 Options of `run`:
+  --run-limit DURATION  stop the command if it runs longer than this
   --answer-in DURATION  answer after this time at the latest; the job goes on. Also for `wait`
   --outlive-session     let the job go on when the session ends that started it
   --json                answer with one JSON object. Also for `wait`, `status` and `settings`
@@ -76,7 +78,7 @@ Do not set job counts: builds find theirs in MACHINE_LOCK_JOBS and in the variab
 `--` ends the options: `machine-lock -- status` runs a program named status.
 
 Exit status of `run` and `wait`: 0 passed, 1 failed, 2 wrong usage or an error of machine-lock, 3 no
-such job, 4 no room now (--try), 75 still waiting or running, 124 gave up waiting, 125 interrupted,
+such job, 4 no room now (--try), 75 still waiting or running, 124 gave up waiting, 125 nobody knows,
 130 cancelled. Without `run`: that of the command, or 2, 4, 124, 126 it cannot be run, 127 not
 found, 129 the process that asked is gone.
 Environment: MACHINE_LOCK_DIR directory of the pool, MACHINE_LOCK=off run without a place,

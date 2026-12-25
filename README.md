@@ -33,7 +33,9 @@ Or build it, with Rust 1.89 or newer:
 The [skill](skills/machine-lock/SKILL.md) in this repository teaches an agent when to use the queue, how
 to get its answers, and how to tune it:
 
-    npx skills add mateusz28011/machine-lock
+    npx skills add mateusz28011/machine-lock --global
+
+`npx skills update --global` keeps it up to date.
 
 Without skills, put this into `AGENTS.md`, or whatever file your agents read:
 
