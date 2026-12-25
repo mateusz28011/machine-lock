@@ -5,6 +5,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::duration::{show, show_limit};
+use crate::job::answer;
+use crate::job::record::{self as job, Jobs};
 use crate::ledger::now;
 use crate::pool::{Pool, Snapshot};
 use crate::record::Record;
@@ -12,8 +14,9 @@ use crate::request::Request;
 use crate::schedule::{self, Waiting};
 use crate::system;
 
-/// How much of a command line, and of a folder, is worth a place on the screen.
-const LONGEST_COMMAND: usize = 120;
+/// How much of a command line, of one of its words, and of a folder is worth a place on the screen.
+const LONGEST_COMMAND: usize = 200;
+const LONGEST_WORD: usize = 100;
 const LONGEST_PATH: usize = 400;
 
 /// Records are printed on one line, and other users may have written them.
@@ -44,24 +47,67 @@ fn since(time: u64) -> String {
     show(Duration::from_millis(now().saturating_sub(time)))
 }
 
-/// The number, the need, the time and the rest of a command's line. The first three are aligned.
+/// The first line that says something of a word that may be a whole script.
+fn shortened(word: &str) -> String {
+    let mut lines = word.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or_default();
+    let mark = lines.next().map_or("", |_| "...");
+    one_line(&format!("{first}{mark}"), LONGEST_WORD)
+}
+
+/// Whose command it is.
+fn who(record: &Record) -> String {
+    let owner = record
+        .owner
+        .as_ref()
+        .map(|owner| shortened(&owner.describe()));
+    match (record.job, owner) {
+        (true, Some(owner)) => format!("job of {owner}"),
+        (true, None) => "job".to_owned(),
+        (false, Some(owner)) => owner,
+        (false, None) => format!("pid {}", record.pid),
+    }
+}
+
+/// The number, what it has or how it ended, the time and the rest of a command's line. The first
+/// three are aligned.
 type Line = [String; 4];
 
-fn line(record: &Record, since_when: u64) -> Line {
-    let command = one_line(&record.words.join(" "), LONGEST_COMMAND);
+fn line(record: &Record, what: &str, time: String, ago: Option<String>) -> Line {
+    let label = record.label.as_ref();
+    let label = label
+        .map(|label| shortened(label) + ": ")
+        .unwrap_or_default();
+    let words: Vec<_> = record.words.iter().map(|word| shortened(word)).collect();
+    let command = one_line(&words.join(" "), LONGEST_COMMAND);
     let folder = one_line(&record.folder, LONGEST_PATH);
-    let mut rest = format!("{command}  ({folder}, pid {}", record.pid);
+    let mut rest = format!("{label}{command}  ({folder}, {}", who(record));
     if record.priority != 0 {
         rest += &format!(", priority {}", record.priority);
     }
-    if let Some(label) = &record.label {
-        rest += &format!(", {}", one_line(label, LONGEST_COMMAND));
+    if let Some(ago) = ago {
+        rest += &format!(", {ago} ago");
     }
-    let need = one_line(&record.need.to_string(), LONGEST_COMMAND);
-    [record.id.to_string(), need, since(since_when), rest + ")"]
+    let what = one_line(what, LONGEST_COMMAND);
+    [record.id.to_string(), what, time, rest + ")"]
 }
 
-pub fn status(pool: &Pool, snapshot: &Snapshot) -> String {
+/// A command that waits or runs, and the time since it does.
+fn live_line(record: &Record, since_when: u64) -> Line {
+    let need = record.need.to_string();
+    let what = record.without_place.as_deref().unwrap_or(&need);
+    line(record, what, since(since_when), None)
+}
+
+fn ended_line(record: &job::Record) -> Line {
+    let ran = Duration::from_millis(answer::ran(record, now()).unwrap_or_default());
+    let ended_at = record.ended_at;
+    let ago = ended_at.map(|time| answer::roughly(now().saturating_sub(time)));
+    line(&record.request, &answer::result(record), show(ran), ago)
+}
+
+/// `recent` are the jobs that ended last, if somebody wants to see them.
+pub fn status(pool: &Pool, snapshot: &Snapshot, recent: Option<&[job::Record]>) -> String {
     let in_use = schedule::in_use(&snapshot.running, &pool.settings.policy);
     let in_use: Vec<_> = in_use
         .iter()
@@ -80,26 +126,38 @@ pub fn status(pool: &Pool, snapshot: &Snapshot) -> String {
         let since = record.granted_at.unwrap_or(record.queued_at);
         let is_orphan = !system::is_alive(record.pid as i32);
         let note = is_orphan.then(|| {
-            "its machine-lock is gone, and what it started still runs and keeps the place"
-                .to_owned()
+            let how_to_stop = match record.job {
+                true => format!("; to stop it: machine-lock cancel {}", record.id),
+                false => String::new(),
+            };
+            format!(
+                "its machine-lock is gone, and what it started still runs and keeps the \
+                 place{how_to_stop}"
+            )
         });
-        (line(record, since), note)
+        (live_line(record, since), note)
     });
     let waiting = snapshot.waiting.iter().map(|(record, waiting)| {
-        let line = line(record, record.queued_at);
+        let line = live_line(record, record.queued_at);
         (line, Some(why(waiting)))
     });
     let (running, waiting): (Vec<_>, Vec<_>) = (running.collect(), waiting.collect());
+    let ended = recent.unwrap_or_default().iter();
+    let ended: Vec<_> = ended.map(|record| (ended_line(record), None)).collect();
     let width = |column: usize| {
-        let lines = running.iter().chain(&waiting);
+        let lines = running.iter().chain(&waiting).chain(&ended);
         let widths = lines.map(|(line, _)| line[column].chars().count());
         widths.max().unwrap_or(0)
     };
     let widths = [width(0), width(1), width(2)];
-    for (lines, some, none) in [
+    let mut lists = vec![
         (&running, "running:", "nothing runs"),
         (&waiting, "waiting, first to last:", "nothing waits"),
-    ] {
+    ];
+    if recent.is_some() {
+        lists.push((&ended, "ended, last first:", "no job has ended"));
+    }
+    for (lines, some, none) in lists {
         text += if lines.is_empty() { none } else { some };
         text += "\n";
         for ([id, need, time, rest], note) in lines {
@@ -113,7 +171,23 @@ pub fn status(pool: &Pool, snapshot: &Snapshot) -> String {
     text.trim_end().to_owned()
 }
 
-pub fn status_json(pool: &Pool, snapshot: &Snapshot) -> Value {
+/// A job that ended, with the fields that it had while it was live and those of its answer.
+fn ended_json(record: &job::Record, jobs: &Jobs) -> Value {
+    let mut value = json!(record.request);
+    let answer = json!(answer::fields(record, jobs.kept_log(record.id()), now()));
+    for (name, field) in answer.as_object().into_iter().flatten() {
+        value[name] = field.clone();
+    }
+    value["ended_at"] = json!(record.ended_at);
+    value
+}
+
+pub fn status_json(
+    pool: &Pool,
+    snapshot: &Snapshot,
+    recent: Option<&[job::Record]>,
+    jobs: &Jobs,
+) -> Value {
     let in_use = schedule::in_use(&snapshot.running, &pool.settings.policy);
     let resources: serde_json::Map<_, _> = in_use
         .into_iter()
@@ -133,13 +207,18 @@ pub fn status_json(pool: &Pool, snapshot: &Snapshot) -> Value {
             value
         })
         .collect();
-    json!({
+    let mut status = json!({
         "pool": pool.directory().to_string_lossy(),
         "resources": resources,
         "running": snapshot.running,
         "waiting": waiting,
         "problem": snapshot.problem,
-    })
+    });
+    if let Some(recent) = recent {
+        let ended = recent.iter().map(|record| ended_json(record, jobs));
+        status["ended"] = ended.collect();
+    }
+    status
 }
 
 pub fn settings(pool: &Pool) -> String {
@@ -217,5 +296,13 @@ mod tests {
             "\u{1f980}..."
         );
         assert_eq!(one_line("1234", 4), "1234");
+    }
+
+    #[test]
+    fn a_script_is_shown_by_its_first_line() {
+        assert_eq!(shortened("\n  set -e\n  make\n"), "set -e...");
+        assert_eq!(shortened("cargo"), "cargo");
+        let long = shortened(&"x".repeat(5000));
+        assert_eq!(long, "x".repeat(97) + "...");
     }
 }

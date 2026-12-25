@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::options::Need;
+use crate::owner::Owner;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -28,8 +29,17 @@ pub struct Record {
     pub words: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Whether `run` started it, so that its output and its end are kept.
+    #[serde(default)]
+    pub job: bool,
+    /// The program that asked for it, such as an agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Owner>,
     /// The machine-lock that speaks for the command.
     pub pid: u32,
+    /// Why it runs without a place of its own. Then it counts for nothing in the pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub without_place: Option<String>,
     /// Times are in milliseconds since 1970 and only for people: nothing is decided by them.
     pub queued_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

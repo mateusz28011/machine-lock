@@ -13,6 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use crate::jobs::{flood, look};
+
 /// Far longer than anything here takes. Reaching it is a failure, never a result.
 pub const HANG: Duration = Duration::from_secs(30);
 
@@ -211,7 +213,9 @@ impl Place {
     pub fn helper(&self, mode: &str, name: &str) -> Vec<OsString> {
         let program = env::current_exe().expect("this program has a path");
         let mut words = vec![program.into_os_string()];
-        words.extend(["helper", "--exact", "--nocapture", "--"].map(OsString::from));
+        // Without the third one, the first lines of the output are not the command's.
+        let options = ["helper", "--exact", "--nocapture", "--quiet", "--"];
+        words.extend(options.map(OsString::from));
         words.push(mode.into());
         words.push(self.root.clone().into());
         words.push(name.into());
@@ -388,6 +392,19 @@ impl Job {
     }
 }
 
+/// The text with every time of whole seconds as `0s`: nobody knows how busy the machine is.
+pub fn without_times(text: &str) -> String {
+    let word = |word: &str| {
+        let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
+        let is_time = rest.len() < word.len() && rest.trim_end() == "s";
+        match is_time {
+            true => format!("0{rest}"),
+            false => word.to_owned(),
+        }
+    };
+    text.split_inclusive([' ', '\n']).map(word).collect()
+}
+
 /// The helper program. Its words after `--` are a mode, the test's directory and a name:
 ///
 /// - `go`: writes `NAME.started` and `NAME.done`, and ends
@@ -397,6 +414,12 @@ impl Job {
 ///   that code
 /// - `leave`: starts `hold` as `NAME-left`, which nobody waits for, and ends
 /// - `launch WORDS`: runs the words as a command of its own and waits for it
+/// - `stubborn`: `hold`, but it does not listen to TERM once it wrote `NAME.ready`
+/// - `tree`: `hold` together with a child that holds as `NAME-child`
+/// - `serve`: `leave`, and what stays keeps the output open
+/// - `say CODE LINES`: writes the lines to its output and ends with that code
+/// - `flood`: writes 200 MB in lines, one of which names an error
+/// - `look`: writes what it finds around itself
 /// - `beat`: adds the time to `NAME.beat` every millisecond for as long as it runs
 pub fn helper() {
     let mut words = env::args().skip_while(|word| word != "--").skip(1);
@@ -418,12 +441,25 @@ pub fn helper() {
             variables.join("\n")
         );
         // Renamed, so that nobody reads half of it.
-        let draft = place.marker(&name, &format!("{event}-draft"));
+        let draft = format!("{event}-draft-{}", std::process::id());
+        let draft = place.marker(&name, &draft);
         if fs::write(&draft, text).is_err()
             || fs::rename(&draft, place.marker(&name, event)).is_err()
         {
             exit(90); // The test is over and its directory is gone.
         }
+    };
+    // Not waited for on purpose: it holds until it is released, or the test is over.
+    let start = |name: &str, output: Stdio| {
+        let words = place.helper("hold", name);
+        let mut command = Command::new(&words[0]);
+        command.args(&words[1..]).stdin(Stdio::null());
+        command.stdout(output).stderr(Stdio::null());
+        #[cfg(windows)]
+        keep_stderr_to_this_process();
+        #[expect(clippy::zombie_processes)]
+        command.spawn().expect("a process");
+        place.wait_for(name, "started");
     };
     mark("started");
     let deadline = Instant::now() + 2 * HANG;
@@ -431,7 +467,15 @@ pub fn helper() {
     match mode.as_str() {
         "go" => {}
         "exit" => code = words.next().and_then(|word| word.parse().ok()).unwrap(),
-        "hold" | "insist" => {
+        "hold" | "insist" | "stubborn" | "tree" => {
+            #[cfg(unix)]
+            if mode == "stubborn" {
+                unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+                mark("ready");
+            }
+            if mode == "tree" {
+                start(&format!("{name}-child"), Stdio::null());
+            }
             if mode == "insist" {
                 code = words.next().and_then(|word| word.parse().ok()).unwrap();
                 interrupts::catch();
@@ -447,19 +491,14 @@ pub fn helper() {
                 thread::sleep(Duration::from_millis(5));
             }
         }
-        "leave" => {
-            let left = format!("{name}-left");
-            let words = place.helper("hold", &left);
-            let mut command = Command::new(&words[0]);
-            command.args(&words[1..]).stdin(Stdio::null());
-            command.stdout(Stdio::null()).stderr(Stdio::null());
-            #[cfg(windows)]
-            keep_stderr_to_this_process();
-            // Not waited for on purpose. The helper itself ends at once.
-            #[expect(clippy::zombie_processes)]
-            command.spawn().expect("a process to leave behind");
-            place.wait_for(&left, "started");
+        "leave" => start(&format!("{name}-left"), Stdio::null()),
+        "serve" => start(&format!("{name}-left"), Stdio::inherit()),
+        "say" => {
+            code = words.next().and_then(|word| word.parse().ok()).unwrap();
+            words.for_each(|line| println!("{line}"));
         }
+        "flood" => flood(),
+        "look" => look(),
         "launch" => {
             let program = words.next().expect("a program");
             let status = Command::new(program).args(words).status();

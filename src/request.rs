@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use crate::ledger::now;
 use crate::options::{Amount, Need, Options};
+use crate::owner::Owner;
 use crate::project::{Project, best};
 use crate::record::{Record, State};
 use crate::settings::Settings;
 
-/// A record is for people too, so a very long command line is cut in it.
+/// A pass reads the records of everybody, so a very long command line is cut in them.
 const LONGEST_COMMAND: usize = 1000;
 const LONGEST_LABEL: usize = 200;
 
@@ -26,7 +27,10 @@ pub struct Request {
     pub own_need: bool,
     project: String,
     folder: String,
-    words: Vec<String>,
+    /// All of them.
+    pub words: Vec<String>,
+    pub job: bool,
+    pub owner: Option<Owner>,
 }
 
 impl Request {
@@ -68,7 +72,9 @@ impl Request {
             own_need,
             project: project.root.to_string_lossy().into_owned(),
             folder: folder.to_string_lossy().into_owned(),
-            words: shorten(words),
+            words: words.to_vec(),
+            job: false,
+            owner: None,
         })
     }
 
@@ -82,9 +88,12 @@ impl Request {
             passed: 0,
             project: self.project.clone(),
             folder: self.folder.clone(),
-            words: self.words.clone(),
+            words: shorten(&self.words),
             label: self.label.clone(),
+            job: self.job,
+            owner: self.owner.clone(),
             pid: std::process::id(),
+            without_place: None,
             queued_at: now(),
             granted_at: None,
             reason: None,

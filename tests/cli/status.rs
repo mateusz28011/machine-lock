@@ -4,7 +4,7 @@ use std::fs;
 
 use serde_json::Value;
 
-use crate::support::Place;
+use crate::support::{Place, without_times};
 
 #[test]
 fn looking_at_a_new_pool_creates_no_file() {
@@ -27,24 +27,29 @@ fn it_prints_who_runs_who_waits_and_why() {
     let (mut d, _) = place.queue_up(&[], "go", "d");
     let text = place.ask(&["status"]);
     let lines: Vec<_> = text.lines().collect();
-    let expect = |line: &str, start: &str, pid: u32, end: &str| {
+    let expect = |line: &str, start: &str, end: &str| {
         assert!(line.starts_with(start), "{text}");
-        let folder = place.root.display();
-        let end = format!("  ({folder}, pid {pid}{end}");
+        assert!(
+            line.contains(&format!("  ({}, ", place.root.display())),
+            "{text}"
+        );
+        // These commands belong to this test.
+        let end = format!(" {}{end})", std::process::id());
         assert!(line.ends_with(&end), "{text}");
     };
     assert_eq!(lines.len(), 10, "{text}");
     assert!(lines[1].contains("cores 1 of "), "{text}");
     assert!(lines[1].ends_with("slots 2 of 2"), "{text}");
     assert_eq!(lines[2], "running:");
-    expect(lines[3], "  1  cores=1,slots=1  ", a.child.id(), ")");
-    expect(lines[4], "  2  slots=1          ", b.child.id(), ")");
+    expect(lines[3], "  1  cores=1,slots=1  ", "");
+    expect(lines[4], "  2  slots=1          ", "");
     assert_eq!(lines[5], "waiting, first to last:");
-    let end = ", priority 2, nightly run)";
-    expect(lines[6], "  3  exclusive        ", c.child.id(), end);
+    let line = without_times(lines[6]);
+    let start = "  3  exclusive        0s  nightly...: ";
+    expect(&line, start, ", priority 2");
     let why = "     0 ahead · needs the machine alone · in the way: 1, 2";
     assert_eq!(lines[7], why);
-    expect(lines[8], "  4  slots=1          ", d.child.id(), ")");
+    expect(lines[8], "  4  slots=1          ", "");
 
     let json: Value = serde_json::from_str(&place.ask(&["status", "--json"])).unwrap();
     assert_eq!(json["resources"]["slots"]["in_use"], 2);
@@ -57,6 +62,9 @@ fn it_prints_who_runs_who_waits_and_why() {
     };
     assert_eq!((ids("running"), ids("waiting")), (vec![1, 2], vec![3, 4]));
     assert_eq!(json["running"][0]["need"]["use"]["cores"], 1);
+    assert_eq!(json["running"][0]["pid"], a.child.id());
+    assert_eq!(json["running"][0]["job"], false);
+    assert_eq!(json["ended"], Value::Null);
     assert_eq!(json["waiting"][0]["blocked_by"], serde_json::json!([1, 2]));
     assert_eq!(json["waiting"][1]["ahead"], 1);
     assert_eq!(json["problem"], Value::Null);

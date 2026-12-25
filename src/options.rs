@@ -2,6 +2,7 @@
 //! in the settings.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
 use std::time::Duration;
 
@@ -102,6 +103,82 @@ pub fn parse_need(text: &str) -> Result<Need, String> {
     }
 }
 
+/// An option as it was written: `--name`, `--name VALUE` or `--name=VALUE`.
+pub struct Given<'a> {
+    pub name: &'a str,
+    value: Option<String>,
+    next: &'a mut dyn FnMut() -> Option<String>,
+}
+
+impl<'a> Given<'a> {
+    /// `next` gives the word that follows.
+    pub fn new(word: &'a str, next: &'a mut dyn FnMut() -> Option<String>) -> Self {
+        let (name, value) = match word.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_owned())),
+            None => (word, None),
+        };
+        Given { name, value, next }
+    }
+
+    pub fn value(&mut self, what: &str) -> Result<String, String> {
+        let value = self.value.take().or_else(&mut *self.next);
+        value.ok_or(format!("{} needs {what}", self.name))
+    }
+
+    /// The value as a length of time, or as no limit.
+    pub fn limit(&mut self) -> Result<Option<Duration>, String> {
+        let text = self.value("a duration, such as 10m")?;
+        duration::parse_limit(&text).map_err(|error| format!("{}: {error}", self.name))
+    }
+
+    /// Whoever took the option also has to have taken its value.
+    pub fn done(self) -> Result<(), String> {
+        match self.value {
+            Some(_) => Err(format!("{} takes no value", self.name)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Which words of a command line are options of this program.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Until {
+    /// The rest is a command, with options of its own.
+    FirstWord,
+    TheEnd,
+}
+
+/// Gives the options to `take`, which says whether it knows them, and returns the other words.
+pub fn split_args(
+    args: &[OsString],
+    until: Until,
+    mut take: impl FnMut(&mut Given) -> Result<bool, String>,
+) -> Result<Vec<OsString>, String> {
+    let mut words = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy();
+        if text == "--" {
+            break;
+        }
+        if !text.starts_with('-') {
+            words.push(arg.clone());
+            match until {
+                Until::FirstWord => break,
+                Until::TheEnd => continue,
+            }
+        }
+        let mut next = || Some(args.next()?.to_string_lossy().into_owned());
+        let mut given = Given::new(&text, &mut next);
+        if !take(&mut given)? {
+            return Err(format!("unknown option {text}"));
+        }
+        given.done()?;
+    }
+    words.extend(args.cloned());
+    Ok(words)
+}
+
 /// What one place, such as the command line or a rule, says. The rest is for the next place.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Options {
@@ -114,50 +191,33 @@ pub struct Options {
 }
 
 impl Options {
-    /// Takes `word` if it is one of these options, and with `next` its value. False if it is not.
-    pub fn take(
-        &mut self,
-        word: &str,
-        next: &mut dyn FnMut() -> Option<String>,
-    ) -> Result<bool, String> {
-        let (name, mut given) = match word.split_once('=') {
-            Some((name, value)) => (name, Some(value.to_owned())),
-            None => (word, None),
-        };
-        let mut value = |what: &str| {
-            let value = given.take().or_else(&mut *next);
-            value.ok_or(format!("{name} needs {what}"))
-        };
+    /// Takes the option if it is one of these. False if it is not.
+    pub fn take(&mut self, given: &mut Given) -> Result<bool, String> {
+        let name = given.name;
         let wrong = |error: String| format!("{name}: {error}");
         match name {
             "--exclusive" => self.add(Need::Exclusive)?,
             "--use" => {
-                let amounts = parse_amounts(&value("a resource, such as cores=4")?);
+                let amounts = parse_amounts(&given.value("a resource, such as cores=4")?);
                 self.add(Need::Use(amounts.map_err(wrong)?))?;
             }
             "--all" => {
-                let resource = value("the name of a resource")?;
+                let resource = given.value("the name of a resource")?;
                 if !is_resource_name(&resource) {
                     return Err(format!("--all: '{resource}' is no name of a resource"));
                 }
                 self.add(Need::Use([(resource, Amount::All)].into()))?;
             }
             "--priority" => {
-                let number = value("a number")?;
+                let number = given.value("a number")?;
                 self.priority = Some(parse_priority(&number).map_err(wrong)?);
             }
-            "--timeout" => {
-                let limit = value("a duration, such as 10m")?;
-                self.timeout = Some(duration::parse_limit(&limit).map_err(wrong)?);
-            }
+            "--timeout" => self.timeout = Some(given.limit()?),
             "--try" => self.only_now = true,
-            "--label" => self.label = Some(value("a text")?),
+            "--label" => self.label = Some(given.value("a text")?),
             _ => return Ok(false),
         }
-        match given {
-            Some(_) => Err(format!("{name} takes no value")),
-            None => Ok(true),
-        }
+        Ok(true)
     }
 
     fn add(&mut self, need: Need) -> Result<(), String> {
@@ -183,13 +243,12 @@ impl Options {
     /// The options of a rule, without a command.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut options = Options::default();
-        let mut words = split(text)?.into_iter();
-        while let Some(word) = words.next() {
-            if !options.take(&word, &mut || words.next())? {
-                return Err(format!("unknown option {word}"));
-            }
+        let words: Vec<OsString> = split(text)?.into_iter().map(OsString::from).collect();
+        let others = split_args(&words, Until::TheEnd, |given| options.take(given))?;
+        match others.first() {
+            Some(word) => Err(format!("unknown option {}", word.display())),
+            None => Ok(options),
         }
-        Ok(options)
     }
 }
 

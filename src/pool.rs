@@ -16,7 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::files::Stamp;
-use crate::ledger::{Ledger, Mutex, PATIENCE, Passed, SHORT_PATIENCE, built_in_settings};
+use crate::ledger::{Ledger, Mutex, PATIENCE, Passed, SHORT_PATIENCE, built_in_settings, now};
 use crate::options::{Amount, Need, Options};
 use crate::record::{Record, State};
 use crate::request::Request;
@@ -26,7 +26,17 @@ use crate::system;
 
 const JOBS: &str = "MACHINE_LOCK_JOBS";
 const FIRST_LOOK_AFTER: Duration = Duration::from_millis(50);
-const LONGEST_LOOK_AFTER: Duration = Duration::from_millis(250);
+
+/// How long to sleep before the next look at something that was waited for this long already. Whoever
+/// has waited for minutes does not mind another second.
+pub fn look_after(waited: Duration) -> Duration {
+    let longest = match waited.as_secs() {
+        0..10 => 250,
+        10..60 => 500,
+        _ => 1000,
+    };
+    (waited / 10).clamp(FIRST_LOOK_AFTER, Duration::from_millis(longest))
+}
 
 pub struct Pool {
     ledger: Ledger,
@@ -132,6 +142,34 @@ impl Pool {
             amounts.retain(|name, _| !matches!(outer.get(name), Some(Amount::Units(_))));
         }
         self.check(&need)
+    }
+
+    /// Writes a command down that starts now and takes no room from anybody, because `reason` says
+    /// so: it runs inside another command, for example.
+    pub fn enter(&self, request: &Request, reason: String) -> Result<Held, String> {
+        let mutex = self.ledger.lock_or_create()?;
+        let running = |id| Record {
+            state: State::Running,
+            granted_at: Some(now()),
+            without_place: Some(reason),
+            ..request.record(id)
+        };
+        let (id, lease) = self.ledger.add(&mutex, running)?;
+        Ok(Held {
+            entry: Entry {
+                ledger: self.ledger.clone(),
+                id,
+                lease: Some(lease),
+            },
+            jobs: self.settings.jobs(&request.need),
+            variables: Vec::new(),
+            is_a_place: false,
+        })
+    }
+
+    /// The command with this number, if it waits or runs. For the error see `Ledger::live`.
+    pub fn command(&self, id: u64) -> Result<Option<Record>, String> {
+        self.ledger.live(id)
     }
 
     /// Puts a command into the queue. It may have its place already when this returns.
@@ -382,8 +420,8 @@ impl Place {
         self.waiting.as_ref()
     }
 
-    /// Waits until the command may start. `go_on` is asked at every look, several times a second, and
-    /// also before a grant is taken: much can have happened while this process slept, and a command
+    /// Waits until the command may start. `go_on` is asked at every look (see `look_after`), and also
+    /// before a grant is taken: much can have happened while this process slept, and a command
     /// that nobody waits for any more must not start.
     pub fn wait(
         mut self,
@@ -420,7 +458,7 @@ impl Place {
                 }
             }
             self.pass_if_nobody_does();
-            let pause = (waited / 10).clamp(FIRST_LOOK_AFTER, LONGEST_LOOK_AFTER);
+            let pause = look_after(waited);
             let left = limit.map_or(pause, |limit| limit.saturating_sub(waited));
             thread::sleep(pause.min(left));
         }
@@ -465,7 +503,7 @@ impl Place {
         {
             let _ = ledger.pass(&mutex);
         }
-        self.next_pass = Instant::now() + ledger.next_pass_in().max(LONGEST_LOOK_AFTER);
+        self.next_pass = Instant::now() + ledger.next_pass_in().max(FIRST_LOOK_AFTER);
     }
 
     /// Leaves the queue and says why the command still had to wait, unless it does not any more.
@@ -494,6 +532,7 @@ impl Place {
             jobs: settings.jobs(&self.need),
             variables: settings.variables,
             entry: self.entry,
+            is_a_place: true,
         }
     }
 }
@@ -504,9 +543,16 @@ pub struct Held {
     entry: Entry,
     jobs: u64,
     variables: Vec<String>,
+    /// Not so for one that `enter` wrote down. Nobody can run inside that.
+    is_a_place: bool,
 }
 
 impl Held {
+    /// The number of the command.
+    pub fn id(&self) -> u64 {
+        self.entry.id
+    }
+
     /// The files that keep the place. Whoever inherits them open keeps it too.
     #[cfg(unix)]
     pub fn files(&self) -> impl Iterator<Item = &File> {
@@ -521,7 +567,10 @@ impl Held {
         // Whoever set this number means it for all of the variables.
         let jobs = given(JOBS).and_then(|jobs| jobs.to_str()?.parse::<u64>().ok());
         let jobs = jobs.unwrap_or(self.jobs).to_string();
-        let mut env = vec![("MACHINE_LOCK_HELD".to_owned(), held)];
+        let mut env = Vec::new();
+        if self.is_a_place {
+            env.push(("MACHINE_LOCK_HELD".to_owned(), held));
+        }
         let names = self.variables.iter().map(String::as_str);
         let free = names.chain([JOBS]).filter(|name| given(name).is_none());
         env.extend(free.map(|name| (name.to_owned(), jobs.clone())));

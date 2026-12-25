@@ -41,6 +41,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::core::BOOL;
 
+use crate::owner::{Process, Relative};
 use crate::pool::Held;
 use crate::{End, cannot_run, say};
 
@@ -69,7 +70,7 @@ pub fn die_by(signal: i32) -> ! {
     exit(128 + signal)
 }
 
-fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
+pub fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
     // A failed snapshot is -1, and every other failure is null.
     if handle.is_null() || handle as isize == -1 {
         return Err(io::Error::last_os_error());
@@ -77,14 +78,14 @@ fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
 
-fn succeeded(result: BOOL) -> io::Result<()> {
+pub fn succeeded(result: BOOL) -> io::Result<()> {
     if result == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-fn set_job_limits(job: &OwnedHandle, flags: u32) -> io::Result<()> {
+pub fn set_job_limits(job: &OwnedHandle, flags: u32) -> io::Result<()> {
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
     limits.BasicLimitInformation.LimitFlags = flags;
     succeeded(unsafe {
@@ -97,15 +98,16 @@ fn set_job_limits(job: &OwnedHandle, flags: u32) -> io::Result<()> {
     })
 }
 
-fn parent_pid() -> io::Result<u32> {
+/// The process in the system's list, which ends without it when it has just ended.
+fn entry_of(pid: u32) -> io::Result<PROCESSENTRY32W> {
     let snapshot = owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })?;
     let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
     entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
     succeeded(unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) })?;
-    while entry.th32ProcessID != std::process::id() {
+    while entry.th32ProcessID != pid {
         succeeded(unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) })?;
     }
-    Ok(entry.th32ParentProcessID)
+    Ok(entry)
 }
 
 fn open_process(pid: u32) -> io::Result<OwnedHandle> {
@@ -120,10 +122,34 @@ fn start_time(process: HANDLE) -> Option<u64> {
     Some(u64::from(start.dwHighDateTime) << 32 | u64::from(start.dwLowDateTime))
 }
 
+/// A process that has not ended. When there is none the error is `NotFound`, and another one when the
+/// system refuses to tell.
+pub fn process(pid: u32) -> io::Result<Relative> {
+    let nobody = || io::Error::from(io::ErrorKind::NotFound);
+    let process = open_process(pid).map_err(|error| {
+        // What the system says about a number that no process has.
+        let is_unknown = error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
+        if is_unknown { nobody() } else { error }
+    })?;
+    // Somebody may still have a handle of one that has ended.
+    if unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_OBJECT_0 {
+        return Err(nobody());
+    }
+    let start = start_time(process.as_raw_handle()).ok_or_else(io::Error::last_os_error)?;
+    let entry = entry_of(pid).map_err(|_| nobody())?;
+    let name = entry.szExeFile.split(|unit| *unit == 0).next().unwrap();
+    Ok(Relative {
+        process: Process { pid, start },
+        parent: entry.th32ParentProcessID,
+        names: vec![String::from_utf16_lossy(name)],
+    })
+}
+
 /// The parent, to be watched. One that is gone already is nobody to wait for (`start` ends like
 /// that), and its pid may by now belong to a process that is younger than this one.
 fn open_parent() -> Option<OwnedHandle> {
-    let parent = open_process(parent_pid().ok()?).ok()?;
+    let own = entry_of(std::process::id()).ok()?;
+    let parent = open_process(own.th32ParentProcessID).ok()?;
     let is_older =
         start_time(parent.as_raw_handle())? <= start_time(unsafe { GetCurrentProcess() })?;
     is_older.then_some(parent)
@@ -147,6 +173,11 @@ impl Drop for Supervisor {
     }
 }
 
+/// From now on Ctrl-C is told by `pending_signal`.
+pub fn notice_signals() {
+    unsafe { SetConsoleCtrlHandler(Some(on_console_event), 1) };
+}
+
 impl Supervisor {
     /// Created before the command gets its number, so its place is never held outside the job.
     pub fn new(requester: Option<i32>) -> Result<Self, String> {
@@ -160,7 +191,7 @@ impl Supervisor {
             })
             .map_err(|error| format!("cannot set up the job for the command: {error}"))?;
         // If this fails, Ctrl-C ends the tool at once, and the job ends the command.
-        unsafe { SetConsoleCtrlHandler(Some(on_console_event), 1) };
+        notice_signals();
         let mut watched: Vec<_> = open_parent().into_iter().collect();
         let mut requester_was_gone = false;
         if let Some(pid) = requester {
@@ -231,14 +262,18 @@ impl Supervisor {
 /// pipes open without knowing it, and whoever reads them would wait for the end of the server.
 fn keep_streams_to_this_process() {
     for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-        // Fails where there is no such stream, and then there is nothing to keep.
-        unsafe { SetHandleInformation(GetStdHandle(stream), HANDLE_FLAG_INHERIT, 0) };
+        keep_to_this_process(unsafe { GetStdHandle(stream) });
     }
+}
+
+/// Lets no child inherit this. False if nothing is open under this handle.
+pub fn keep_to_this_process(handle: HANDLE) -> bool {
+    unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) != 0 }
 }
 
 pub fn run_without_lock(mut command: Command) -> End {
     // As in a place, Ctrl-C is the command's to handle. Without this the tool would end first.
-    unsafe { SetConsoleCtrlHandler(Some(on_console_event), 1) };
+    notice_signals();
     keep_streams_to_this_process();
     match command.status() {
         Ok(status) => End::Exit(status.code().unwrap_or(1)),
