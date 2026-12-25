@@ -51,6 +51,10 @@ pub struct Record {
     pub without_place: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inside: Option<Outer>,
+    /// The commands that it was started inside of, from the outermost, whether they have a place or
+    /// not. A job ends with the first of them that ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub around: Vec<u64>,
     /// Times are in milliseconds since 1970 and only for people: nothing is decided by them.
     pub queued_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

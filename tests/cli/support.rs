@@ -20,7 +20,7 @@ pub const HANG: Duration = Duration::from_secs(30);
 
 /// The variables that a command may be told, in the order in which its markers have them.
 const TOLD: [&str; 7] = [
-    "MACHINE_LOCK_HELD",
+    "MACHINE_LOCK_INSIDE",
     "MACHINE_LOCK_JOBS",
     "MACHINE_LOCK_REQUESTER",
     "CMAKE_BUILD_PARALLEL_LEVEL",

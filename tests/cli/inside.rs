@@ -29,7 +29,7 @@ fn a_command_is_told_its_number_and_its_share_of_the_jobs() {
         command.args(options).args(place.helper("go", &name));
         Job::new(command).succeed();
         let held = format!("{}:{}", number + 1, place.pool.display());
-        assert_eq!(place.told(&name, "MACHINE_LOCK_HELD"), held);
+        assert_eq!(place.told(&name, "MACHINE_LOCK_INSIDE"), held);
         for variable in variables {
             assert_eq!(place.told(&name, variable), jobs.to_string(), "{variable}");
         }
@@ -122,18 +122,22 @@ fn the_number_of_another_pool_or_of_a_command_that_is_gone_does_not_count() {
     let place = Place::with("slots 1");
     place.start(&[], "go", "gone").succeed();
     let first = place.hold(&[], "first");
-    let real = place.told("first", "MACHINE_LOCK_HELD");
+    let real = place.told("first", "MACHINE_LOCK_INSIDE");
     let start = |held: &str, name: &str| {
         let mut command = place.tool();
-        command.env("MACHINE_LOCK_HELD", held);
+        command.env("MACHINE_LOCK_INSIDE", held);
         command.args(place.helper("go", name));
         Job::new(command)
     };
     let mut inner = start(&real, "inner");
     inner.succeed();
     assert_eq!(inner.messages, "", "the real number counts");
+    // Also beside one of a command that is gone, and that is no longer said to be around it.
+    let mut inner = start(&real.replacen("2:", "2,1:", 1), "beside");
+    inner.succeed();
+    assert_eq!(inner.messages, "");
 
-    let mut waiter = start(&place.told("gone", "MACHINE_LOCK_HELD"), "waiter0");
+    let mut waiter = start(&place.told("gone", "MACHINE_LOCK_INSIDE"), "waiter0");
     waiter.waits();
     let waiting = format!("{}:{}", place.id("waiter0"), place.pool.display());
     let mut waiters = vec![waiter];
@@ -167,8 +171,8 @@ fn an_inner_call_finds_the_pool_under_another_name() {
     for (number, name) in names.iter().enumerate() {
         let mut command = place.tool();
         command.env(
-            "MACHINE_LOCK_HELD",
-            place.told("first", "MACHINE_LOCK_HELD"),
+            "MACHINE_LOCK_INSIDE",
+            place.told("first", "MACHINE_LOCK_INSIDE"),
         );
         command.env("MACHINE_LOCK_DIR", name).arg("--try");
         command.args(place.helper("go", &format!("inner{number}")));
@@ -185,8 +189,8 @@ fn an_inner_call_is_refused_if_nobody_knows_what_the_outer_one_has() {
     fs::write(&record, "half a rec").unwrap();
     let mut command = place.tool();
     command.env(
-        "MACHINE_LOCK_HELD",
-        place.told("first", "MACHINE_LOCK_HELD"),
+        "MACHINE_LOCK_INSIDE",
+        place.told("first", "MACHINE_LOCK_INSIDE"),
     );
     command.arg("--try").args(place.helper("go", "inner"));
     let mut inner = Job::new(command);
@@ -222,8 +226,8 @@ fn to_have_all_of_something_is_to_have_as_much_as_there_is() {
     place.set("resources.cores", "1");
     let mut command = place.tool();
     command.env(
-        "MACHINE_LOCK_HELD",
-        place.told("first", "MACHINE_LOCK_HELD"),
+        "MACHINE_LOCK_INSIDE",
+        place.told("first", "MACHINE_LOCK_INSIDE"),
     );
     command.args(options).args(place.helper("go", "inner"));
     Job::new(command).succeed();

@@ -125,8 +125,8 @@ fn explain_says_what_a_command_would_wait_for_and_runs_nothing() {
 
     let mut inside = place.tool();
     inside.env(
-        "MACHINE_LOCK_HELD",
-        place.told("first", "MACHINE_LOCK_HELD"),
+        "MACHINE_LOCK_INSIDE",
+        place.told("first", "MACHINE_LOCK_INSIDE"),
     );
     let output = inside.args(["explain", "x"]).output().unwrap();
     let text = String::from_utf8(output.stdout).unwrap();

@@ -114,7 +114,7 @@ fn answer_limit(
     }
     // The usual limit is that of whoever called the outer command, and a script inside it would take
     // the early answer for a failure. If nobody can tell whether that has ended, it has not.
-    if !matches!(pool.around(), Ok(None)) {
+    if !pool.around().is_ok_and(|around| around.is_empty()) {
         return Ok((None, "inside another command"));
     }
     match variable(VARIABLE) {
@@ -192,13 +192,8 @@ fn start_limit(limit: Option<Duration>) -> Duration {
     })
 }
 
-/// What `explain` adds for a command that `run` would start. `outer` is the command around it.
-pub fn explain(
-    options: &Options,
-    pool: &Pool,
-    request: &Request,
-    outer: Option<u64>,
-) -> Result<String, String> {
+/// What `explain` adds for a command that `run` would start.
+pub fn explain(options: &Options, pool: &Pool, request: &Request) -> Result<String, String> {
     let (limit, source) = answer_limit(options.answer_in, pool)?;
     let answers = match limit {
         Some(limit) => format!("after {} at the latest", show(limit)),
@@ -210,7 +205,8 @@ pub fn explain(
         Ok(None) => Err("no agent or terminal is behind this call"),
         Err(_) => Err("the system refuses information about processes"),
     };
-    let ends_with = match (outer, owner) {
+    let nearest = request.around.last().map(|record| record.id);
+    let ends_with = match (nearest, owner) {
         (None, Ok(owner)) => owner,
         (None, Err(why)) => format!("nobody  ({why})"),
         (Some(outer), Ok(owner)) => format!("command {outer}, around it, or {owner}"),
@@ -556,7 +552,8 @@ pub fn log(args: &[OsString]) -> Result<End, String> {
     }
 }
 
-/// Stops jobs and says how each of them ended. The status is 0 when nothing of them runs any more.
+/// Stops jobs and says how each of them ended. The status is 0 when nothing of them runs any more, and
+/// nothing that was started inside of them.
 pub fn cancel(args: &[OsString]) -> Result<End, String> {
     if args.is_empty() {
         return Err(wrong_usage("cancel needs the number of a job"));
@@ -624,7 +621,21 @@ impl Watch<'_> {
             record.is_left =
                 !(has_stopped && supervisor::comes_true_within(FOR_THE_PLACE, is_free));
         }
+        record.is_left = record.is_left || !self.sees_the_end_of_all_inside();
         record
+    }
+
+    /// Waits for what was started inside of this job, which ends when the job has ended. False if
+    /// something is still there.
+    fn sees_the_end_of_all_inside(&self) -> bool {
+        let inside = || self.pool.inside(self.id);
+        // Nobody ends a command whose machine-lock was killed, so that is not waited for.
+        let is_alive = |pid: u32| crate::system::is_alive(pid as i32);
+        let may_end = || inside().is_ok_and(|left| left.iter().any(|record| is_alive(record.pid)));
+        let limit = self.pool.settings.stop_after + SETTLING;
+        supervisor::comes_true_within(limit, || !may_end());
+        let is_over = || inside().is_ok_and(|left| left.is_empty());
+        supervisor::comes_true_within(FOR_THE_PLACE, is_over)
     }
 }
 
@@ -637,14 +648,29 @@ fn no_reaction(record: &Record) -> String {
 }
 
 fn how_to_find_what_is_left(id: u64, pool: &Pool) -> String {
-    match cfg!(unix) && !pool.has_ended(id) {
-        true => format!(
+    if cfg!(unix) && !pool.has_ended(id) {
+        return format!(
             "job {id} still has its place, and only you can tell whether its processes may be killed; \
              to see them: lsof '{}'",
             pool.lease_file(id).display()
-        ),
-        false => format!("some processes of job {id} did not end when they were killed"),
+        );
     }
+    let inside = match pool.inside(id) {
+        Ok(inside) => inside,
+        Err(problem) => {
+            return format!("nobody can tell what still runs inside job {id}: {problem}");
+        }
+    };
+    if inside.is_empty() {
+        return format!("some processes of job {id} did not end when they were killed");
+    }
+    let name_it = |record: &crate::record::Record| match record.job {
+        true => format!("job {0} (machine-lock cancel {0})", record.id),
+        false => format!("command {} (process {})", record.id, record.pid),
+    };
+    let names: Vec<_> = inside.iter().map(name_it).collect();
+    let names = names.join(", ");
+    format!("what was started inside job {id} still runs: {names}")
 }
 
 /// The jobs that ended last, newest first. A command that has lost its supervisor and still runs is

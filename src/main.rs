@@ -360,7 +360,7 @@ fn explain(args: &[OsString]) -> Result<End, String> {
     };
     let mut text = report::explain(&pool, &request, outer.is_some(), &now);
     if is_job {
-        text += &format!("\n{}", job::explain(&options, &pool, &request, outer)?);
+        text += &format!("\n{}", job::explain(&options, &pool, &request)?);
     }
     Ok(print(&text))
 }

@@ -149,8 +149,8 @@ fn a_job_inside_a_wrapped_command_runs_in_its_place() {
     // It takes nothing from anybody.
     assert!(status.contains("cores 4 of 8"), "{status}");
     assert!(status.contains("slots 1 of 1"), "{status}");
-    let held = format!("1:{}", place.pool.display());
-    assert_eq!(place.told("inner", "MACHINE_LOCK_HELD"), held);
+    let inside = format!("1,2:{}", place.pool.display());
+    assert_eq!(place.told("inner", "MACHINE_LOCK_INSIDE"), inside);
     assert_eq!(place.told("inner", "MACHINE_LOCK_JOBS"), "4");
     place.release("inner");
     outer.succeed();
@@ -167,20 +167,23 @@ fn a_job_inside_a_wrapped_command_runs_in_its_place() {
 }
 
 #[test]
-fn a_job_does_not_outlive_the_command_in_whose_place_it_runs() {
-    let place = Place::for_jobs();
-    let mut outer = place.tool();
-    outer.args(place.helper("launch", "outer"));
-    let options = ["--outlive-session", "--answer-in", "0s"];
-    let inner = place.run(&options, "hold", "inner");
-    // The inner call answers at once, and its job goes on.
-    Job::new(around(outer, &inner)).exit_with(75);
-    let reason = "cancelled · because command 1, in whose place it ran, ended · after ";
-    place.wait(2).expect(130, reason);
-    assert!(!place.has("inner", "done"));
-    place
-        .start(&["--exclusive", "--try"], "go", "next")
-        .succeed();
+fn a_job_does_not_outlive_the_command_around_it() {
+    for need in ["slots=1", "none"] {
+        let place = Place::for_jobs();
+        let mut outer = place.tool();
+        outer.args(["--use", need]);
+        outer.args(place.helper("launch", "outer"));
+        let options = ["--outlive-session", "--answer-in", "0s"];
+        let inner = place.run(&options, "hold", "inner");
+        // The inner call answers at once, and its job goes on.
+        Job::new(around(outer, &inner)).exit_with(75);
+        let reason = "cancelled · because command 1, around it, ended · after ";
+        place.wait(2).expect(130, reason);
+        assert!(!place.has("inner", "done"));
+        place
+            .start(&["--exclusive", "--try"], "go", "next")
+            .succeed();
+    }
 }
 
 /// On Windows an inner job is in the job object of the outer one, together with its supervisor. So it
@@ -217,7 +220,7 @@ fn a_wrapped_command_inside_a_job_runs_in_its_place() {
     let answer = Watcher::new(around(outer, &inner)).finish();
     answer.expect(0, "job 1 passed");
     let held = format!("1:{}", place.pool.display());
-    assert_eq!(place.told("inner", "MACHINE_LOCK_HELD"), held);
+    assert_eq!(place.told("inner", "MACHINE_LOCK_INSIDE"), held);
 
     let mut inner = place.tool();
     inner.arg("--exclusive").args(place.helper("go", "refused"));
@@ -258,7 +261,8 @@ fn off_runs_a_job_without_a_place() {
     place.wait_for("off", "started");
     let status = place.ask(&["status"]);
     assert!(status.contains("\n  2  MACHINE_LOCK=off  "), "{status}");
-    assert_eq!(place.told("off", "MACHINE_LOCK_HELD"), "");
+    let inside = format!("2:{}", place.pool.display());
+    assert_eq!(place.told("off", "MACHINE_LOCK_INSIDE"), inside);
     assert_ne!(place.told("off", "MACHINE_LOCK_JOBS"), "");
     place.release("off");
     off.finish().expect(0, "passed");
