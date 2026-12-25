@@ -33,8 +33,8 @@ fn one_line(text: &str, longest: usize) -> String {
 }
 
 /// `silent for 25m`, for a job of this user that prints nothing. It may hang.
-fn silence(jobs: &Jobs, id: u64) -> Option<String> {
-    let silent = jobs.silent_for(id).filter(|time| *time >= LONG)?;
+fn silence(jobs: &Jobs, id: u64, since: u64) -> Option<String> {
+    let silent = jobs.silent_for(id, since).filter(|time| *time >= LONG)?;
     Some(format!("silent for {}", answer::roughly(silent)))
 }
 
@@ -44,13 +44,14 @@ pub fn why(waiting: &Waiting, jobs: &Jobs) -> String {
     let blockers = &waiting.blocked_by;
     let shown = blockers.iter().take(5).map(|blocker| {
         let id = blocker.id;
-        let ran = blocker.since.map(|since| now().saturating_sub(since));
-        match ran.filter(|ran| *ran >= LONG).map(answer::roughly) {
-            None => id.to_string(),
-            Some(ran) => match silence(jobs, id) {
-                Some(silent) => format!("{id} ({ran}, {silent})"),
-                None => format!("{id} ({ran})"),
-            },
+        let has_run = |since: &u64| now().saturating_sub(*since);
+        let Some(since) = blocker.since.filter(|since| has_run(since) >= LONG) else {
+            return id.to_string();
+        };
+        let ran = answer::roughly(has_run(&since));
+        match silence(jobs, id, since) {
+            Some(silent) => format!("{id} ({ran}, {silent})"),
+            None => format!("{id} ({ran})"),
         }
     });
     let shown: Vec<_> = shown.collect();
@@ -172,7 +173,7 @@ pub fn status(
             )
         });
         let note = note.or(left.map(|_| format!("it still runs{what_it_keeps}")));
-        let silent = silence(jobs, record.id).filter(|_| record.job);
+        let silent = silence(jobs, record.id, since).filter(|_| record.job);
         (live_line(record, since, silent), note)
     });
     let waiting = snapshot.waiting.iter().map(|(record, waiting)| {
@@ -249,7 +250,9 @@ pub fn status_json(
         .collect();
     let running = snapshot.running.iter().map(|record| {
         let mut value = json!(record);
-        value["silent_ms"] = json!(jobs.silent_for(record.id).filter(|_| record.job));
+        let since = record.granted_at.unwrap_or(record.queued_at);
+        let silent = jobs.silent_for(record.id, since);
+        value["silent_ms"] = json!(silent.filter(|_| record.job));
         value
     });
     let mut status = json!({
