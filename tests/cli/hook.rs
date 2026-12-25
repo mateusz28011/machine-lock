@@ -390,6 +390,8 @@ fn the_plugin_asks_the_program_and_lets_everything_pass_without_it() {
     let its_line = line("hooks.json", "machine-lock", "run_command", "command");
     // A program that comes with a repository must not run because an agent works there.
     fs::write(place.root.join("machine-lock.cmd"), "@echo planted\r\n").unwrap();
+    let command = run_line(&place, &cmd, "machine-lock hook", &place.root, true);
+    assert_eq!(answer(command, &event), "planted", "cmd looks there first");
     let lines = [(&cmd[..], &of_codex), (&powershell[..], &of_claude)];
     let answer_to = |(shell, line): (&[&str], &String), has_tool| {
         let command = run_line(&place, shell, line, &place.root, has_tool);
