@@ -313,8 +313,9 @@ stdin, and refuses a command that has a rule and does not go through the queue. 
 - **What only starts the command** becomes part of the job: `machine-lock run timeout 600 cargo test` stops the
   job after ten minutes, while a `timeout` in front of `machine-lock run` would only stop the waiting. Behind
   `xargs`, `time`, `exec` and `command` it goes in front of the command itself.
-- **Without `run`** it is where the output or the input counts: in `$(...)`, backticks and `<(...)`, and for a
-  command that reads from `|` or `<`.
+- **Without `run`** it is where a program or a file needs the input or the output: in `$(...)`, with `<` or
+  behind `|`, in front of `|` unless that program only shows or searches (`tail`, `grep`), and with `> file`
+  unless the errors go there too, as in `> log 2>&1`.
 - **What passes:** everything without a rule, a rule that asks for nothing (`--use none`), and words that
   are only text, such as `git commit -m "cargo test"` or the lines of a heredoc.
 - **To run one beside the queue** all the same, put `MACHINE_LOCK=off` in front of it, and in PowerShell

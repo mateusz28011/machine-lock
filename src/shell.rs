@@ -10,6 +10,19 @@ const DEEPEST: usize = 40;
 const GRAMMAR: [&str; 10] = [
     "if", "then", "elif", "else", "while", "until", "do", "!", "{", "}",
 ];
+/// The words between which commands have their input and output together.
+const OPENING: [&str; 7] = ["{", "if", "while", "until", "for", "select", "case"];
+const CLOSING: [&str; 4] = ["}", "fi", "done", "esac"];
+
+/// The programs that only show or search what they get, those of PowerShell too.
+#[rustfmt::skip]
+const VIEWERS: [&str; 19] = [
+    "tail", "head", "less", "more", "most", "bat", "cat", "nl", "tee",
+    "grep", "egrep", "fgrep", "rg", "ag", "findstr",
+    "Select-Object", "Select-String", "Tee-Object", "Out-Host",
+];
+/// Where nothing comes from, and where nobody reads what goes there.
+const NOTHING: [&str; 2] = ["/dev/null", "$null"];
 
 #[derive(Debug, PartialEq)]
 pub struct Word {
@@ -28,8 +41,23 @@ pub struct Call {
     pub words: Vec<Word>,
     /// Whether the shell puts its output into another command, as in `$(...)`.
     pub is_captured: bool,
-    /// Whether it gets something to read, from `|` or `<`.
-    pub has_input: bool,
+    /// Whether it gets something to read, from `|` or `<`. None if nobody says it.
+    pub has_input: Option<bool>,
+    /// Whether a file or a program needs its output, and not only somebody who reads it.
+    pub is_data: Option<bool>,
+}
+
+impl Call {
+    fn only_shows(&self) -> bool {
+        let mut words = self.words.iter().map(|word| word.text.as_str());
+        let program = words.find(|word| assignment(word).is_none());
+        let name = program.and_then(|program| program.rsplit('/').next());
+        name.is_some_and(|name| {
+            VIEWERS
+                .iter()
+                .any(|viewer| viewer.eq_ignore_ascii_case(name))
+        })
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -119,21 +147,74 @@ struct Reader {
     is_captured: bool,
 }
 
-/// The command that is being read.
+/// One part of a pipeline: a command, or several in brackets or in a loop.
 #[derive(Default)]
+struct Part {
+    /// The first of its steps.
+    first: usize,
+    is_group: bool,
+    has_input: Option<bool>,
+    /// Where its output and its errors go, if that is said.
+    output: Option<String>,
+    errors: Option<String>,
+}
+
+impl Part {
+    fn from(first: usize) -> Self {
+        Part {
+            first,
+            ..Part::default()
+        }
+    }
+
+    /// Output that has the errors in it is for somebody who reads it.
+    fn is_data(&self) -> Option<bool> {
+        let output = self.output.as_deref()?;
+        let errors = self.errors.as_deref();
+        let is_mixed = errors == Some(output) || errors == Some("&1");
+        Some(!is_mixed && !NOTHING.contains(&output))
+    }
+}
+
+/// A redirection whose file is the next word.
+struct Redirection {
+    /// The number in `2>`, or `&` in `&>`.
+    stream: String,
+    signs: String,
+}
+
+/// The command that is being read, and what is around it.
 struct Draft {
     words: Vec<Word>,
     /// Where the current word began, and its text.
     word: Option<(usize, String)>,
-    /// The sign of the redirection whose file is the next word.
-    redirection: Option<char>,
-    has_input: bool,
+    redirection: Option<Redirection>,
     is_test: bool,
     /// The last lines of heredocs whose text follows this line, and whether tabs may be before them.
     heredocs: Vec<(String, bool)>,
+    /// The current pipeline up to here. The last part is the current one.
+    parts: Vec<Part>,
+    /// Those of the loops and the like that are open.
+    around: Vec<Vec<Part>>,
 }
 
 impl Draft {
+    fn new(first: usize) -> Self {
+        Draft {
+            words: Vec::new(),
+            word: None,
+            redirection: None,
+            is_test: false,
+            heredocs: Vec::new(),
+            parts: vec![Part::from(first)],
+            around: Vec::new(),
+        }
+    }
+
+    fn part(&mut self) -> &mut Part {
+        self.parts.last_mut().expect("the current part")
+    }
+
     /// In `[[ a && b ]]` the signs do not end a command.
     fn is_in_test(&self) -> bool {
         self.is_test && self.word.as_ref().is_none_or(|word| word.1 != "]]")
@@ -159,15 +240,22 @@ impl Reader {
         if self.is_powershell() { '`' } else { '\\' }
     }
 
-    fn end_word(&self, draft: &mut Draft) {
+    fn end_word(&mut self, draft: &mut Draft) {
         let Some((start, text)) = draft.word.take() else {
             return;
         };
-        if let Some(sign) = draft.redirection.take() {
-            draft.has_input |= sign == '<' && text != "/dev/null";
+        if let Some(redirection) = draft.redirection.take() {
+            self.redirect(draft.part(), &redirection, text);
             return;
         }
         let written: String = self.text[start..self.at].iter().collect();
+        if draft.words.is_empty() && !self.is_powershell() {
+            if OPENING.contains(&written.as_str()) {
+                self.open(draft);
+            } else if CLOSING.contains(&written.as_str()) {
+                self.close(draft);
+            }
+        }
         if !draft.words.is_empty() || !GRAMMAR.contains(&written.as_str()) {
             draft.is_test |= draft.words.is_empty() && text == "[[";
             draft.is_test &= text != "]]";
@@ -183,9 +271,62 @@ impl Reader {
             self.steps.push(Step::Command(Call {
                 words: std::mem::take(&mut draft.words),
                 is_captured: self.is_captured,
-                has_input: std::mem::take(&mut draft.has_input),
+                has_input: None,
+                is_data: None,
             }));
         }
+    }
+
+    /// Begins commands that belong together, such as those of a loop.
+    fn open(&self, draft: &mut Draft) {
+        draft.part().is_group = true;
+        let inside = vec![Part::from(self.steps.len())];
+        draft
+            .around
+            .push(std::mem::replace(&mut draft.parts, inside));
+    }
+
+    fn close(&mut self, draft: &mut Draft) {
+        self.end_pipeline(draft);
+        if let Some(parts) = draft.around.pop() {
+            draft.parts = parts;
+        }
+    }
+
+    /// Tells the commands of a pipeline what they read and who takes their output, unless they or
+    /// something inside say it themselves.
+    fn end_pipeline(&mut self, draft: &mut Draft) {
+        let mut end = self.steps.len();
+        let mut next = None;
+        for part in draft.parts.drain(..).rev() {
+            let is_data = part.is_data().or(next);
+            // A block of PowerShell gets it as a variable.
+            let is_block = part.is_group && self.language == Language::PowerShell;
+            let has_input = part.has_input.filter(|_| !is_block);
+            let steps = &mut self.steps[part.first..end];
+            let is_viewer = matches!(steps.last(), Some(Step::Command(call)) if call.only_shows());
+            for step in steps {
+                if let Step::Command(call) = step {
+                    call.has_input = call.has_input.or(has_input);
+                    call.is_data = call.is_data.or(is_data);
+                }
+            }
+            // What such a program gets goes on to where its own output goes.
+            next = match is_viewer && !part.is_group {
+                true => is_data,
+                false => Some(true),
+            };
+            end = part.first;
+        }
+        draft.parts.push(Part::from(self.steps.len()));
+    }
+
+    fn end_all(&mut self, draft: &mut Draft) {
+        self.end_command(draft);
+        while !draft.around.is_empty() {
+            self.close(draft);
+        }
+        self.end_pipeline(draft);
     }
 
     /// Reads commands up to the end of the text, or up to the bracket that closes them.
@@ -194,10 +335,11 @@ impl Reader {
         if self.depth > DEEPEST {
             return None;
         }
-        let mut draft = Draft::default();
-        // Where the first command of the current pipeline is among the steps.
-        let mut pipeline = self.steps.len();
+        let mut draft = Draft::new(self.steps.len());
         while let Some(character) = self.peek(0) {
+            if draft.around.len() > DEEPEST {
+                return None;
+            }
             let start = self.at;
             let piece = match character {
                 '\n' => {
@@ -206,7 +348,10 @@ impl Reader {
                     for (last, has_tabs) in std::mem::take(&mut draft.heredocs) {
                         self.skip_heredoc(&last, has_tabs)?;
                     }
-                    pipeline = self.steps.len();
+                    // Behind `|` the pipeline goes on in the next line.
+                    if draft.parts.len() == 1 || draft.part().first < self.steps.len() {
+                        self.end_pipeline(&mut draft);
+                    }
                     continue;
                 }
                 _ if character.is_whitespace() => {
@@ -237,46 +382,69 @@ impl Reader {
                     } else {
                         1
                     };
-                    draft.has_input = goes_on;
-                    if !goes_on {
-                        pipeline = self.steps.len();
+                    if goes_on {
+                        draft.parts.push(Part {
+                            has_input: Some(true),
+                            ..Part::from(self.steps.len())
+                        });
+                    } else {
+                        self.end_pipeline(&mut draft);
                     }
                     continue;
                 }
                 '(' if self.follows("((") && draft.word.is_none() => self.arithmetic()?,
-                // A list of words, as in `args=(cargo test)`, starts nothing.
+                // A list of words, as in `args=(cargo test)`, starts nothing but what is in `$(...)`.
                 '(' if draft
                     .word
                     .as_ref()
                     .is_some_and(|word| word.1.ends_with('=')) =>
                 {
-                    let steps = self.steps.len();
+                    let first = self.steps.len();
                     self.inner(true)?;
-                    self.steps.truncate(steps);
+                    let mut depth = 0;
+                    let is_deeper = |step: &Step| {
+                        depth += usize::from(*step == Step::Open);
+                        let is_deeper = depth > 1;
+                        depth -= usize::from(*step == Step::Close);
+                        is_deeper
+                    };
+                    let steps = self.steps.split_off(first);
+                    self.steps.extend(steps.into_iter().filter(is_deeper));
                     String::new()
                 }
-                '{' | '}' if self.is_powershell() => {
+                '{' if self.is_powershell() => {
                     self.end_command(&mut draft);
+                    self.open(&mut draft);
+                    self.at += 1;
+                    continue;
+                }
+                '}' if self.is_powershell() => {
+                    self.end_command(&mut draft);
+                    self.close(&mut draft);
                     self.at += 1;
                     continue;
                 }
                 '(' => {
                     self.end_command(&mut draft);
+                    draft.part().is_group = true;
                     // PowerShell makes a value of what is in brackets.
                     self.inner(self.is_powershell())?;
-                    draft.has_input = false;
                     continue;
                 }
                 ')' if is_inside => {
-                    self.end_command(&mut draft);
+                    self.end_all(&mut draft);
                     self.at += 1;
                     self.depth -= 1;
                     return Some(());
                 }
                 // The end of a pattern of `case`, such as `make|cmake)`.
                 ')' => {
-                    draft = Draft::default();
-                    self.steps.truncate(pipeline);
+                    let first = draft.parts[0].first;
+                    self.steps.truncate(first);
+                    draft = Draft {
+                        around: draft.around,
+                        ..Draft::new(first)
+                    };
                     self.at += 1;
                     continue;
                 }
@@ -310,7 +478,7 @@ impl Reader {
                 word.1.push_str(&piece);
             }
         }
-        self.end_command(&mut draft);
+        self.end_all(&mut draft);
         self.depth -= 1;
         (!is_inside && draft.heredocs.is_empty()).then_some(())
     }
@@ -379,13 +547,23 @@ impl Reader {
         Some(text)
     }
 
-    /// `@'` and lines up to one that begins with `'@`, or the same with `"`.
+    /// `@'` and lines up to one that begins with `'@`, or the same with `"`, where `$(...)` counts.
     fn lines_in_quotes(&mut self) -> Option<String> {
-        let end = ['\n', self.peek(1)?, '@'];
-        let rest = &self.text[self.at..];
-        let length = rest.windows(end.len()).position(|part| part == end)?;
-        let lines = rest[..length].iter().skip(2).collect();
-        self.at += length + end.len();
+        let quote = self.peek(1)?;
+        let end = String::from_iter(['\n', quote, '@']);
+        self.at += 2;
+        let mut lines = String::new();
+        while !self.follows(&end) {
+            match self.peek(0)? {
+                '`' if quote == '"' => lines.push_str(&self.escaped()?),
+                '$' if quote == '"' => lines.push_str(&self.dollar(true)?),
+                character => {
+                    lines.push(character);
+                    self.at += 1;
+                }
+            }
+        }
+        self.at += end.len();
         Some(lines)
     }
 
@@ -479,25 +657,52 @@ impl Reader {
     }
 
     fn redirection(&mut self, draft: &mut Draft) -> Option<()> {
-        // The number in `2>`.
-        let is_number = |(_, text): &(usize, String)| text.chars().all(|c| c.is_ascii_digit());
-        if draft.word.as_ref().is_some_and(is_number) {
-            draft.word = None;
-        }
+        let is_powershell = self.is_powershell();
+        let is_stream = |(_, text): &mut (usize, String)| {
+            text.chars().all(|c| c.is_ascii_digit()) || text == "*" && is_powershell
+        };
+        let stream = draft.word.take_if(is_stream).map(|(_, text)| text);
+        let is_both = self.at > 0 && self.text[self.at - 1] == '&';
         self.end_word(draft);
-        draft.redirection = self.peek(0);
-        if self.follows("<<<") {
-            self.at += 3;
-        } else if self.follows("<<") {
+        let start = self.at;
+        if self.follows("<<") && !self.follows("<<<") {
             self.at += 2;
-            (draft.redirection, draft.has_input) = (None, true);
+            draft.part().has_input = Some(true);
             return self.heredoc(draft);
-        } else {
-            while matches!(self.peek(0), Some('<' | '>' | '&' | '|')) {
-                self.at += 1;
-            }
         }
+        while matches!(self.peek(0), Some('<' | '>' | '&' | '|')) {
+            self.at += 1;
+        }
+        draft.redirection = Some(Redirection {
+            stream: match is_both {
+                true => "&".to_owned(),
+                false => stream.unwrap_or_default(),
+            },
+            signs: self.text[start..self.at].iter().collect(),
+        });
         Some(())
+    }
+
+    /// Takes note of where a redirection leads.
+    fn redirect(&self, part: &mut Part, redirection: &Redirection, to: String) {
+        let Redirection { stream, signs } = redirection;
+        let copied = signs.ends_with('&').then_some(to.as_str());
+        match (stream.as_str(), copied) {
+            ("" | "0", _) if signs.starts_with('<') => {
+                part.has_input = Some(!NOTHING.contains(&to.as_str()));
+            }
+            // In PowerShell the errors go with the output wherever that goes later.
+            ("2", Some("1")) if self.is_powershell() => part.errors = Some("&1".to_owned()),
+            ("2", Some("1")) => part.errors = part.output.clone(),
+            ("" | "1", Some("2")) => {
+                part.output = Some(part.errors.get_or_insert_with(|| "&2".to_owned()).clone());
+            }
+            ("2", _) => part.errors = Some(to),
+            ("1", _) | ("", None) => part.output = Some(to),
+            // `&> log` and `>& log`.
+            ("&" | "*" | "", _) => (part.output, part.errors) = (Some(to.clone()), Some(to)),
+            _ => {}
+        }
     }
 
     fn heredoc(&mut self, draft: &mut Draft) -> Option<()> {
@@ -604,6 +809,7 @@ mod tests {
             ("a ${b:-(} c", &["a|${b:-(}|c"]),
             // Neither lists nor numbers, tests and patterns start anything.
             ("x=(a b); c \"${x[@]}\"", &["x=", "c|${x[@]}"]),
+            ("x=(a $(b `c`; d) e); f", &["(", "(", "c", ")", "b|`c`", "d", ")", "x=", "f"]),
             ("a $((1 << 2)) b", &["a|$((1 << 2))|b"]),
             ("((i++)); a", &["((i++))", "a"]),
             ("[[ $a =~ ^(b|c)$ && d < e ]] && f", &["[[|$a|=~|^(b|c)$|&&|d|<|e|]]", "f"]),
@@ -636,6 +842,8 @@ mod tests {
             ("a ${b c} \"$(d)\"", &["(", "d", ")", "a|${b c}|$(d)"]),
             ("a @'\nit's; b\n'@; c", &["a|\nit's; b", "c"]),
             ("a @\"\r\n\"b\"; c\r\n\"@ d", &["a|\r\n\"b\"; c\r|d"]),
+            ("a @\"\n\"$(b)`$(c)\n\"@", &["(", "b", ")", "a|\n\"$(b)$(c)"]),
+            ("a @'\n$(b)\n'@", &["a|\n$(b)"]),
             ("$env:A = 'b'; & c", &["$env:A|=|b", "c"]),
         ];
         for (text, commands) in cases {
@@ -715,13 +923,80 @@ mod tests {
         let captured = "a `b; (c)` \"$(d; e)\" <(f | g) >(h); (i); j";
         let has_input =
             "a | b <c | (d; e) | f\ng <<E |\nE\nh; i <<<1; j </dev/null >k 2>&1; l && m";
-        let names = |text: &str, is_it: fn(&Call) -> bool| {
-            let calls = calls(text).into_iter().filter(is_it);
-            let names: Vec<_> = calls.map(|call| call.words[0].text.clone()).collect();
-            names.join("")
-        };
         assert_eq!(names(captured, |call| call.is_captured), "bcdefgh");
-        assert_eq!(names(has_input, |call| call.has_input), "bfghi");
+        let reads = |call: &Call| call.has_input == Some(true);
+        assert_eq!(names(has_input, reads), "bdefghi");
+        for (text, expected) in [
+            ("a | { b; c </dev/null; d; }; e", "bd"),
+            ("while a b; do c; done < d; e", "acdone"),
+            ("a | if b; then c; fi", "bcfi"),
+            ("(a; { b | c; }) < d; e", "abc"),
+            ("a | for b in 1 2; do c; done\nd", "forcdone"),
+            ("case $a in b) c;; *) d;; esac < e; f", "cdesac"),
+            ("if a; then b; fi | c", "c"),
+            ("a 3< b; c", ""),
+        ] {
+            assert_eq!(names(text, reads), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn output_that_somebody_reads_is_told_from_data() {
+        for (text, expected) in [
+            ("a > f; b >> f; c 1> f; d >| f; e", "abcd"),
+            // With the errors in it, it is a log.
+            ("a > f 2>&1; b &> f; c >& f; d &>> f; e > f 2> f", ""),
+            ("a 2>&1 > f; b > f 2> g; c 2> f; d 2>&1", "ab"),
+            ("a > /dev/null; b >&2; c 3> f", ""),
+            (
+                "a | b; c | tail -5; d 2>&1 | /usr/bin/grep x | head; e || f",
+                "a",
+            ),
+            // What a viewer gets goes where its own output goes.
+            (
+                "a | grep x | b; c | grep x > f; d | tee f | A=1 cat",
+                "agrepcgrep",
+            ),
+            ("a 2>&1 | b; c |& tail", "a"),
+            // What is around a command counts if it says nothing itself.
+            ("(a; b 2>&1 | tail) | c", "abtail"),
+            ("{ a; b > /dev/null; } > f; c", "a"),
+            ("for a in b; do c; done > f; d", "forcdone"),
+            ("(a; b) > f 2>&1; (c) | tail", ""),
+            ("a | (b; head)", "a"),
+            ("a | { b; head; }", "a"),
+            ("a \"$(b)\" > f", "ba"),
+        ] {
+            assert_eq!(
+                names(text, |call| call.is_data == Some(true)),
+                expected,
+                "{text}"
+            );
+        }
+        let is_data = |text: &str| {
+            let steps = read(text, Language::PowerShell).unwrap();
+            let is_data =
+                |step: &Step| matches!(step, Step::Command(call) if call.is_data == Some(true));
+            is_data(&steps[0])
+        };
+        for text in ["a > f", "a | b", "a | % { b }", "a | select-string x | b"] {
+            assert!(is_data(text), "{text}");
+        }
+        for text in [
+            "a 2>&1 > f",
+            "a *> f",
+            "a > $null",
+            "a | Select-Object -Last 5",
+            "a; b > c",
+        ] {
+            assert!(!is_data(text), "{text}");
+        }
+    }
+
+    /// The first words of the calls that are so.
+    fn names(text: &str, is_it: impl Fn(&Call) -> bool) -> String {
+        let calls = calls(text).into_iter().filter(|call| is_it(call));
+        calls.map(|call| call.words[0].text.clone()).collect()
     }
 
     #[test]

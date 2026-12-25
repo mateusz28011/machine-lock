@@ -11,8 +11,7 @@ use crate::support::Place;
 
 const REASON: &str = "`cargo test` goes through the queue that all agents on this machine share. Call \
     `machine-lock run cargo test --all` instead, in the background if you can. `run` prints a short result \
-    when its job has ended, so `| tail` is not needed. If a file or another program needs the whole \
-    output, leave out `run`.";
+    when its job has ended, so `| tail` is not needed.";
 
 /// What Claude Code tells before a command. Codex tells the same and more.
 pub fn event(command: &str, folder: &Path) -> Value {
@@ -103,7 +102,8 @@ fn each_program_gets_an_answer_that_it_understands() {
     place.rule("", "\"cargo test\" = \"--use cores=4\"");
     let heavy = "cd . && cargo test --all 2>&1 | tail -5";
     let call = "cd . && machine-lock run cargo test --all 2>&1 | tail -5";
-    let reason = REASON.replace("machine-lock run cargo test --all", call);
+    let reason = REASON.replace("machine-lock run cargo test --all", call)
+        + " If a file or another program needs the whole output, leave out `run`.";
     let of_claude = event(heavy, &place.root);
     let mut of_codex = event(heavy, &place.root);
     of_codex["turn_id"] = json!("2");
