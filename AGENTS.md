@@ -14,6 +14,8 @@ sleeping: they wait for a file or for a report. GitHub tests Linux on every pull
 Windows run `gh workflow run ci.yml --ref <branch>`, and do so for every change to `run_*.rs`, `job/` or
 `ledger.rs`: processes, signals and file locks differ on each system.
 
+Run `cargo test` without `&` behind it: such a command gets no Ctrl-C, and the tests about it fail.
+
 ## Rules
 
 - **One behaviour, four texts.** A change to a command, option, exit status, setting or answer changes
