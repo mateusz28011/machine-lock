@@ -97,6 +97,12 @@ pub fn standard_output() -> io::Result<File> {
     Ok(io::stdout().as_handle().try_clone_to_owned()?.into())
 }
 
+/// Not opened for appending: the programs of Git Bash, `sh` among them, take a handle that can only do
+/// that for one that nobody can write to. All writers have copies of this one, which share its position.
+pub fn create_log(path: &Path) -> io::Result<File> {
+    File::options().write(true).create_new(true).open(path)
+}
+
 /// Makes the log this process's standard output and error.
 pub fn write_to(log: &File) -> io::Result<()> {
     for stream in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
