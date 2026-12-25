@@ -257,7 +257,10 @@ impl<'a> Queue<'a> {
             load: BTreeMap::new(),
             waiting: Vec::new(),
         };
-        for record in records {
+        for record in records
+            .iter()
+            .filter(|record| record.without_place.is_none())
+        {
             match record.state {
                 State::Running => queue.run(record),
                 State::Waiting => queue.waiting.push(Waiter {
@@ -463,7 +466,10 @@ mod tests {
                 folder: "one".into(),
                 words: Vec::new(),
                 label: None,
+                job: false,
+                owner: None,
                 pid: 1,
+                without_place: None,
                 queued_at: 0,
                 granted_at: None,
                 reason: None,

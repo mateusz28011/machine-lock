@@ -3,8 +3,10 @@
 
 mod duration;
 mod files;
+mod job;
 mod ledger;
 mod options;
+mod owner;
 mod pool;
 mod project;
 mod record;
@@ -28,54 +30,87 @@ use run_unix as system;
 #[cfg(windows)]
 use run_windows as system;
 
-use options::Options;
+use job::record::Jobs;
+use options::{Given, Options, Until, split_args};
 use pool::{Held, Outcome, Pool, PriorityError};
 use request::Request;
 use system::Supervisor;
 
 const USAGE: &str = "\
-usage: machine-lock [options] [--] <command> [args...]
-       machine-lock explain [options] [--] <command> [args...]
-       machine-lock status [--json]
-       machine-lock settings [--json]
-       machine-lock set NAME VALUE
-       machine-lock priority ID N
-       machine-lock --help | --version";
+usage: machine-lock [run] [options] [--] <command> [args...]
+Everything else is in `machine-lock --help`.";
 
-const HELP: &str = "
-Runs <command> as soon as there is room for it. All commands that are started this way share the
-machine's slots, cores, memory and whatever else its owner lists in the settings.
+const HELP: &str = "\
+machine-lock runs the heavy commands of everybody on this machine, as many at once as there is room
+for. Put it in front of builds, tests and benchmarks.
 
-  --use NAME[=N],...   ask for this much of these resources, such as cores=4,memory=8
-  --all NAME           ask for all of one resource
-  --exclusive          run alone
-                       (without any of these: what the project's .machine-lock.toml or the settings
-                       say about the command, else one slot)
-  --priority N         go before waiting commands with a lower number; 0 if not given
-  --timeout DURATION   give up waiting after 90s, 5m, 1h; none: never
-  --try                do not wait: status 4 if there is no room now
-  --label TEXT         a text to show in status
-  --                   the command follows; `machine-lock -- status` runs a program named status
+  machine-lock run [options] <command>   run it as a job and print a short result when it has ended
+  machine-lock wait ID                   the answer about a job that `run` did not wait for
+  machine-lock log ID [--tail N]         everything a job printed, or its last lines
+  machine-lock cancel ID...              stop jobs
+  machine-lock status [--recent]         what runs, what waits and why, and what ended
+  machine-lock [options] <command>       run it here, with its own output and exit status
+  machine-lock explain [run] [options] <command>    what it would ask for and wait for; runs nothing
+  machine-lock priority ID N             let a waiting command go earlier or later
+  machine-lock settings                  every setting; to change one: machine-lock help settings
 
-  explain              say what the command would ask for and why, and what it would wait for
-  status               what runs, what waits, and why
-  settings             every setting, its value and where it comes from
-  set                  change a setting for everybody: set slots 4, set resources.gpu 2
-  priority             change the priority of a waiting command
+`run` can take long: start it in the background if you can, and do not poll. If it is cut off, or
+says that the job goes on (status 75), call `machine-lock wait ID`. A job ends with the session that
+started it.
 
-Environment:
-  MACHINE_LOCK_DIR        absolute path of the pool's directory
-  MACHINE_LOCK=off        run the command at once and without a place
-  MACHINE_LOCK_REQUESTER  process id; stop waiting when that process ends
+Options, with or without `run`:
+  --use NAME[=N],...    what it needs, such as cores=4,memory=8
+  --all NAME            all there is of one resource
+  --exclusive           the machine alone, for benchmarks. Without any of these three the project's
+                        .machine-lock.toml or the settings decide
+  --priority N          go before waiting commands with a lower number; 0 if not given
+  --timeout DURATION    give up after 90s, 5m or 1h in the queue
+  --try                 do not wait in the queue: status 4 if there is no room now
+  --label TEXT          a name to show in `status`
+Options of `run`:
+  --answer-in DURATION  answer after this time at the latest; the job goes on. Also for `wait`
+  --outlive-session     let the job go on when the session ends that started it
+  --json                answer with one JSON object. Also for `wait`, `status` and `settings`
 
-The command gets:
-  MACHINE_LOCK_JOBS       how many parallel jobs a build should start; also in the variables that
-                          the setting jobs.variables lists, unless they are set already
-  MACHINE_LOCK_HELD       lets a machine-lock inside the command run at once
+Do not set job counts: builds find theirs in MACHINE_LOCK_JOBS and in the variables of common tools.
+`--` ends the options: `machine-lock -- status` runs a program named status.
 
-Exit status: that of the command, or 2 wrong usage or an unusable pool, 3 no such command (priority),
-4 no room now (--try), 124 gave up waiting, 126 command cannot be run, 127 command not found,
-129 the process that asked is gone.";
+Exit status of `run` and `wait`: 0 passed, 1 failed, 2 wrong usage or an error of machine-lock, 3 no
+such job, 4 no room now (--try), 75 still waiting or running, 124 gave up waiting, 125 interrupted,
+130 cancelled. Without `run`: that of the command, or 2, 4, 124, 126 it cannot be run, 127 not
+found, 129 the process that asked is gone.
+Environment: MACHINE_LOCK_DIR directory of the pool, MACHINE_LOCK=off run without a place,
+MACHINE_LOCK_ANSWER_IN as --answer-in, MACHINE_LOCK_REQUESTER process that the command belongs to.";
+
+const HELP_SETTINGS: &str = "\
+Settings hold for everybody in the pool. `machine-lock settings` lists them with their values, and
+`machine-lock set NAME VALUE` changes one at once, also for commands that wait already.
+
+  resources.NAME       how much there is: of slots, cores, memory (in GB), gpu, or any other name.
+                       The first three can be auto. `machine-lock set slots 0` pauses the queue
+  queue.order          arrival, or fair: first the project with the fewest commands running
+  queue.backfill       true: a command that fits may pass an earlier one that does not fit yet
+  queue.max_passed     after being passed so often a command is passed no more; none: no limit
+  defaults.use         what a command asks for if nobody says more, such as slots=1 or exclusive
+  defaults.timeout     how long a command waits in the queue before it gives up
+  defaults.answer_in   how long `run` and `wait` take at most before they answer
+  jobs.overcommit      how many build jobs a core gets when all slots are taken
+  jobs.variables       the variables that tell a command how many build jobs to start
+  jobs.stop_after      how long a cancelled job has to end by itself before it is killed
+  answer.lines         lines of output in the answer about a job that failed
+  answer.keep_days     how long jobs that ended are kept, with their logs
+  answer.keep_mb       how much their logs may take together; the oldest go first
+  commands.WORDS       options for commands that begin with these words:
+                       machine-lock set \"commands.cargo bench\" --exclusive
+
+A file .machine-lock.toml in a repository says the same about the commands of that project:
+
+  [commands]
+  \"cargo bench\" = \"--exclusive\"
+  \"./gradlew\" = \"--use cores=6,memory=8\"
+
+The command line goes before the project, and the project before the settings. `machine-lock explain
+<command>` says which of them counted.";
 
 /// Prints a message. A closed stderr is no reason to stop, so failures are ignored.
 fn say(message: &str) {
@@ -118,32 +153,23 @@ fn wrong_usage(message: &str) -> String {
     format!("{message}\n{USAGE}")
 }
 
-/// Splits the arguments into options and the words of the command.
-fn parse(mut args: impl Iterator<Item = OsString>) -> Result<(Options, Vec<OsString>), String> {
-    let mut options = Options::default();
-    let mut words = Vec::new();
-    while let Some(arg) = args.next() {
-        let text = arg.to_string_lossy();
-        if text == "--" {
-            break;
-        }
-        if !text.starts_with('-') {
-            words.push(arg);
-            break;
-        }
-        let mut value = || {
-            args.next()
-                .map(|value| value.to_string_lossy().into_owned())
-        };
-        if !options.take(&text, &mut value)? {
-            return Err(format!("unknown option {text}"));
-        }
-    }
-    words.extend(args);
+/// The words of the command after the options, which `take` gets.
+fn command_of(
+    args: &[OsString],
+    take: impl FnMut(&mut Given) -> Result<bool, String>,
+) -> Result<Vec<OsString>, String> {
+    let words = split_args(args, Until::FirstWord, take).map_err(|error| wrong_usage(&error))?;
     match words.is_empty() {
-        true => Err("no command given".to_owned()),
-        false => Ok((options, words)),
+        true => Err(wrong_usage("no command given")),
+        false => Ok(words),
     }
+}
+
+/// The options and the words of a command that is wrapped.
+fn parse(args: &[OsString]) -> Result<(Options, Vec<OsString>), String> {
+    let mut options = Options::default();
+    let words = command_of(args, |given| options.take(given))?;
+    Ok((options, words))
 }
 
 /// The words of the command as the rules and the records have them.
@@ -170,37 +196,46 @@ fn jobs(options: &Options, words: &[OsString]) -> u64 {
     }
 }
 
+/// The process that the command belongs to, if the caller names one.
+fn requester() -> Result<Option<i32>, String> {
+    let pid = |text: String| match text.parse::<i32>() {
+        Ok(pid) if pid > 0 => Ok(pid),
+        _ => Err(format!(
+            "MACHINE_LOCK_REQUESTER must be a process id, not '{text}'"
+        )),
+    };
+    variable("MACHINE_LOCK_REQUESTER").map(pid).transpose()
+}
+
+/// Whether the command is to run without a place.
+fn is_off() -> Result<bool, String> {
+    match variable("MACHINE_LOCK").as_deref() {
+        None => Ok(false),
+        Some("off") => Ok(true),
+        Some(value) => Err(format!(
+            "MACHINE_LOCK can only be 'off', not '{value}'; MACHINE_LOCK_DIR sets the pool"
+        )),
+    }
+}
+
 fn run(options: &Options, words: &[OsString]) -> Result<End, String> {
-    let requester = variable("MACHINE_LOCK_REQUESTER")
-        .map(|text| match text.parse::<i32>() {
-            Ok(pid) if pid > 0 => Ok(pid),
-            _ => Err(format!(
-                "MACHINE_LOCK_REQUESTER must be a process id, not '{text}'"
-            )),
-        })
-        .transpose()?;
+    let requester = requester()?;
     let mut command = Command::new(system::program(&words[0]));
     command
         .args(&words[1..])
         .env_remove("MACHINE_LOCK_REQUESTER");
-    match variable("MACHINE_LOCK").as_deref() {
-        None => {}
-        Some("off") => {
-            if variable("MACHINE_LOCK_JOBS").is_none() {
-                command.env("MACHINE_LOCK_JOBS", jobs(options, words).to_string());
-            }
-            return Ok(system::run_without_lock(command));
+    if is_off()? {
+        if variable("MACHINE_LOCK_JOBS").is_none() {
+            command.env("MACHINE_LOCK_JOBS", jobs(options, words).to_string());
         }
-        Some(value) => {
-            return Err(format!(
-                "MACHINE_LOCK can only be 'off', not '{value}'; MACHINE_LOCK_DIR sets the pool"
-            ));
-        }
+        return Ok(system::run_without_lock(command));
     }
-    let (pool, request) = resolve(options, words)?;
+    let (pool, mut request) = resolve(options, words)?;
     if pool.outer(&request)?.is_some() {
         return Ok(system::run_without_lock(command));
     }
+    // Only shown, so it does not matter if the system refuses to tell.
+    request.owner = owner::find().ok().flatten();
 
     let supervisor = Supervisor::new(requester)?;
     if !request.only_now {
@@ -261,8 +296,17 @@ fn wait_and_run(
     })
 }
 
-fn explain(options: &Options, words: &[OsString]) -> Result<End, String> {
-    let (pool, request) = resolve(options, words)?;
+/// What `machine-lock ARGS` would do, or `machine-lock run ARGS`.
+fn explain(args: &[OsString]) -> Result<End, String> {
+    let is_job = args.first().is_some_and(|word| word == "run");
+    let (options, words) = match is_job {
+        true => job::parse(&args[1..])?,
+        false => {
+            let (common, words) = parse(args)?;
+            (job::Options::from(common), words)
+        }
+    };
+    let (pool, request) = resolve(&options.common, &words)?;
     let now = match pool.outer(&request)? {
         Some(outer) => format!("it would run at once, inside command {}", outer.id),
         None => match pool.would_wait(&request)? {
@@ -276,33 +320,51 @@ fn explain(options: &Options, words: &[OsString]) -> Result<End, String> {
             None => "it would start at once".to_owned(),
         },
     };
-    Ok(print(&report::explain(&pool, &request, &now)))
+    let mut text = report::explain(&pool, &request, &now);
+    if is_job {
+        text += &format!("\n{}", job::explain(&options, &pool)?);
+    }
+    Ok(print(&text))
 }
 
-/// Whether `status` or `settings` is asked for JSON.
-fn wants_json(words: &[String]) -> Result<bool, String> {
-    match words {
-        [_] => Ok(false),
-        [_, option] if option == "--json" => Ok(true),
-        _ => Err(wrong_usage(&format!(
-            "{0} takes only --json; to run a program named {0}, use `machine-lock -- {0}`",
-            words[0]
+/// Which of the options that `word` knows are among `args`, which have to be nothing else.
+fn flags<const N: usize>(
+    word: &str,
+    args: &[OsString],
+    known: [&str; N],
+) -> Result<[bool; N], String> {
+    let mut found = [false; N];
+    let others = split_args(args, Until::TheEnd, |given| {
+        let place = known.iter().position(|name| *name == given.name);
+        if let Some(place) = place {
+            found[place] = true;
+        }
+        Ok(place.is_some())
+    });
+    match others.is_ok_and(|others| others.is_empty()) {
+        true => Ok(found),
+        false => Err(wrong_usage(&format!(
+            "{word} takes only {}; to run a program named {word}, use `machine-lock -- {word}`",
+            known.join(" and ")
         ))),
     }
 }
 
-fn status(words: &[String]) -> Result<End, String> {
-    let json = wants_json(words)?;
+fn status(args: &[OsString]) -> Result<End, String> {
+    let [json, recent] = flags("status", args, ["--json", "--recent"])?;
     let pool = Pool::open()?;
     let snapshot = pool.snapshot()?;
+    let jobs = Jobs::of_pool(&pool);
+    let recent = recent.then(|| job::recent(&jobs, &snapshot));
+    let recent = recent.as_deref();
     Ok(print(&match json {
-        true => report::status_json(&pool, &snapshot).to_string(),
-        false => report::status(&pool, &snapshot),
+        true => report::status_json(&pool, &snapshot, recent, &jobs).to_string(),
+        false => report::status(&pool, &snapshot, recent),
     }))
 }
 
-fn settings(words: &[String]) -> Result<End, String> {
-    let json = wants_json(words)?;
+fn settings(args: &[OsString]) -> Result<End, String> {
+    let [json] = flags("settings", args, ["--json"])?;
     let pool = Pool::open()?;
     Ok(print(&match json {
         true => report::settings_json(&pool).to_string(),
@@ -339,35 +401,59 @@ fn priority(words: &[String]) -> Result<End, String> {
     }
 }
 
+/// The words that are no programs when they come first.
+const OWN_WORDS: [&str; 10] = [
+    "run", "wait", "log", "cancel", "status", "settings", "set", "priority", "explain", "help",
+];
+
+/// The help that the first words ask for, if they do.
+fn help(first: &str, second: &str) -> Option<&'static str> {
+    let is_asked_for = |word: &str| matches!(word, "--help" | "-h");
+    if !(first == "help" || is_asked_for(first))
+        && !(OWN_WORDS.contains(&first) && is_asked_for(second))
+    {
+        return None;
+    }
+    let is_about_settings = |word: &str| matches!(word, "settings" | "set");
+    match is_about_settings(first) || is_about_settings(second) {
+        true => Some(HELP_SETTINGS),
+        false => Some(HELP),
+    }
+}
+
 /// The first word decides. After an option or `--` it is always a command.
-fn dispatch(words: Vec<OsString>) -> Result<End, String> {
-    let texts = texts(&words);
-    match texts.first().map_or("", String::as_str) {
-        "--help" | "-h" => Ok(print(&format!("{USAGE}\n{HELP}"))),
+fn dispatch(words: &[OsString]) -> Result<End, String> {
+    let texts = texts(words);
+    let word = |place: usize| texts.get(place).map_or("", String::as_str);
+    if let Some(text) = help(word(0), word(1)) {
+        return Ok(print(text));
+    }
+    let args = words.get(1..).unwrap_or_default();
+    match word(0) {
         "--version" | "-V" => Ok(print(concat!("machine-lock ", env!("CARGO_PKG_VERSION")))),
-        "status" => status(&texts),
-        "settings" => settings(&texts),
+        "run" => job::run(args),
+        "wait" => job::wait(args),
+        "log" => job::log(args),
+        "cancel" => job::cancel(args),
+        "status" => status(args),
+        "settings" => settings(args),
         "set" => set(&texts),
         "priority" => priority(&texts),
-        "explain" => {
-            let (options, words) =
-                parse(words.into_iter().skip(1)).map_err(|error| wrong_usage(&error))?;
-            explain(&options, &words)
+        "explain" => explain(args),
+        job::SUPERVISE => {
+            job::supervise(args);
+            Ok(End::Exit(0))
         }
-        word @ ("run" | "wait" | "log" | "cancel") => Err(format!(
-            "this version has no `{word}` yet; `machine-lock <command>` runs a command, and \
-             `machine-lock -- {word}` a program of that name"
-        )),
         _ => {
-            let (options, words) = parse(words.into_iter()).map_err(|error| wrong_usage(&error))?;
+            let (options, words) = parse(words)?;
             run(&options, &words)
         }
     }
 }
 
 fn main() {
-    let words = env::args_os().skip(1).collect();
-    match dispatch(words).unwrap_or_else(|message| End::Failed(2, message)) {
+    let words: Vec<OsString> = env::args_os().skip(1).collect();
+    match dispatch(&words).unwrap_or_else(|message| End::Failed(2, message)) {
         End::Exit(status) => exit(status),
         End::Signal(signal) => system::die_by(signal),
         End::Failed(status, message) => {

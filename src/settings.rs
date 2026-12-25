@@ -18,7 +18,7 @@ const CORES: &str = "cores";
 const MEMORY: &str = "memory";
 
 /// The settings with a fixed name. Resources and commands have the names that people give them.
-const KNOWN: [(&str, &str); 11] = [
+const KNOWN: [(&str, &str); 12] = [
     ("queue", "order"),
     ("queue", "backfill"),
     ("queue", "max_passed"),
@@ -27,6 +27,7 @@ const KNOWN: [(&str, &str); 11] = [
     ("defaults", "answer_in"),
     ("jobs", "overcommit"),
     ("jobs", "variables"),
+    ("jobs", "stop_after"),
     ("answer", "lines"),
     ("answer", "keep_days"),
     ("answer", "keep_mb"),
@@ -57,13 +58,17 @@ pub struct Settings {
     pub policy: Policy,
     pub need: Need,
     pub timeout: Option<Duration>,
-    answer_in: Option<Duration>,
+    /// How long a call of `run` or `wait` lasts before it answers that the job goes on.
+    pub answer_in: Option<Duration>,
     overcommit: f64,
     /// Told to the command, besides `MACHINE_LOCK_JOBS`.
     pub variables: Vec<String>,
-    lines: u64,
-    keep_days: u64,
-    keep_mb: u64,
+    /// How long a cancelled job has to end by itself.
+    pub stop_after: Duration,
+    /// Lines of output in the answer about a job that failed.
+    pub lines: usize,
+    pub keep_days: u64,
+    pub keep_mb: u64,
     pub commands: Vec<Rule>,
     /// The resources whose capacity is the machine's.
     auto: BTreeSet<String>,
@@ -99,6 +104,7 @@ impl Settings {
             variables: ["CMAKE_BUILD_PARALLEL_LEVEL", "CARGO_BUILD_JOBS"]
                 .map(str::to_owned)
                 .to_vec(),
+            stop_after: Duration::from_secs(10),
             lines: 20,
             keep_days: 7,
             keep_mb: 500,
@@ -186,7 +192,10 @@ impl Settings {
                     return Err(format!("cannot have {name}: machine-lock uses it itself"));
                 }
             }
-            ("answer", "lines") => self.lines = whole(value)?,
+            ("jobs", "stop_after") => {
+                self.stop_after = limit(value)?.ok_or("must be a duration, not \"none\"")?;
+            }
+            ("answer", "lines") => self.lines = whole(value)? as usize,
             ("answer", "keep_days") => self.keep_days = whole(value)?,
             ("answer", "keep_mb") => self.keep_mb = whole(value)?,
             _ => return Ok(false),
@@ -316,6 +325,7 @@ impl Settings {
             json!(show_limit(self.answer_in)),
             json!(self.overcommit),
             json!(self.variables),
+            json!(show_limit(Some(self.stop_after))),
             json!(self.lines),
             json!(self.keep_days),
             json!(self.keep_mb),
@@ -437,6 +447,7 @@ mod tests {
             ("defaults.timeout", "\"none\""),
             ("defaults.answer_in", "\"none\""),
             ("jobs.overcommit", "2.0"),
+            ("jobs.stop_after", "\"10s\""),
             ("answer.lines", "20"),
             ("answer.keep_days", "7"),
             ("answer.keep_mb", "500"),
@@ -520,6 +531,7 @@ mod tests {
             ("defaults.timeout = \"5\"", "'5' needs a unit"),
             ("jobs.overcommit = 0", "jobs.overcommit must be"),
             ("jobs.variables = [\"A=B\"]", "jobs.variables must be"),
+            ("jobs.stop_after = \"none\"", "jobs.stop_after must be"),
             (
                 "jobs.variables = \"A,MACHINE_LOCK_HELD\"",
                 "jobs.variables cannot have MACHINE_LOCK_HELD",

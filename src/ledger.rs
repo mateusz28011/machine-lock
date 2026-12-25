@@ -392,7 +392,7 @@ impl Ledger {
 }
 
 /// The numbers that the names in a directory begin with, in order.
-fn numbers(directory: &Path) -> io::Result<Vec<u64>> {
+pub fn numbers(directory: &Path) -> io::Result<Vec<u64>> {
     let items = match fs::read_dir(directory) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
         result => result?,

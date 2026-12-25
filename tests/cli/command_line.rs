@@ -55,7 +55,21 @@ fn wrong_usage_is_2() {
 #[test]
 fn help_and_version_are_printed() {
     let place = Place::new();
-    assert!(place.ask(&["--help"]).contains("MACHINE_LOCK_DIR"));
+    let help = place.ask(&["--help"]);
+    assert!(help.contains("MACHINE_LOCK_DIR"));
+    // An agent reads it whole, before its first command.
+    assert!(help.lines().count() <= 45, "{help}");
+    for words in [&["help"][..], &["run", "--help"], &["explain", "-h"]] {
+        assert_eq!(place.ask(words), help);
+    }
+    let of_settings = place.ask(&["help", "settings"]);
+    assert_eq!(place.ask(&["set", "--help"]), of_settings);
+    let settings = place.ask(&["settings"]);
+    for line in settings.lines().skip(1) {
+        let name = line.split(' ').next().unwrap();
+        let is_there = name.starts_with("resources.") || of_settings.contains(name);
+        assert!(is_there, "no {name} in: {of_settings}");
+    }
     let expected = concat!("machine-lock ", env!("CARGO_PKG_VERSION"), "\n");
     assert_eq!(place.ask(&["--version"]), expected);
 }
@@ -189,16 +203,6 @@ fn a_link_to_another_file_is_no_file_of_a_pool() {
     }
     assert!(!place.has("never", "started"));
     assert_eq!(fs::read_to_string(&target).unwrap(), "precious");
-}
-
-#[test]
-fn words_for_later_are_not_taken_for_programs() {
-    let place = Place::new();
-    for word in ["run", "wait", "log", "cancel"] {
-        let errors = place.refused(&[word, "something"], 2);
-        let expected = format!("this version has no `{word}` yet");
-        assert!(errors.contains(&expected), "{errors}");
-    }
 }
 
 /// The user who put a link there chose the other directory and its mode.

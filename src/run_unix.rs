@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 
+use crate::owner::{Process, Relative};
 use crate::pool::Held;
 use crate::{End, cannot_run};
 
@@ -63,20 +64,36 @@ pub struct Supervisor {
     requester: Option<i32>,
 }
 
-impl Supervisor {
-    pub fn new(requester: Option<i32>) -> Result<Self, String> {
-        let handler = on_signal as extern "C" fn(libc::c_int);
-        for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
-            unsafe {
-                // A caught signal is back to its default in the command. One that the caller
-                // ignores, as nohup does, stays ignored in the tool and in the command.
-                if libc::signal(signal, handler as libc::sighandler_t) == libc::SIG_IGN {
-                    libc::signal(signal, libc::SIG_IGN);
-                }
+/// From now on a signal is told by `pending_signal` until a command runs.
+pub fn notice_signals() {
+    let handler = on_signal as extern "C" fn(libc::c_int);
+    for signal in [libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGHUP] {
+        unsafe {
+            // A caught signal is back to its default in the command. One that the caller
+            // ignores, as nohup does, stays ignored in the tool and in the command.
+            if libc::signal(signal, handler as libc::sighandler_t) == libc::SIG_IGN {
+                libc::signal(signal, libc::SIG_IGN);
             }
         }
-        // If the caller ignores this one, the system throws the command's exit status away.
-        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+    }
+    // If the caller ignores this one, the system throws the command's exit status away.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+}
+
+/// Lets the command inherit the files that keep its place.
+pub fn share(held: &Held) -> io::Result<()> {
+    for file in held.files() {
+        // Opened files are closed in a command unless this flag is cleared.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+impl Supervisor {
+    pub fn new(requester: Option<i32>) -> Result<Self, String> {
+        notice_signals();
         Ok(Supervisor {
             parent: unsafe { libc::getppid() },
             requester,
@@ -101,15 +118,9 @@ fn run_child(command: &mut Command, held: &Held) -> End {
     if let Some(signal) = pending_signal() {
         return End::Signal(signal);
     }
-    for file in held.files() {
-        // Opened files are closed in a command unless this flag is cleared.
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFD, 0) } == -1 {
-            let error = io::Error::last_os_error();
-            return End::Failed(
-                2,
-                format!("cannot share the place with the command: {error}"),
-            );
-        }
+    if let Err(error) = share(held) {
+        let text = format!("cannot share the place with the command: {error}");
+        return End::Failed(2, text);
     }
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -197,7 +208,10 @@ pub fn create_shared_directory(path: &Path) -> io::Result<()> {
     match fs::create_dir(path) {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
         Err(_) if fs::symlink_metadata(path)?.is_dir() => return Ok(()),
-        Err(_) => return Err(io::Error::other("requests is no directory")),
+        Err(_) => {
+            let text = format!("{} is no directory", path.display());
+            return Err(io::Error::other(text));
+        }
         Ok(()) => {}
     }
     let directory = without_following_links(File::options().read(true)).open(path)?;
@@ -273,4 +287,139 @@ pub fn memory() -> Option<u64> {
 pub fn cores() -> u64 {
     let cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
     u64::try_from(cores).unwrap_or(1).max(1)
+}
+
+/// Why the system told nothing about a process. A sandbox may refuse in the same words whether there
+/// is one or not, but a signal finds none only when there is none.
+fn why_nothing_was_told(pid: u32) -> io::Error {
+    let is_there = unsafe { libc::kill(pid as i32, 0) } == 0
+        || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+    match is_there {
+        true => io::ErrorKind::PermissionDenied.into(),
+        false => io::ErrorKind::NotFound.into(),
+    }
+}
+
+/// A process that has not ended. When there is none the error is `NotFound`, and another one when the
+/// system refuses to tell.
+#[cfg(target_os = "macos")]
+pub fn process(pid: u32) -> io::Result<Relative> {
+    // `struct kinfo_proc`, which the libc crate does not have. `libproc` would refuse to tell about
+    // another user's process, such as the `login` between a terminal and its shell.
+    const SIZE: usize = 648;
+    const STATE: usize = 36;
+    const PID: usize = 40;
+    const NAME: std::ops::Range<usize> = 243..260;
+    const PARENT: usize = 560;
+    const ZOMBIE: u8 = 5;
+    let mut name = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_PID,
+        pid as i32,
+    ];
+    let mut data = [0_u8; SIZE];
+    let mut size = SIZE;
+    let result = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            name.len() as u32,
+            data.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let number = |at: usize| u32::from_ne_bytes(data[at..at + 4].try_into().unwrap());
+    if result != 0 || size != SIZE || number(PID) != pid {
+        return Err(why_nothing_was_told(pid));
+    }
+    if data[STATE] == ZOMBIE {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let seconds = u64::from_ne_bytes(data[..8].try_into().unwrap());
+    let name = data[NAME].split(|byte| *byte == 0).next().unwrap();
+    Ok(Relative {
+        process: Process {
+            pid,
+            start: seconds * 1_000_000 + u64::from(number(8)),
+        },
+        parent: number(PARENT),
+        names: vec![String::from_utf8_lossy(name).into_owned()],
+    })
+}
+
+/// A process that has not ended. When there is none the error is `NotFound`, and another one when the
+/// system refuses to tell.
+#[cfg(not(target_os = "macos"))]
+pub fn process(pid: u32) -> io::Result<Relative> {
+    let folder = Path::new("/proc").join(pid.to_string());
+    let text = std::fs::read(folder.join("stat")).map_err(|_| why_nothing_was_told(pid))?;
+    // A long name is cut, maybe inside a character.
+    let text = String::from_utf8_lossy(&text);
+    let mut found = from_stat(pid, &text).ok_or(io::ErrorKind::NotFound)?;
+    // For a script the name is the script's, and the program is the shell that runs it.
+    if let Ok(program) = std::fs::read_link(folder.join("exe"))
+        && let Some(name) = program.file_name()
+    {
+        let name = name.to_string_lossy();
+        let name = name.strip_suffix(" (deleted)").unwrap_or(&name);
+        found.names.push(name.to_owned());
+    }
+    Ok(found)
+}
+
+/// `PID (NAME) STATE PARENT … START …`, where the name can contain anything.
+#[cfg(any(test, not(target_os = "macos")))]
+fn from_stat(pid: u32, text: &str) -> Option<Relative> {
+    let (front, rest) = text.rsplit_once(") ")?;
+    let (_, name) = front.split_once(" (")?;
+    let fields: Vec<&str> = rest.split_ascii_whitespace().collect();
+    if matches!(*fields.first()?, "Z" | "X") {
+        return None;
+    }
+    Some(Relative {
+        process: Process {
+            pid,
+            start: fields.get(19)?.parse().ok()?,
+        },
+        parent: fields.get(1)?.parse().ok()?,
+        names: vec![name.to_owned()],
+    })
+}
+
+// None of these may start a process: until that runs its own program, it has the files of the other
+// tests open, and what those have locked stays locked.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_of_proc_is_read_whatever_the_name_is() {
+        let numbers = "7 7 7 0 -1 4194304 1 0 0 0 5 6 0 0 20 0 1 0 98765 1000 2";
+        let text = format!("42 (a) b (c) S 7 {}", &numbers[2..]);
+        let found = from_stat(42, &text).unwrap();
+        assert_eq!((found.process.pid, found.process.start), (42, 98765));
+        assert_eq!((found.parent, found.names), (7, vec!["a) b (c".to_owned()]));
+        assert!(from_stat(42, &text.replace(" S ", " Z ")).is_none());
+        assert!(from_stat(42, "").is_none());
+    }
+
+    #[test]
+    fn this_process_and_its_parent_are_found() {
+        let own = process(std::process::id()).unwrap();
+        assert_eq!(own.parent, std::os::unix::process::parent_id());
+        assert!(own.process.start >= process(own.parent).unwrap().process.start);
+        assert_eq!(process(own.process.pid).unwrap().process, own.process);
+        assert!(own.names[0].starts_with("machine"), "{:?}", own.names);
+        // Belongs to another user, unless the tests run as root.
+        assert!(process(1).is_ok());
+        // Larger than any system's numbers.
+        let nobody = process(i32::MAX as u32).map(|found| found.process);
+        assert_eq!(nobody.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            why_nothing_was_told(1).kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 }
