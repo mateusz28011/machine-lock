@@ -11,6 +11,8 @@ use crate::shell::{self, Step, Word};
 
 /// So deep is `sh -c` looked into.
 const DEEPEST: usize = 5;
+/// No `cd` leads to a longer path than macOS has. Each folder on the way is searched for rules.
+const LONGEST_PATH: usize = 1024;
 /// The way past the queue for somebody who knows better, in front of the command.
 const OFF: &str = "MACHINE_LOCK=off";
 
@@ -98,7 +100,9 @@ impl<'a> Search<'a> {
             [cd, folder] if cd == "cd" || cd == "Set-Location" => {
                 // A folder that cannot be known leaves the last one.
                 let current = self.folder.clone().unwrap_or_default();
-                let next = shell::path(&current, folder).filter(|path| path.is_absolute());
+                let is_real =
+                    |path: &PathBuf| path.is_absolute() && path.as_os_str().len() <= LONGEST_PATH;
+                let next = shell::path(&current, folder).filter(is_real);
                 self.folder = next.or(self.folder.take());
             }
             _ => return false,
@@ -111,8 +115,9 @@ impl<'a> Search<'a> {
     pub fn command(&mut self, words: &[String]) -> Result<Option<Found>, String> {
         let is_assignment = |word: &&String| shell::assignment(word).is_some();
         let start = words.iter().take_while(is_assignment).count();
+        let off = words.iter().position(|word| word == OFF);
         for place in places(words, start, &self.settings.wrappers) {
-            let is_off = self.is_off || words[..place].iter().any(|word| word == OFF);
+            let is_off = self.is_off || off.is_some_and(|off| off < place);
             let program = name(&words[place]);
             if is_off || program == "machine-lock" {
                 break;

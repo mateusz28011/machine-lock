@@ -162,6 +162,10 @@ mod tests {
 
     /// The calls that take the place of what these rules refuse in a text.
     fn calls(text: &str) -> Vec<String> {
+        calls_in(text, None)
+    }
+
+    fn calls_in(text: &str, folder: Option<PathBuf>) -> Vec<String> {
         let mut settings = built_in_settings();
         for (key, options) in [
             ("cargo test", "--use cores=4"),
@@ -176,7 +180,7 @@ mod tests {
         ] {
             settings.commands.push(Rule::parse(key, options).unwrap());
         }
-        let search = Search::new(&settings, PathBuf::new(), None);
+        let search = Search::new(&settings, PathBuf::new(), folder);
         let found = find(text, search).unwrap();
         let call = |heavy: Heavy| format!("{}ML {}", heavy.before, heavy.after);
         found.into_iter().map(call).collect()
@@ -249,6 +253,7 @@ mod tests {
             "machine-lock cargo test",
             "~/.local/bin/machine-lock run cargo test 2>&1",
             "RUST_LOG=debug time machine-lock run cargo test",
+            "caffeinate -i machine-lock make",
             "machine-lock run sh -c 'make && cargo test'",
             "sh -c 'machine-lock run make'",
             "machine-lock explain cargo test",
@@ -324,9 +329,10 @@ mod tests {
             deep,
         ] {
             let start = std::time::Instant::now();
-            let _ = calls(&text);
+            let _ = calls_in(&text, Some(env::temp_dir()));
             let time = start.elapsed();
-            assert!(time.as_secs() < 2, "{}: {time:?}", &text[..10]);
+            // Far more than it takes, also on a busy machine.
+            assert!(time.as_secs() < 20, "{}: {time:?}", &text[..10]);
         }
     }
 
