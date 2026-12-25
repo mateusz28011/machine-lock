@@ -39,6 +39,7 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Power::{
     ES_CONTINUOUS, ES_SYSTEM_REQUIRED, SetThreadExecutionState,
 };
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
     ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess, GetProcessTimes, OpenProcess,
@@ -118,6 +119,15 @@ fn entry_of(pid: u32) -> io::Result<PROCESSENTRY32W> {
 fn open_process(pid: u32) -> io::Result<OwnedHandle> {
     let access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
     owned(unsafe { OpenProcess(access, 0, pid) })
+}
+
+/// The bytes of memory that belong to this process alone.
+pub fn memory_of(pid: u32) -> Option<u64> {
+    let process = open_process(pid).ok()?;
+    let mut data: PROCESS_MEMORY_COUNTERS = unsafe { zeroed() };
+    let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let result = unsafe { K32GetProcessMemoryInfo(process.as_raw_handle(), &mut data, size) };
+    (result != 0).then_some(data.PagefileUsage as u64)
 }
 
 fn start_time(process: HANDLE) -> Option<u64> {

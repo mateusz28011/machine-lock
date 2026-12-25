@@ -4,6 +4,7 @@
 //! so a server that it left behind holds nothing. If the tool is killed instead, the inherited files
 //! keep the place until the command is gone.
 
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io;
@@ -15,7 +16,9 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio, exit};
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+use std::time::Duration;
 
+use crate::job::usage::Spent;
 use crate::owner::{Process, Relative};
 use crate::pool::Held;
 use crate::{End, cannot_run};
@@ -359,15 +362,126 @@ pub fn process(pid: u32) -> io::Result<Relative> {
     })
 }
 
+/// The number, the parent and the group of each process, also of those that have ended and that nobody
+/// has asked about. Nothing if the system does not tell. Those in `known` need no parent and no group.
+#[cfg(target_os = "macos")]
+pub fn processes(_known: &HashSet<i32>) -> Vec<[i32; 3]> {
+    let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL];
+    let mut list = |data: *mut libc::c_void, mut size: usize| {
+        let none = std::ptr::null_mut();
+        let count = name.len() as u32;
+        let result = unsafe { libc::sysctl(name.as_mut_ptr(), count, data, &mut size, none, 0) };
+        (result == 0).then_some(size)
+    };
+    // The system adds room for some that start meanwhile.
+    let size = list(std::ptr::null_mut(), 0).unwrap_or(0);
+    let mut data = vec![0_u8; size];
+    let size = list(data.as_mut_ptr().cast(), size).unwrap_or(0);
+    let whole = data[..size].as_chunks::<{ kinfo::SIZE }>().0.iter();
+    whole
+        .map(|one| {
+            [kinfo::PID, kinfo::PARENT, kinfo::GROUP]
+                .map(|at| i32::from_ne_bytes(one[at..at + 4].try_into().unwrap()))
+        })
+        .collect()
+}
+
+/// What a process has taken, with those of its children that have ended.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // The other crate has nothing else that is needed here.
+pub fn spent_by(pid: i32) -> Option<Spent> {
+    let mut data: libc::rusage_info_v1 = unsafe { zeroed() };
+    let mut ticks = libc::mach_timebase_info { numer: 0, denom: 0 };
+    let result = unsafe {
+        libc::mach_timebase_info(&mut ticks);
+        libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V1, (&raw mut data).cast())
+    };
+    let own = data.ri_user_time + data.ri_system_time;
+    let time = own + data.ri_child_user_time + data.ri_child_system_time;
+    let time = u128::from(time) * u128::from(ticks.numer) / u128::from(ticks.denom.max(1));
+    (result == 0).then(|| Spent {
+        time: Duration::from_nanos(time as u64),
+        memory: Some(data.ri_phys_footprint),
+    })
+}
+
+/// The number, the parent and the group of each process, also of those that have ended and that nobody
+/// has asked about. Nothing if the system does not tell. Those in `known` need no parent and no group:
+/// to read about every process once a second would cost too much.
+#[cfg(not(target_os = "macos"))]
+pub fn processes(known: &HashSet<i32>) -> Vec<[i32; 3]> {
+    let numbers = fs::read_dir("/proc").into_iter().flatten().flatten();
+    let numbers = numbers.filter_map(|item| item.file_name().to_str()?.parse().ok());
+    let relatives = |pid: i32| {
+        if known.contains(&pid) {
+            return Some([pid, 0, 0]);
+        }
+        let fields = stat(pid)?;
+        Some([pid, *fields.first()? as i32, *fields.get(1)? as i32])
+    };
+    numbers.filter_map(relatives).collect()
+}
+
+/// The numbers behind the state in `/proc/PID/stat`: the parent, the group and so on.
+#[cfg(not(target_os = "macos"))]
+fn stat(pid: i32) -> Option<Vec<i64>> {
+    let text = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    let (_, fields) = text.rsplit_once(") ")?;
+    let numbers = fields.split_ascii_whitespace().skip(1).take(14);
+    Some(numbers.map(|field| field.parse().unwrap_or(0)).collect())
+}
+
+/// What a process has taken, with those of its children that have ended.
+#[cfg(not(target_os = "macos"))]
+pub fn spent_by(pid: i32) -> Option<Spent> {
+    let ticks: i64 = stat(pid)?.get(10..14)?.iter().sum();
+    let (each, page) = unsafe {
+        (
+            libc::sysconf(libc::_SC_CLK_TCK),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
+    // Without the pages of files, which many processes have in common and the system can drop.
+    let pages = fs::read_to_string(format!("/proc/{pid}/statm")).ok();
+    let pages = pages.and_then(|text| {
+        let mut fields = text
+            .split(' ')
+            .skip(1)
+            .map(|field| field.parse::<u64>().ok());
+        Some(fields.next()??.saturating_sub(fields.next()??))
+    });
+    Some(Spent {
+        time: Duration::from_secs_f64(ticks as f64 / each as f64),
+        memory: pages.map(|pages| pages * page as u64),
+    })
+}
+
+/// The processor time of the processes that this one started and that have ended, with all below them.
+pub fn spent_by_the_ended() -> Duration {
+    let mut data: libc::rusage = unsafe { zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut data) };
+    let time = |time: libc::timeval| {
+        Duration::from_secs(time.tv_sec as u64) + Duration::from_micros(time.tv_usec as u64)
+    };
+    time(data.ru_utime) + time(data.ru_stime)
+}
+
+/// Where things are in `struct kinfo_proc`, which the libc crate does not have.
+#[cfg(target_os = "macos")]
+mod kinfo {
+    pub const SIZE: usize = 648;
+    pub const STATE: usize = 36;
+    pub const PID: usize = 40;
+    pub const NAME: std::ops::Range<usize> = 243..260;
+    pub const PARENT: usize = 560;
+    pub const GROUP: usize = 564;
+}
+
 /// The same, also for another user's process, such as the `login` between a terminal and its shell.
 #[cfg(target_os = "macos")]
 fn process_of_anybody(pid: u32) -> io::Result<Relative> {
-    // `struct kinfo_proc`, which the libc crate does not have.
-    const SIZE: usize = 648;
-    const STATE: usize = 36;
-    const PID: usize = 40;
-    const NAME: std::ops::Range<usize> = 243..260;
-    const PARENT: usize = 560;
+    use kinfo::{NAME, PARENT, PID, SIZE, STATE};
     const ZOMBIE: u8 = 5;
     let mut name = [
         libc::CTL_KERN,

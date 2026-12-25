@@ -1,0 +1,294 @@
+//! From the jobs that are kept to what an agent hears about the needs of its commands: one line in the
+//! answer of a job, and the list of `machine-lock usage`.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::time::Duration;
+
+use serde::Serialize;
+
+use super::advice::{Advice, Kind, Run, advise};
+use super::answer::roughly;
+use super::record::{Jobs, Record, State};
+use crate::options::Need;
+use crate::pool::Pool;
+use crate::report::one_line;
+
+/// The answer of one job looks at so many of the last ones, and for so long.
+const LAST: usize = 500;
+const LIMIT: Duration = Duration::from_millis(500);
+/// How many commands the list shows. `--json` has all.
+const SHOWN: usize = 20;
+/// With so many processes for each core that want to run, nobody gets all that they could use.
+const BUSY: f64 = 1.5;
+/// If the load rises by so much more than the job explains, somebody else works too, maybe for the job.
+const UNEXPLAINED: f64 = 1.0;
+const GB: f64 = (1_u64 << 30) as f64;
+
+/// What the jobs of one rule have in common, or those with the same words where there is no rule.
+type Key = (String, String);
+
+fn key(record: &Record) -> Option<Key> {
+    let origin = record.origin.as_ref()?;
+    let words = match &origin.rule {
+        Some((words, _)) => words.clone(),
+        None => record.request.words.join(" "),
+    };
+    Some((origin.scope.clone(), words))
+}
+
+/// Those that say something about their own command. A job inside another one has the place of that
+/// one, whose work it does.
+struct Kept {
+    /// The last one first.
+    records: Vec<Record>,
+    /// The jobs with other jobs inside, which run apart from them and are not measured with them.
+    outer: HashSet<u64>,
+}
+
+impl Kept {
+    fn new(records: Vec<Record>) -> Self {
+        let around = records.iter().flat_map(|record| &record.request.around);
+        let outer = around.copied().collect();
+        Kept { records, outer }
+    }
+
+    /// The jobs of each command that passed, the last one first.
+    fn passed(&self) -> BTreeMap<Key, Vec<&Record>> {
+        let mut commands = BTreeMap::<_, Vec<_>>::new();
+        let is_own =
+            |record: &&Record| record.state() == State::Passed && record.request.inside.is_none();
+        for record in self.records.iter().filter(is_own) {
+            if let Some(key) = key(record) {
+                commands.entry(key).or_default().push(record);
+            }
+        }
+        commands
+    }
+
+    /// Nothing if this job proves nothing about what its command needs.
+    fn run(&self, record: &Record, at_least: Duration) -> Option<Run> {
+        let request = &record.request;
+        let is_long = Duration::from_millis(record.ran_ms?) >= at_least;
+        if !is_long || request.without_place.is_some() || self.outer.contains(&record.id()) {
+            return None;
+        }
+        let usage = record.usage?;
+        let cores = usage.cores_peak?;
+        let is_explained = record.conditions.is_none_or(|worst| {
+            let load = worst.load.unwrap_or(0.0);
+            // A build daemon or Docker does work that is not measured, but the machine feels it.
+            let rise = record.load_before.map_or(0.0, |before| load - before);
+            load <= BUSY * worst.cores as f64 && rise <= cores + UNEXPLAINED
+        });
+        Some(Run {
+            asked: request.need.clone(),
+            told: record.build_jobs?,
+            cores,
+            memory: usage.memory_peak.map(|bytes| bytes as f64 / GB),
+            shows_all: is_explained && record.origin.as_ref()?.is_whole,
+        })
+    }
+
+    /// How many jobs waited while this one ran.
+    fn waited_for(&self, record: &Record) -> usize {
+        let (Some(start), Some(end)) = (record.request.granted_at, record.ended_at) else {
+            return 0;
+        };
+        let waited = |other: &&Record| {
+            let until = other.request.granted_at.or(other.ended_at);
+            other.request.queued_at < end && until.is_none_or(|until| until > start)
+        };
+        let others = self
+            .records
+            .iter()
+            .filter(|other| other.id() != record.id());
+        others.filter(waited).count()
+    }
+}
+
+/// The options to write, and where. A file below `folder` goes by its short name.
+fn what_to_write(need: &Need, record: &Record, folder: &str) -> String {
+    let rule = record
+        .origin
+        .as_ref()
+        .and_then(|origin| origin.rule.as_ref());
+    let Some((words, file)) = rule else {
+        return format!("start it with --use {need}");
+    };
+    let near = Path::new(file).strip_prefix(folder);
+    let file = near.map_or(file.clone(), |near| near.display().to_string());
+    format!("write --use {need} for \"{words}\" in {file}")
+}
+
+/// `waited` is the number of jobs that waited for this one.
+fn line(advice: &Advice, record: &Record, folder: &str, waited: usize) -> String {
+    let asked = &record.request.need;
+    let Advice {
+        need,
+        used,
+        earlier,
+        kind,
+    } = advice;
+    let write = what_to_write(need, record, folder);
+    let used = format!("used {used}, like the {earlier} before");
+    match kind {
+        Kind::AsksForMore => format!("It asked for {asked} and {used}: {write}"),
+        Kind::AsksForLess => format!(
+            "It asked for {asked} and {used}: let it start no more than $MACHINE_LOCK_JOBS processes, \
+             or {write}"
+        ),
+        Kind::Alone => {
+            let waited = match waited {
+                0 => String::new(),
+                1 => ", while 1 job waited".to_owned(),
+                _ => format!(", while {waited} jobs waited"),
+            };
+            format!("It had the machine alone and {used}{waited}: if no result is a time, {write}")
+        }
+        Kind::HardlyWorks => format!(
+            "It asked for {asked} and {used}: if nothing else works for it, such as Docker or a \
+             compiler server, {write}"
+        ),
+    }
+}
+
+/// What the answer of a job adds, if that changes what somebody should do.
+pub fn advice(pool: &Pool, jobs: &Jobs, record: &Record) -> Option<String> {
+    let at_least = pool.settings.advise_after?;
+    let own_key = key(record)?;
+    let is_long = |ran| Duration::from_millis(ran) >= at_least;
+    if record.state() != State::Passed || !record.ran_ms.is_some_and(is_long) {
+        return None;
+    }
+    let kept = Kept::new(jobs.last(LAST, LIMIT));
+    kept.run(record, at_least)?;
+    let passed = kept.passed().remove(&own_key)?;
+    let until_now = passed.into_iter().filter(|other| other.id() <= record.id());
+    let runs: Vec<_> = until_now
+        .filter_map(|other| kept.run(other, at_least))
+        .collect();
+    let advice = advise(&runs, &pool.settings.policy.capacities)?;
+    let waited = kept.waited_for(record);
+    match advice.kind {
+        // Nothing was lost, and a benchmark is right to do it.
+        Kind::Alone if waited == 0 => None,
+        // Those who know that it does not only wait would hear it every time.
+        Kind::HardlyWorks => None,
+        // The jobs before it show it, and not this one.
+        Kind::AsksForMore | Kind::Alone if !record.origin.as_ref()?.is_whole => None,
+        _ => Some(line(&advice, record, &record.request.folder, waited)),
+    }
+}
+
+/// A command in the list of `machine-lock usage`. These fields do not change their names or meanings.
+#[derive(Serialize)]
+pub struct Row {
+    command: String,
+    /// The repository, or the file of the settings if they have the rule.
+    scope: String,
+    jobs: usize,
+    ran_ms: u64,
+    waited_ms: u64,
+    /// By the last job.
+    need: Need,
+    cores_peak: Option<f64>,
+    memory_peak: Option<u64>,
+    advice: Option<String>,
+}
+
+fn mean(numbers: impl Iterator<Item = Option<u64>>) -> u64 {
+    let known: Vec<_> = numbers.flatten().collect();
+    known.iter().sum::<u64>() / known.len().max(1) as u64
+}
+
+/// The commands that took the most time in all come first.
+pub fn rows(pool: &Pool, jobs: &Jobs) -> Vec<Row> {
+    let kept = Kept::new(jobs.last(usize::MAX, Duration::MAX));
+    let at_least = pool
+        .settings
+        .advise_after
+        .unwrap_or(crate::settings::ADVISE_AFTER);
+    let row = |((scope, command), records): (Key, Vec<&Record>)| {
+        let last = records[0];
+        let runs = records
+            .iter()
+            .filter_map(|record| kept.run(record, at_least));
+        let advice = advise(&runs.collect::<Vec<_>>(), &pool.settings.policy.capacities);
+        let measured = records
+            .iter()
+            .filter(|record| !kept.outer.contains(&record.id()));
+        let usages: Vec<_> = measured.filter_map(|record| record.usage).collect();
+        let cores = usages.iter().filter_map(|usage| usage.cores_peak);
+        Row {
+            command,
+            scope,
+            jobs: records.len(),
+            ran_ms: mean(records.iter().map(|record| record.ran_ms)),
+            waited_ms: mean(records.iter().map(|record| record.waited_ms)),
+            need: last.request.need.clone(),
+            cores_peak: cores.max_by(f64::total_cmp),
+            memory_peak: usages.iter().filter_map(|usage| usage.memory_peak).max(),
+            advice: advice.map(|advice| line(&advice, last, "", kept.waited_for(last))),
+        }
+    };
+    let mut rows: Vec<_> = kept.passed().into_iter().map(row).collect();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.ran_ms * row.jobs as u64));
+    rows
+}
+
+/// `1.9 cores, 1.2 GB`
+fn used(row: &Row) -> String {
+    let cores = row.cores_peak.map(|cores| format!("{cores:.1} cores"));
+    let memory = row
+        .memory_peak
+        .map(|bytes| format!("{:.1} GB", bytes as f64 / GB));
+    let known: Vec<_> = [cores, memory].into_iter().flatten().collect();
+    match known.is_empty() {
+        true => "unknown".to_owned(),
+        false => known.join(", "),
+    }
+}
+
+pub fn text(rows: &[Row]) -> String {
+    if rows.is_empty() {
+        return "no job that passed was measured yet".to_owned();
+    }
+    let titles = [
+        "jobs",
+        "ran",
+        "waited",
+        "asks for",
+        "used at most",
+        "command",
+    ];
+    let mut lines = vec![(titles.map(str::to_owned), None)];
+    for row in &rows[..rows.len().min(SHOWN)] {
+        let command = one_line(&format!("{}  ({})", row.command, row.scope), 160);
+        let cells = [
+            row.jobs.to_string(),
+            roughly(row.ran_ms),
+            roughly(row.waited_ms),
+            row.need.to_string(),
+            used(row),
+            command,
+        ];
+        lines.push((cells, row.advice.as_ref()));
+    }
+    let width = |column: usize| lines.iter().map(|(cells, _)| cells[column].len()).max();
+    let widths = [0, 1, 2, 3, 4].map(|column| width(column).unwrap_or(0));
+    let mut text = String::new();
+    for ([jobs, ran, waited, need, used, command], advice) in &lines {
+        let [a, b, c, d, e] = widths;
+        text +=
+            &format!("{jobs:>a$}  {ran:>b$}  {waited:>c$}  {need:<d$}  {used:<e$}  {command}\n");
+        if let Some(advice) = advice {
+            text += &format!("{:a$}  {advice}\n", "");
+        }
+    }
+    if rows.len() > SHOWN {
+        let left = rows.len() - SHOWN;
+        text += &format!("and {left} more, which took less time: --json has all\n");
+    }
+    text.trim_end().to_owned()
+}

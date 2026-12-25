@@ -39,6 +39,10 @@ supervisor, which is started apart from its caller, has the job's place, its com
 `requests/ID.lease` in the pool that is locked for as long as the command waits or runs, and a record
 `requests/ID.json`.
 
+What a job uses goes from `Group::spent` in `job/unix.rs` and `job/windows.rs` to `job/usage.rs`, which makes
+means and peaks of it. `job/advice.rs` decides from plain data whether to say something, and `job/tune.rs`
+collects that data from the kept jobs and writes the text. Prefer silence there: agents do what they read.
+
 `rules.rs` finds the rule of a command, for `run`, `explain` and the hook alike. `shell.rs` reads for it
 which commands a text starts. `hook.rs` answers the programs of agents. The repository is itself the plugin
 that calls it, in three forms: `.claude-plugin/` with `hooks/hooks.json` for Claude Code and Codex, and

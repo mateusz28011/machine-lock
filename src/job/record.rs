@@ -14,15 +14,17 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
 use super::system;
+use super::usage::Usage;
 use crate::conditions::Conditions;
 use crate::ledger::{self, Ledger, now};
 use crate::owner::Process;
 use crate::pool::Pool;
+use crate::record::Origin;
 use crate::{files, record};
 
 /// Room for the end of a job on a disk that is full by then.
@@ -64,6 +66,17 @@ pub struct Record {
     /// The worst of the time in which the command ran.
     #[serde(default)]
     pub conditions: Option<Conditions>,
+    /// What the command took of the machine.
+    #[serde(default)]
+    pub usage: Option<Usage>,
+    /// How many build jobs it was told to start.
+    #[serde(default)]
+    pub build_jobs: Option<u64>,
+    /// The load of the machine before the command started.
+    #[serde(default)]
+    pub load_before: Option<f64>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
 }
 
 impl Record {
@@ -79,6 +92,10 @@ impl Record {
             process: None,
             is_left: false,
             conditions: None,
+            usage: None,
+            build_jobs: None,
+            load_before: None,
+            origin: None,
         }
     }
 
@@ -209,6 +226,14 @@ impl Jobs {
     /// The numbers of the jobs, in order.
     pub fn numbers(&self) -> Vec<u64> {
         ledger::numbers(&self.directory).unwrap_or_default()
+    }
+
+    /// The last of these jobs, the newest first, as far as there is time to read about them.
+    pub fn last(&self, count: usize, limit: Duration) -> Vec<Record> {
+        let begun = Instant::now();
+        let numbers = self.numbers().into_iter().rev().take(count);
+        let numbers = numbers.take_while(|_| begun.elapsed() < limit);
+        numbers.filter_map(|id| self.look(id)).collect()
     }
 
     /// The time of the last word about a job, which is its end if it has one. A folder without a

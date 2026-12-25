@@ -1,5 +1,6 @@
 //! What jobs need from Unix.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::{DirBuilder, File, Permissions};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
@@ -7,11 +8,17 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::time::Duration;
 
+use super::usage::Spent;
 use crate::owner::Process;
 use crate::pool::Held;
-use crate::system::{create_shared_directory, process, share, without_following_links};
+use crate::system::{
+    create_shared_directory, process, processes, share, spent_by, spent_by_the_ended,
+    without_following_links,
+};
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
@@ -105,43 +112,102 @@ pub fn write_to(log: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// No process has more of them above it.
+const DEEPEST: usize = 1000;
+
 /// The processes of a job's command.
-pub struct Group(i32);
+pub struct Group {
+    number: i32,
+    /// The processes that belonged to others at the last look, and so always do.
+    foreign: Mutex<HashSet<i32>>,
+}
 
 impl Group {
+    fn new(number: i32) -> Self {
+        Group {
+            number,
+            foreign: Mutex::default(),
+        }
+    }
+
     /// Starts the command in a process group of its own. It keeps the place when only the supervisor is
     /// killed.
     pub fn start(command: &mut Command, held: &Held) -> io::Result<(Child, Self)> {
         share(held)?;
         let child = command.process_group(0).spawn()?;
-        let group = Group(child.id() as i32);
+        let group = Group::new(child.id() as i32);
         Ok((child, group))
     }
 
     /// The group that a supervisor left behind, as long as its first process lives.
     pub fn left_by_a_supervisor(command: Process) -> Option<Self> {
         let first = process(command.pid).ok()?;
-        (first.process == command).then_some(Group(command.pid as i32))
+        (first.process == command).then(|| Group::new(command.pid as i32))
     }
 
     pub fn is_alive(&self) -> bool {
-        unsafe { libc::kill(-self.0, 0) == 0 && has_a_living_process(self.0) }
+        unsafe { libc::kill(-self.number, 0) == 0 && has_a_living_process(self.number) }
     }
 
     /// TERM, which a stopped process gets only when it goes on.
     pub fn ask_to_end(&self) {
         unsafe {
-            libc::kill(-self.0, libc::SIGTERM);
-            libc::kill(-self.0, libc::SIGCONT);
+            libc::kill(-self.number, libc::SIGTERM);
+            libc::kill(-self.number, libc::SIGCONT);
         }
     }
 
     pub fn kill(&self) {
-        unsafe { libc::kill(-self.0, libc::SIGKILL) };
+        unsafe { libc::kill(-self.number, libc::SIGKILL) };
     }
 
     /// Lets what the command left behind live on.
-    pub fn leave(self) {}
+    pub fn leave(&self) {}
+
+    /// Of the processes of the group and all below them. The system counts the time of one that has
+    /// ended for its parent, so nothing is lost of those that start and end between two looks.
+    pub fn spent(&self) -> Option<Spent> {
+        let mut foreign = self.foreign.lock().expect("nobody fails with it");
+        let relatives: HashMap<i32, (i32, i32)> = processes(&foreign)
+            .into_iter()
+            .map(|[pid, parent, group]| (pid, (parent, group)))
+            .collect();
+        // How far below the first process of the system, for those that belong to the command.
+        let depth = |pid: i32| {
+            let (mut depth, mut next, mut is_ours) = (0, pid, false);
+            // The list may have been made while a number changed hands, so nobody relies on an end.
+            while let Some((parent, group)) = relatives.get(&next)
+                && *parent != next
+                && depth < DEEPEST
+            {
+                is_ours |= *group == self.number;
+                (depth, next) = (depth + 1, *parent);
+            }
+            is_ours.then_some((depth, pid))
+        };
+        let mut ours: Vec<_> = relatives.keys().filter_map(|pid| depth(*pid)).collect();
+        *foreign = relatives.keys().copied().collect();
+        for (_, pid) in &ours {
+            foreign.remove(pid);
+        }
+        // Parents first: the other way round, one that ends in between would be counted twice.
+        ours.sort_unstable();
+        let living: Vec<Spent> = ours.iter().filter_map(|(_, pid)| spent_by(*pid)).collect();
+        // Once the command itself has ended, all of it is counted for this process.
+        let ended = spent_by_the_ended();
+        if living.is_empty() && ended.is_zero() {
+            return None;
+        }
+        let memory: u64 = living.iter().filter_map(|spent| spent.memory).sum();
+        Some(Spent {
+            time: living
+                .iter()
+                .map(|spent| spent.time)
+                .sum::<Duration>()
+                .max(ended),
+            memory: (memory > 0).then_some(memory),
+        })
+    }
 }
 
 pub fn signal_of(status: ExitStatus) -> Option<i32> {

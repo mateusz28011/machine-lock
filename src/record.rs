@@ -24,6 +24,19 @@ pub struct Outer {
     pub need: Need,
 }
 
+/// Where it is said what a command needs, or can be said.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Origin {
+    /// The main folder of the repository, or the file of the pool's settings if they have the rule.
+    pub scope: String,
+    /// The words of the rule and its file. Nothing if only the command line can say it.
+    pub rule: Option<(String, String)>,
+    /// Whether the command has no more words than the rule. With more it may do only a part of the work,
+    /// as `npm test -- one.test.ts` does.
+    #[serde(default)]
+    pub is_whole: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
     pub id: u64,

@@ -23,7 +23,7 @@ const LONGEST_PATH: usize = 400;
 const LONG: u64 = 60_000;
 
 /// Records are printed on one line, and other users may have written them.
-fn one_line(text: &str, longest: usize) -> String {
+pub fn one_line(text: &str, longest: usize) -> String {
     let printable = text.chars().map(|c| if c.is_control() { ' ' } else { c });
     let mut line: String = printable.take(longest + 1).collect();
     if line.chars().count() > longest {

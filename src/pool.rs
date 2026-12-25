@@ -670,6 +670,13 @@ impl Held {
         self.entry.lease.iter()
     }
 
+    /// How many build jobs the command is told to start, if it is told any number.
+    pub fn build_jobs(&self) -> Option<u64> {
+        // Whoever set this number means it for all of the variables.
+        let given = env::var(JOBS).ok().and_then(|jobs| jobs.parse().ok());
+        self.jobs.map(|share| given.unwrap_or(share))
+    }
+
     /// Sets the variables of the command. What the caller set itself stays.
     pub fn tell(&self, command: &mut Command) {
         let entry = &self.entry;
@@ -679,11 +686,11 @@ impl Held {
         command.env(INSIDE, format!("{numbers}:{directory}"));
 
         // Any number would be taken for the caller's own by everything inside.
-        let Some(share) = self.jobs else { return };
+        let Some(jobs) = self.build_jobs() else {
+            return;
+        };
+        let jobs = jobs.to_string();
         let given = |name: &str| env::var_os(name).filter(|value| !value.is_empty());
-        // Whoever set this number means it for all of the variables.
-        let jobs = given(JOBS).and_then(|jobs| jobs.to_str()?.parse::<u64>().ok());
-        let jobs = jobs.unwrap_or(share).to_string();
         let names = self.variables.iter().map(String::as_str);
         for name in names.chain([JOBS]).filter(|name| given(name).is_none()) {
             command.env(name, &jobs);

@@ -82,8 +82,8 @@ fn the_documents_show_only_commands_that_work() {
         place.ask(&["set", "slots", "2"]);
         for words in others {
             let known = [
-                "wait", "log", "cancel", "status", "priority", "settings", "setup", "update",
-                "help",
+                "wait", "log", "cancel", "status", "usage", "priority", "settings", "setup",
+                "update", "help",
             ];
             let is_only_named = known.contains(&words[0].as_str()) || words.len() == 1;
             if words[0] == "--help" {
@@ -122,6 +122,7 @@ fn the_documents_name_only_options_that_there_are() {
         "--global",
         "--interactive",
         "--locked",
+        "--maxWorkers",
         "--parallel",
         "--test-dir",
     ];

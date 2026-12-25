@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, ErrorKind, Write};
 use std::process::{ExitStatus, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -192,6 +193,7 @@ fn submit(args: &[OsString]) -> Result<(Job, Turn), Word> {
     };
     let mut record = Record::new(request.record(id));
     let run_limit = request.limit_of_the_run();
+    record.origin = Some(request.origin);
     record.request.words = request.words;
     if has_its_place {
         record.starts();
@@ -350,6 +352,8 @@ impl Job {
             .stdout(self.own.log.try_clone()?)
             .stderr(self.own.log.try_clone()?);
         held.tell(&mut command);
+        self.own.record.build_jobs = held.build_jobs();
+        self.own.record.load_before = crate::system::load();
         if self.pool.settings.keep_awake {
             crate::system::keep_awake();
         }
@@ -362,7 +366,10 @@ impl Job {
         let started = Instant::now();
         let (sender, ended) = channel();
         thread::spawn(move || sender.send(child.wait()));
-        let conditions = Watcher::start(std::env::current_dir().unwrap_or_default());
+        let group = Arc::new(group);
+        let watched = group.clone();
+        let folder = std::env::current_dir().unwrap_or_default();
+        let watcher = Watcher::start(folder, started, move || watched.spent());
         let result = loop {
             let ran = started.elapsed();
             let left = self.run_limit.map(|(limit, _)| limit.saturating_sub(ran));
@@ -386,7 +393,7 @@ impl Job {
             }
         };
         group.leave();
-        self.own.record.conditions = conditions.stop();
+        (self.own.record.conditions, self.own.record.usage) = watcher.stop();
         result
     }
 }

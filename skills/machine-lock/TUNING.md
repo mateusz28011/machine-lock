@@ -4,14 +4,28 @@ A command asks for resources, and the pool has so much of each. Tuning is making
 
 ## 1. Measure
 
-    machine-lock status --recent             # what runs and waits, and how long the last jobs waited and ran
+    machine-lock usage                       # what each command asked for and used, how long it waited, what to write
+    machine-lock status --recent             # what runs and waits, and the last jobs
     machine-lock explain run cargo test      # what this command asks for, and who says so
     machine-lock settings                    # what there is
 
-Then see what the command really takes: run it once with `machine-lock run /usr/bin/time -l cargo test`
-(`-v` on Linux). User and system time divided by the real time is the number of cores, and the maximum
-resident set size is the memory of its biggest process. You are done when you can name the resource that
-the waiting jobs lack, and how much of it they would really use.
+A command that is not in the list you run once with `machine-lock run`; the line about what to write needs
+three jobs. You are done when you can name the resource that the waiting jobs lack, and how much of it they
+would really use.
+
+The numbers are those of the job's own processes. Judge these cases yourself:
+
+- **Something else works for it**, such as Docker, a Gradle daemon or `sccache`: the numbers are too low.
+  Count what that takes, and keep the rule.
+- **It hardly used a core** and nothing works for it: it waits for a service, so `--use none`.
+- **It keeps more cores busy than it asks for:** first give the tool its number, as in
+  `sh -c 'npx vitest run --maxWorkers="$MACHINE_LOCK_JOBS"'`. Raise `cores` only if that is not possible.
+- **The jobs in the list were small**, such as builds with little to compile: a build gets as many jobs as
+  it asks for, so ask for what the big one can use. One that waited for the lock of another build, as in
+  Cargo's `Blocking waiting for file lock`, looks small too.
+- **The calls had more words than the rule**, such as one test file of a suite: the list has their numbers, but
+  they say nothing about the whole. Run the plain command three times, or write a rule for the longer words.
+- **It had the machine alone:** keep that if a result is a time.
 
 ## 2. Say what the command needs
 
@@ -32,7 +46,7 @@ cores are used up.
 
 | What you see | What to write |
 |---|---|
-| Jobs wait for a slot, and each uses little of the machine | `--use cores=N` with the measured number |
+| Jobs wait for a slot, and each uses little of the machine | `--use cores=N` with the number under `used at most`, rounded up |
 | Side by side everything crawls, or the memory runs out | `--use cores=N,memory=N` for the big ones |
 | A result is a time, or a test fails only beside others | `--exclusive` for that command alone |
 | Two commands fight over a port, a device, a licence or a folder that both install into | `machine-lock set resources.simulator 1`, then `--use slots=1,simulator=1` for both |

@@ -25,6 +25,11 @@ pub struct Found {
     pub keys: Vec<String>,
     /// What they say, the most important first, and where each of them is.
     pub says: Vec<(String, Options)>,
+    /// The words and the file of the rule that says what the command needs, if that is a single one, and
+    /// the command is all that would run.
+    pub rule: Option<(String, PathBuf)>,
+    /// Whether the command has no more words than that rule.
+    pub is_whole: bool,
     /// The word in front of which `machine-lock` belongs.
     pub place: usize,
     /// Whether that is behind `xargs`, which reads the input and makes words of it.
@@ -202,8 +207,13 @@ impl<'a> Search<'a> {
             let source = format!("\"{}\" in {}", rule.key, file.display());
             (source, rule.options.clone())
         });
+        let mut needs = rules.iter().filter(|(rule, _)| rule.options.need.is_some());
+        let rule = needs.next();
         Ok(rules.first().map(|(first, _)| Found {
             keys: vec![first.key.clone()],
+            is_whole: rule
+                .is_some_and(|(rule, _)| rule.key.split_whitespace().count() == words.len()),
+            rule: rule.map(|(rule, file)| (rule.key.clone(), file.to_path_buf())),
             says: says.collect(),
             ..Found::default()
         }))
@@ -251,6 +261,8 @@ fn together(commands: Vec<Option<Found>>) -> Option<Found> {
         need,
         ..Options::default()
     };
+    let rule = found[0].rule.clone().filter(|_| is_alone);
+    let is_whole = found[0].is_whole;
     let mut says = vec![(sources.join(" and "), need)];
     for (source, mut options) in found.into_iter().flat_map(|found| found.says) {
         options.need = None;
@@ -261,6 +273,8 @@ fn together(commands: Vec<Option<Found>>) -> Option<Found> {
     Some(Found {
         keys,
         says,
+        rule,
+        is_whole,
         ..Found::default()
     })
 }
@@ -304,6 +318,41 @@ fn places(words: &[String], start: usize, wrappers: &[String]) -> Vec<usize> {
         can_be_a_value = false;
     }
     places
+}
+
+/// The words that a new rule in the folder `root` would have for exactly this call, without what only
+/// starts it. Nothing if they are too many for a rule, or if a rule cannot have them.
+pub fn words_for_a_rule(
+    words: &[String],
+    settings: &Settings,
+    folder: &Path,
+    root: &Path,
+) -> Option<String> {
+    const MOST: usize = 6;
+    let mut places = places(words, 0, &settings.wrappers).into_iter();
+    let place = places.find(|place| wrapper(&words[*place..], &settings.wrappers).is_none())?;
+    let mut words = words[place..].to_vec();
+    // A rule has the path of a script as it is seen from its own folder.
+    if words[0].contains(std::path::is_separator)
+        && let Some(file) = shell::path(folder, &words[0])
+        && let Ok(own) = file.strip_prefix(root)
+        && folder != root
+    {
+        let own = own.to_string_lossy();
+        let start = if own.contains(std::path::is_separator) {
+            ""
+        } else {
+            "./"
+        };
+        words[0] = format!("{start}{own}");
+    }
+    // In a rule that would have to be written twice, and both mean the same.
+    if cfg!(windows) {
+        words[0] = words[0].replace('\\', "/");
+    }
+    let is_strange = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\\');
+    let is_plain = |word: &String| !word.is_empty() && !word.contains(is_strange);
+    (words.len() <= MOST && words.iter().all(is_plain)).then(|| words.join(" "))
 }
 
 /// How many words the wrapper has with which these begin, such as two for `rtk proxy`.
@@ -431,6 +480,35 @@ mod tests {
             "machine-lock run yarn test",
         ] {
             assert_eq!(rules_for(&["sh", "-c", text]), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_new_rule_gets_the_words_that_name_the_command() {
+        let settings = built_in_settings();
+        for (command, expected) in [
+            ("cargo test", Some("cargo test")),
+            ("cargo test --all", Some("cargo test --all")),
+            ("cargo test a b c d e", None),
+            ("cargo test \"a\"", None),
+            ("/usr/bin/time -l cargo test", Some("cargo test")),
+            ("timeout -k 5 600 env CI=1 yarn test", Some("yarn test")),
+            (
+                "bash scripts/verify --fast",
+                Some("bash scripts/verify --fast"),
+            ),
+            #[cfg(unix)]
+            ("../gradlew test", Some("./gradlew test")),
+            #[cfg(unix)]
+            ("./test.sh", Some("web/test.sh")),
+            #[cfg(unix)]
+            ("/opt/tool x", Some("/opt/tool x")),
+            ("python3 -m pytest", Some("python3 -m pytest")),
+        ] {
+            let words: Vec<_> = command.split(' ').map(str::to_owned).collect();
+            let folder = Path::new("/work/app/web");
+            let found = words_for_a_rule(&words, &settings, folder, Path::new("/work/app"));
+            assert_eq!(found.as_deref(), expected, "{command}");
         }
     }
 

@@ -128,7 +128,13 @@ A command that nobody says anything about asks for one slot. One that asks for `
 no slot; for both, write `--use cores=6,slots=1`. A script that puts `machine-lock` in front of its own
 parts asks for nothing itself: `"scripts/verify" = "--use none"`.
 
-These are budgets: `machine-lock` adds them up, and does not measure or limit what a command really takes.
+These are budgets: `machine-lock` adds them up and does not limit what a command really takes. But it
+measures that, and if a job asks for far more or far less than it uses, time and again, its answer says what
+to write instead:
+
+    It asked for cores=6 and used at most 1.9 cores, like the 4 before: write --use cores=2 for "npm test" in .machine-lock.toml
+
+`machine-lock usage` shows the same for all commands at once. [What is measured](docs/reference.md#what-a-command-uses)
 
 ## Say what the machine has
 

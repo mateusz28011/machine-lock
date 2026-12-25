@@ -14,6 +14,7 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 use std::ptr::null;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Console::{
@@ -25,8 +26,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectBasicAccountingInformation,
-    QueryInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECTINFOCLASS,
+    JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList, QueryInformationJobObject,
+    TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
@@ -34,10 +36,11 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::core::BOOL;
 
+use super::usage::Spent;
 use crate::owner::Process;
 use crate::pool::Held;
 use crate::system::{
-    create_shared_directory, keep_to_this_process, owned, set_job_limits, succeeded,
+    create_shared_directory, keep_to_this_process, memory_of, owned, set_job_limits, succeeded,
 };
 
 /// The exit status of a command that was ended from outside, as `taskkill` sets it.
@@ -116,6 +119,15 @@ pub fn write_to(log: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// `JOBOBJECT_BASIC_PROCESS_ID_LIST` with room for more than one. If a job has more processes than fit,
+/// the system tells nothing.
+#[repr(C)]
+struct ProcessList {
+    assigned: u32,
+    count: u32,
+    pids: [usize; 4096],
+}
+
 /// The processes of a job's command.
 pub struct Group {
     job: OwnedHandle,
@@ -148,18 +160,44 @@ impl Group {
         None
     }
 
-    pub fn is_alive(&self) -> bool {
-        let mut data: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+    /// `T` is what the system has for this kind of information.
+    fn ask<T>(&self, kind: JOBOBJECTINFOCLASS) -> Option<T> {
+        let mut data: T = unsafe { zeroed() };
         let result = unsafe {
             QueryInformationJobObject(
                 self.job.as_raw_handle(),
-                JobObjectBasicAccountingInformation,
+                kind,
                 (&raw mut data).cast::<c_void>(),
-                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                size_of::<T>() as u32,
                 std::ptr::null_mut(),
             )
         };
-        result != 0 && data.ActiveProcesses > 0
+        (result != 0).then_some(data)
+    }
+
+    fn accounts(&self) -> Option<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION> {
+        self.ask(JobObjectBasicAccountingInformation)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.accounts().is_some_and(|data| data.ActiveProcesses > 0)
+    }
+
+    /// The time of all processes that were ever in the job, and the memory of those that live. What the
+    /// system calls the peak of a job counts only what each process had at its start.
+    pub fn spent(&self) -> Option<Spent> {
+        let data = self.accounts()?;
+        let list: Option<ProcessList> = self.ask(JobObjectBasicProcessIdList);
+        let memory = list.map(|list| {
+            let living = list.pids.iter().take(list.count as usize);
+            living.filter_map(|pid| memory_of(*pid as u32)).sum()
+        });
+        // In steps of 100 ns.
+        let time = (data.TotalUserTime + data.TotalKernelTime) as u64;
+        Some(Spent {
+            time: Duration::from_nanos(time * 100),
+            memory: memory.filter(|bytes| *bytes > 0),
+        })
     }
 
     pub fn ask_to_end(&self) {
@@ -171,7 +209,7 @@ impl Group {
     }
 
     /// Lets what the command left behind live on.
-    pub fn leave(self) {
+    pub fn leave(&self) {
         // If this fails, Windows ends it, and nothing better can be done about it here.
         let _ = set_job_limits(&self.job, 0);
     }

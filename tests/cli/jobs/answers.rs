@@ -94,9 +94,11 @@ fn json_is_one_object_with_fields_that_stay() {
     assert!(conditions["cores"].as_u64() > Some(0), "{conditions}");
     assert!(conditions["disk_free"].as_u64() > Some(0), "{conditions}");
     assert_eq!(conditions["load"].is_f64(), cfg!(unix), "{conditions}");
+    let usage = object.remove("usage").unwrap();
+    assert!(usage["cores_mean"].is_f64(), "{usage}");
     let log = place.pool.join("jobs").join("1").join("log");
     let expected = serde_json::json!({
-        "id": 1, "state": "failed", "exit_code": 3, "signal": null, "reason": null, "log": log,
+        "id": 1, "state": "failed", "exit_code": 3, "signal": null, "reason": null, "log": log, "advice": null,
     });
     assert_eq!(json, expected);
     let later: Value = serde_json::from_str(&place.answer(&["wait", "1", "--json"]).text).unwrap();
