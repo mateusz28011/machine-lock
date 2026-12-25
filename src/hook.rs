@@ -197,6 +197,9 @@ mod tests {
             ("cd api && cargo test; echo \"exit $?\"", &["ML cargo test"]),
             ("cargo fmt && cargo test \\\n  --all \\\n  --locked", &["ML cargo test --all --locked"]),
             ("# the tests\ncargo test &\nwait", &["ML cargo test"]),
+            // The switch of a subshell ends with it.
+            ("(export MACHINE_LOCK=off; echo a); cargo test", &["ML cargo test"]),
+            ("x=$(export MACHINE_LOCK=off); cargo test", &["ML cargo test"]),
             ("cargo test && cargo bench --all", &["ML cargo test", "ML cargo bench --all"]),
             ("RUST_LOG=debug cargo test", &["RUST_LOG=debug ML cargo test"]),
             ("if ! cargo test; then echo failed; fi", &["ML cargo test"]),
@@ -262,6 +265,8 @@ mod tests {
             "A=1 MACHINE_LOCK=off cargo test --all",
             "env MACHINE_LOCK=off cargo test",
             "export MACHINE_LOCK=off; make && cargo test",
+            "export MACHINE_LOCK=off; (make); cargo test",
+            "(export MACHINE_LOCK=off; make)",
             "MACHINE_LOCK=off sh -c 'cargo test'",
             // They ask for nothing.
             "scripts/verify --all",

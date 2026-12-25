@@ -74,12 +74,16 @@ impl<'a> Search<'a> {
     /// if the text is not understood. It is an error if rules cannot be read.
     pub fn text(&mut self, text: &str) -> Result<Commands, String> {
         let mut commands = Vec::new();
-        // Those of the shells around the current one.
-        let mut folders = Vec::new();
+        // The folders and switches of the shells around the current one.
+        let mut around = Vec::new();
         for step in shell::read(text).unwrap_or_default() {
             match step {
-                Step::Open => folders.push(self.folder.clone()),
-                Step::Close => self.folder = folders.pop().flatten(),
+                Step::Open => around.push((self.folder.clone(), self.is_off)),
+                Step::Close => {
+                    if let Some(shell) = around.pop() {
+                        (self.folder, self.is_off) = shell;
+                    }
+                }
                 Step::Command(words) => {
                     let texts: Vec<_> = words.iter().map(|word| word.text.clone()).collect();
                     if !self.follow(&texts) {
