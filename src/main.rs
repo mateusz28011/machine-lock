@@ -32,7 +32,7 @@ Runs <command> when no other command that was started this way is in its way.
 Commands run in the order in which they arrived.
 
   --exclusive        alone on the machine (the default)
-  --shared           beside at most one other --shared command
+  --shared           beside other --shared commands, up to MACHINE_LOCK_SHARED_LIMIT at once
   --timeout MINUTES  give up with status 124 after waiting this long; 0 or none: never
   --                 the command follows; `machine-lock -- status` runs a program named status
 
@@ -41,6 +41,7 @@ Commands run in the order in which they arrived.
 Environment:
   MACHINE_LOCK_FILE             absolute path of the lock file
   MACHINE_LOCK=off              run the command without the lock
+  MACHINE_LOCK_SHARED_LIMIT     how many --shared commands run at once; 2 if not set
   MACHINE_LOCK_TIMEOUT_MINUTES  as --timeout; without either it is 45 when CI is set
   MACHINE_LOCK_REQUESTER        process id; stop waiting when that process ends
 
@@ -187,6 +188,19 @@ fn lock_file() -> Result<(PathBuf, Option<PathBuf>), String> {
     Ok((directory.join("machine.lock"), Some(directory)))
 }
 
+/// How many shared commands run at once.
+fn shared_limit() -> Result<usize, String> {
+    let Some(text) = variable("MACHINE_LOCK_SHARED_LIMIT") else {
+        return Ok(2);
+    };
+    match text.parse() {
+        Ok(limit) if limit > 0 => Ok(limit),
+        _ => Err(format!(
+            "MACHINE_LOCK_SHARED_LIMIT must be a whole number from 1 up, not '{text}'"
+        )),
+    }
+}
+
 /// Every core, or one job per 2 GB of memory where that is fewer.
 fn jobs() -> usize {
     let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
@@ -204,6 +218,7 @@ fn run(kind: Kind, timeout: Option<String>, words: Vec<OsString>) -> Result<End,
         })
         .transpose()?;
     let limit = wait_limit(timeout)?;
+    let places = shared_limit()?;
     let mut command = Command::new(system::program(&words[0]));
     command
         .args(&words[1..])
@@ -240,7 +255,7 @@ fn run(kind: Kind, timeout: Option<String>, words: Vec<OsString>) -> Result<End,
             .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
     }
     let who = lock::describe(&words);
-    let held = match lock::acquire(&lock, kind, limit, &who, &supervisor) {
+    let held = match lock::acquire(&lock, kind, places, limit, &who, &supervisor) {
         Ok(held) => held,
         Err(end) => return Ok(end),
     };

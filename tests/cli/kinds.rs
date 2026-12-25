@@ -20,6 +20,48 @@ fn two_shared_holders_run_together_and_a_third_waits() {
 }
 
 #[test]
+fn the_number_of_shared_holders_can_be_set() {
+    let place = Place::new();
+    let limited = |limit: &str, mode: &str, name: &str| {
+        let mut command = place.tool();
+        command.env("MACHINE_LOCK_SHARED_LIMIT", limit);
+        command.arg("--shared").args(place.helper(mode, name));
+        Job::new(command)
+    };
+    // All three run at the same time.
+    let names = ["a", "b", "c"];
+    let jobs = names.map(|name| {
+        let job = limited("3", "hold", name);
+        place.wait_for(name, "started");
+        job
+    });
+    let mut fourth = limited("3", "go", "fourth");
+    let busy = fourth.busy();
+    assert!(busy.contains("(shared, 3 of 3: pid "), "{busy}");
+    // An exclusive command waits for the third one too.
+    let (mut alone, _) = place.queue_up(&[], "go", "alone");
+    let [a, b, c] = jobs;
+    place.let_go("a", a);
+    fourth.succeed();
+    place.assert_order("a", "fourth");
+    place.let_go("b", b);
+    assert!(!place.has("alone", "started"));
+    place.let_go("c", c);
+    alone.succeed();
+    place.assert_order("c", "alone");
+
+    // With one place, shared commands run one after another.
+    let only = limited("1", "hold", "only");
+    place.wait_for("only", "started");
+    let mut next = limited("1", "go", "next");
+    let busy = next.busy();
+    assert!(busy.contains("(shared, 1 of 1: pid "), "{busy}");
+    place.let_go("only", only);
+    next.succeed();
+    place.assert_order("only", "next");
+}
+
+#[test]
 fn an_exclusive_command_waits_for_shared_ones_and_later_shared_ones_wait_behind_it() {
     let place = Place::new();
     let a = place.hold(&["--shared"], "a");

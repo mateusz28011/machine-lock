@@ -3,13 +3,13 @@
 Put `machine-lock` in front of a heavy command, and the machine runs heavy commands in a fair order,
 whichever project, terminal or script started them.
 
-    machine-lock --shared cargo build      # beside at most one other shared command
+    machine-lock --shared cargo build      # beside other shared commands, two at once by default
     machine-lock pytest tests/timing       # alone on the machine
     machine-lock status                    # who holds the lock, who waits, for how long
 
 It is one program without a daemon or a configuration file. It is meant for a machine on which
-several checkouts, terminals or coding agents work at once: at most two builds run at a time, and a
-test that measures time does not run beside a build.
+several checkouts, terminals or coding agents work at once: no more builds run at a time than you
+allow, and a test that measures time does not run beside a build.
 
 ## Install
 
@@ -40,8 +40,9 @@ refused.) For more than one command, start a shell yourself:
 
 - `--exclusive`, the default: the command runs alone. Use it for tests that depend on time, for
   benchmarks and for anything that needs all the memory.
-- `--shared`: at most two such commands run at once, and none beside an exclusive one. Use it for
-  builds and for tests that do not care about time.
+- `--shared`: such commands run beside each other, but never beside an exclusive one. Use it for
+  builds and for tests that do not care about time. Two run at once, or as many as
+  `MACHINE_LOCK_SHARED_LIMIT` says; `1` makes every command run alone.
 
 Commands get the lock in the order in which they arrived. While an exclusive command waits, shared
 commands that came later wait behind it, even if there is room for one.
@@ -90,6 +91,7 @@ On Unix, a command killed by a signal ends `machine-lock` by the same signal.
 |---|---|
 | `MACHINE_LOCK_FILE` | Absolute path of the lock file. Programs exclude each other when they use the same file. |
 | `MACHINE_LOCK=off` | Run the command without the lock. |
+| `MACHINE_LOCK_SHARED_LIMIT` | How many shared commands run at once, `2` if not set. Set it once for the whole machine, for example in your shell's profile: each command goes by the number that it sees. |
 | `MACHINE_LOCK_TIMEOUT_MINUTES` | How long to wait at most, like `--timeout`, which wins. Fractions are allowed; `0` or `none` means no limit. |
 | `CI` | When it is set, and not to `0` or `false`, the limit is 45 minutes unless you give another. Otherwise there is none. |
 | `MACHINE_LOCK_REQUESTER` | The id of a process to watch as well as the parent. When either ends, the waiting command leaves the queue. |
@@ -143,7 +145,6 @@ command left behind is ended with it.
 
 - It knows only the commands that were started with it. Others run whenever they like.
 - Work that a command leaves running in the background is not waited for.
-- At most two shared commands run at once. The number cannot be changed.
 - The lock file has to be on a local disk. Network file systems were not tested.
 - Two containers, or a container and its host, use different locks unless they share the lock's
   directory. Sharing it was not tested.
