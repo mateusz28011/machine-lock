@@ -13,7 +13,9 @@ const DOCUMENTS: [&str; 3] = [
 ];
 
 fn read(name: &str) -> String {
-    fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(name)).expect(name)
+    let text = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(name));
+    // Git may write the files with the line ends of Windows.
+    text.expect(name).replace("\r\n", "\n")
 }
 
 /// The words of a command, as a shell would see them. Knows quotes, comments and the end at a pipe.
