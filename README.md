@@ -150,7 +150,7 @@ To run a program that is named like one of the words of `machine-lock`, put `--`
 
 The numbers are those of the commands. They only go up and are never used again. At the end is who
 started the command, and `job` if it was with `run`. `--recent` adds the 20 jobs that ended last, with
-their results. `--json` has the same for programs.
+their results and how long each waited and ran. `--json` has the same for programs.
 
 A command without `run` tells the same on stderr when it has to wait, and says when it starts:
 

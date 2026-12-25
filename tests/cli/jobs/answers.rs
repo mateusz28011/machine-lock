@@ -229,7 +229,7 @@ fn status_lists_live_jobs_and_recent_ones_on_request() {
     let text = place.answer(&["status", "--recent"]).text;
     let lines: Vec<_> = text.lines().collect();
     assert_eq!(lines[5], "ended, last first:");
-    let start = "  1  failed · exit 4  0s  first try: ";
+    let start = "  1  failed · exit 4  waited 0s · ran 0s  first try: ";
     assert!(lines[6].starts_with(start), "{text}");
     assert!(lines[6].ends_with(&format!("{me}, 0s ago)")), "{text}");
 
