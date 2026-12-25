@@ -34,16 +34,22 @@ impl Rule {
     }
 
     /// How many words of the command the rule names, and whether as they are typed. Nothing if it is
-    /// about others. The files that it names are in `folder`.
-    fn matches(&self, command: &Candidate, folder: &Path) -> Option<(usize, bool)> {
+    /// about others. See `best`.
+    fn matches(
+        &self,
+        command: &Candidate,
+        folder: &Path,
+        is_of_folder: bool,
+    ) -> Option<(usize, bool)> {
         let words = || self.key.split_whitespace();
         let count = words().count();
         let first = words().next()?;
         let is_typed = first == command.words[0];
         let is_same_file = || command.file.is_some() && command.file == shell::path(folder, first);
+        let is_other_file = || is_of_folder && command.file.is_some() && !is_same_file();
         let is_same = count <= command.words.len()
             && words().zip(command.words).skip(1).all(|(a, b)| a == b)
-            && (is_typed || is_same_file());
+            && (is_typed && !is_other_file() || is_same_file());
         is_same.then_some((count, is_typed))
     }
 }
@@ -55,11 +61,17 @@ pub struct Candidate<'a> {
     pub file: Option<PathBuf>,
 }
 
-/// The rule that names the most words of the command. Its files are in `folder`.
-pub fn best<'a>(rules: &'a [Rule], command: &Candidate, folder: &Path) -> Option<&'a Rule> {
-    let fits = |rule: &&Rule| rule.matches(command, folder).is_some();
-    let matching = rules.iter().filter(fits);
-    matching.max_by_key(|rule| rule.matches(command, folder))
+/// The rule that names the most words of the command. The files that rules name are in `folder`. If the
+/// rules are only of that folder, a file elsewhere is another one, even if it is typed the same.
+pub fn best<'a>(
+    rules: &'a [Rule],
+    command: &Candidate,
+    folder: &Path,
+    is_of_folder: bool,
+) -> Option<&'a Rule> {
+    let matches = |rule: &Rule| rule.matches(command, folder, is_of_folder);
+    let matching = rules.iter().filter(|rule| matches(rule).is_some());
+    matching.max_by_key(|rule| matches(rule))
 }
 
 pub struct Project {
@@ -103,7 +115,7 @@ impl Project {
         for RuleFile { path, rules } in &self.files {
             let rules = rules.get_or_init(|| read(path)).as_ref();
             let folder = path.parent().unwrap_or(path);
-            if let Some(rule) = best(rules.map_err(String::clone)?, command, folder) {
+            if let Some(rule) = best(rules.map_err(String::clone)?, command, folder, true) {
                 return Ok(Some((rule, path)));
             }
         }
@@ -170,7 +182,7 @@ mod tests {
                 words: &words,
                 file: None,
             };
-            let rule = best(&rules, &command, Path::new("")).map(|rule| rule.key.as_str());
+            let rule = best(&rules, &command, Path::new(""), true).map(|rule| rule.key.as_str());
             assert_eq!(rule, expected, "{words:?}");
         }
     }
@@ -203,9 +215,17 @@ mod tests {
                 words: &words,
                 file: shell::path(&root, path),
             };
-            let rule = best(&rules, &command, &root).map_or("", |rule| &rule.key);
+            let rule = best(&rules, &command, &root, true).map_or("", |rule| &rule.key);
             assert_eq!(rule, expected, "{path} {more}");
         }
+        // The same words in another folder are another file, unless the rules are for all folders.
+        let words = ["./gradlew".to_owned()];
+        let command = Candidate {
+            words: &words,
+            file: shell::path(&root.join("api"), &words[0]),
+        };
+        assert!(best(&rules, &command, &root, true).is_none());
+        assert!(best(&rules, &command, &root, false).is_some());
     }
 
     #[test]

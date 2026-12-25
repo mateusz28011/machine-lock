@@ -109,7 +109,10 @@ fn a_command_has_the_same_rule_however_it_is_started() {
         (&repository, &["env", "CI=true", "bash", "scripts/test.sh"], own_script),
         (&package, &["../scripts/test.sh"], own_script),
         (&package, &["sh", "-c", "cd .. && time ./scripts/test.sh"], own_script),
+        // These are other files.
         (&package, &["./scripts/test.sh"], ""),
+        (&package, &["scripts/test.sh"], ""),
+        (&package, &["bash", "scripts/test.sh"], ""),
         (&repository, &["bash", "-n", "scripts/test.sh"], ""),
         (&repository, &["cat", "scripts/test.sh"], ""),
         (&repository, &["yarn", "build"], ""),
@@ -139,6 +142,21 @@ fn a_command_has_the_same_rule_however_it_is_started() {
                 "{text}: {answer}"
             ),
         }
+    }
+}
+
+#[test]
+fn a_file_in_the_settings_counts_as_it_is_typed_in_every_folder() {
+    let place = Place::with("resources.cores 8\ncommands../build.sh --use cores=3");
+    let package = place.root.join("package");
+    fs::create_dir_all(&package).unwrap();
+    write_rules(&place.root, "'./build.sh' = '--use none'");
+    for (folder, need) in [(&place.root, "none"), (&package, "cores=3")] {
+        let text = explain_in(&place, folder, &["./build.sh"]);
+        assert!(
+            text.starts_with(&format!("asks for    {need}  (")),
+            "{text}"
+        );
     }
 }
 
