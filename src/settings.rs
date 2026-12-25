@@ -7,7 +7,7 @@ use serde_json::{Value as Json, json};
 use toml_edit::{DocumentMut, Value, value};
 
 use crate::duration::{parse_limit, show_limit};
-use crate::options::{Amount, Need, SLOTS, is_resource_name, parse_need};
+use crate::options::{Amount, CORES, Need, SLOTS, is_resource_name, parse_need};
 use crate::project::Rule;
 use crate::schedule::{Order, Policy};
 
@@ -16,7 +16,6 @@ pub const VERSION: i64 = 1;
 
 pub const ADVISE_AFTER: Duration = Duration::from_secs(30);
 
-const CORES: &str = "cores";
 const MEMORY: &str = "memory";
 
 /// The settings with a fixed name. Resources and commands have the names that people give them.

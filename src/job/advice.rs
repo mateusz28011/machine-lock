@@ -109,7 +109,7 @@ pub fn advise(runs: &[Run], capacities: &BTreeMap<String, u64>) -> Option<Advice
     };
     let all_cores = capacity(CORES);
     // The cores that nobody else can have meanwhile.
-    let of_slots = amount(SLOTS).map(|slots| slots * all_cores / capacity(SLOTS));
+    let of_slots = crate::schedule::share_of_cores(asked, capacities).map(|share| share.as_f64());
     let kept = match asked.is_exclusive() {
         true => all_cores,
         false => amount(CORES).or(of_slots).unwrap_or(0.0),

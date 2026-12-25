@@ -118,6 +118,30 @@ fn a_rule_of_the_project_is_a_request_of_an_inner_call_and_the_default_is_none()
 }
 
 #[test]
+fn a_slot_has_its_share_of_the_cores_also_for_what_runs_inside() {
+    let place = Place::with("resources.cores 12\nslots 2");
+    nested(&place, &[], &["--use", "cores=6"], "fits").succeed();
+    let mut inner = nested(&place, &[], &["--use", "cores=7"], "never");
+    inner.exit_with(2);
+    let expected = "inside command 2, which has only slots=1, and with that cores=6;";
+    assert!(inner.messages.contains(expected), "{}", inner.messages);
+    assert!(!place.has("never", "started"));
+}
+
+#[test]
+fn a_slot_and_cores_are_the_same_machine() {
+    let place = Place::with("resources.cores 12\nslots 2");
+    let ordinary = place.hold(&[], "ordinary");
+    let big = place.hold(&["--use", "cores=4"], "big");
+    let (mut second, report) = place.queue_up(&[], "go", "second");
+    let why = "needs cores=6 for slots=1, 2 of 12 free · in the way: 1, 2\n";
+    assert!(report.contains(why), "{report}");
+    place.let_go("big", big);
+    second.succeed();
+    place.let_go("ordinary", ordinary);
+}
+
+#[test]
 fn the_number_of_another_pool_or_of_a_command_that_is_gone_does_not_count() {
     let place = Place::with("slots 1");
     place.start(&[], "go", "gone").succeed();

@@ -6,8 +6,11 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
-use crate::options::{Amount, Need, SLOTS, is_load};
+use serde::{Serialize, Serializer};
+
+use crate::options::{Amount, CORES, Need, SLOTS, is_load};
 use crate::record::{Record, State};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,6 +28,140 @@ pub struct Policy {
     pub backfill: bool,
     /// How often a command is passed at most, whatever the reason.
     pub max_passed: Option<u32>,
+}
+
+/// So much of a resource, exactly, although a share of the cores need not be a whole number.
+#[derive(Clone, Copy, Debug)]
+pub struct Quantity {
+    parts: u128,
+    /// How many parts make up one of it.
+    per_unit: u128,
+}
+
+impl Quantity {
+    fn rounded_down(self) -> Self {
+        let hundredths = self.parts.saturating_mul(100) / self.per_unit;
+        Quantity {
+            parts: hundredths,
+            per_unit: 100,
+        }
+    }
+
+    pub fn as_f64(self) -> f64 {
+        self.parts as f64 / self.per_unit as f64
+    }
+}
+
+/// With two digits at most, and never less than it is.
+impl fmt::Display for Quantity {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let hundredths = self.parts.saturating_mul(100).div_ceil(self.per_unit);
+        write!(f, "{}", hundredths / 100)?;
+        match hundredths % 100 {
+            0 => Ok(()),
+            rest if rest % 10 == 0 => write!(f, ".{}", rest / 10),
+            rest => write!(f, ".{rest:02}"),
+        }
+    }
+}
+
+impl Serialize for Quantity {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match u64::try_from(self.parts / self.per_unit) {
+            Ok(units) if self.parts.is_multiple_of(self.per_unit) => {
+                serializer.serialize_u64(units)
+            }
+            _ => serializer.serialize_f64(self.as_f64()),
+        }
+    }
+}
+
+/// The cores of a command that names slots and no cores: as big a part of them as it has of the slots.
+/// Nothing if the owner has set one of the two to 0.
+pub fn share_of_cores(need: &Need, capacities: &BTreeMap<String, u64>) -> Option<Quantity> {
+    let capacity = |name: &str| capacities.get(name).copied().filter(|units| *units > 0);
+    let (cores, slots) = (capacity(CORES)?, capacity(SLOTS)?);
+    let amount = |name: &str| need.parts().find(|(own, _)| *own == name);
+    let asked = match amount(SLOTS)?.1 {
+        _ if amount(CORES).is_some() => return None,
+        Amount::Units(units) => *units,
+        Amount::All => slots,
+    };
+    Some(Quantity {
+        parts: u128::from(asked) * u128::from(cores),
+        per_unit: slots.into(),
+    })
+}
+
+/// What a command takes of one resource.
+struct Take<'a> {
+    name: &'a str,
+    /// `None` is all of it.
+    quantity: Option<Quantity>,
+    /// It names slots, and these are the cores that go with them.
+    is_share: bool,
+}
+
+impl Policy {
+    fn capacity(&self, name: &str) -> u64 {
+        self.capacities.get(name).copied().unwrap_or(0)
+    }
+
+    /// Cores are counted in parts that make the share of a slot a whole number.
+    fn quantity(&self, name: &str, units: u64) -> Quantity {
+        let per_unit = match name {
+            CORES => self.capacity(SLOTS).max(1).into(),
+            _ => 1,
+        };
+        Quantity {
+            parts: u128::from(units) * per_unit,
+            per_unit,
+        }
+    }
+
+    fn takes<'a>(&self, need: &'a Need) -> impl Iterator<Item = Take<'a>> {
+        let named = need.parts().map(|(name, amount)| Take {
+            name,
+            quantity: match amount {
+                Amount::Units(units) => Some(self.quantity(name, *units)),
+                Amount::All => None,
+            },
+            is_share: false,
+        });
+        let has_all_slots = need.has_all(SLOTS);
+        let share = share_of_cores(need, &self.capacities).map(|share| Take {
+            name: CORES,
+            quantity: (!has_all_slots).then_some(share),
+            is_share: true,
+        });
+        named.chain(share)
+    }
+
+    fn compete(&self, a: &Need, b: &Need) -> bool {
+        let is_wanted = |name: &str| self.takes(b).any(|other| other.name == name);
+        (a.is_exclusive() && b.is_load())
+            || (b.is_exclusive() && a.is_load())
+            || self.takes(a).any(|own| is_wanted(own.name))
+    }
+
+    /// The need with its share of the cores by name, as far as those are whole cores: what a command
+    /// inside of it can ask for.
+    pub fn with_share(&self, need: &Need) -> Need {
+        let mut need = need.clone();
+        let share = share_of_cores(&need, &self.capacities).map(|share| {
+            let cores = share.parts / share.per_unit;
+            match need.has_all(SLOTS) {
+                true => Amount::All,
+                false => Amount::Units(cores.try_into().unwrap_or(u64::MAX)),
+            }
+        });
+        if let (Need::Use(amounts), Some(share)) = (&mut need, share)
+            && share != Amount::Units(0)
+        {
+            amounts.insert(CORES.to_owned(), share);
+        }
+        need
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -84,16 +221,15 @@ pub fn waiting<'a>(records: &'a [Record], policy: &'a Policy) -> Vec<(&'a Record
 }
 
 /// How much of each resource the running commands have, and how much there is.
-pub fn in_use<'a>(records: &[Record], policy: &'a Policy) -> BTreeMap<&'a str, (u64, u64)> {
+pub fn in_use<'a>(records: &[Record], policy: &'a Policy) -> BTreeMap<&'a str, (Quantity, u64)> {
     let queue = Queue::new(records, policy);
     let used = |(name, capacity): (&'a String, &u64)| {
         let all =
             (queue.usage.exclusive && is_load(name)) || queue.usage.whole.contains(name.as_str());
-        let used = if all {
-            *capacity
-        } else {
-            queue.usage.used(name)
-        };
+        let mut used = policy.quantity(name, *capacity);
+        if !all {
+            used.parts = queue.usage.used(name);
+        }
         (name.as_str(), (used, *capacity))
     };
     policy.capacities.iter().map(used).collect()
@@ -129,41 +265,35 @@ fn paused<'a>(need: &'a Need, policy: &Policy) -> Option<&'a str> {
     names.find(|name| is_zero(name))
 }
 
-fn compete(a: &Need, b: &Need) -> bool {
-    let is_wanted = |name: &String| b.parts().any(|(other, _)| other == name);
-    (a.is_exclusive() && b.is_load())
-        || (b.is_exclusive() && a.is_load())
-        || a.parts().any(|(name, _)| is_wanted(name))
-}
-
 /// What the running commands have.
 #[derive(Default)]
 struct Usage<'a> {
     /// Those that load the machine.
     loading: usize,
     exclusive: bool,
-    units: BTreeMap<&'a str, u64>,
+    /// In parts, see `Policy::quantity`.
+    units: BTreeMap<&'a str, u128>,
     whole: BTreeSet<&'a str>,
 }
 
 impl<'a> Usage<'a> {
-    fn add(&mut self, need: &'a Need) {
+    fn add(&mut self, need: &'a Need, policy: &Policy) {
         self.loading += usize::from(need.is_load());
         self.exclusive |= need.is_exclusive();
-        for (name, amount) in need.parts() {
-            match amount {
-                Amount::All => {
-                    self.whole.insert(name);
+        for take in policy.takes(need) {
+            match take.quantity {
+                None => {
+                    self.whole.insert(take.name);
                 }
-                Amount::Units(units) => {
-                    let used = self.units.entry(name).or_default();
-                    *used = used.saturating_add(*units);
+                Some(quantity) => {
+                    let used = self.units.entry(take.name).or_default();
+                    *used = used.saturating_add(quantity.parts);
                 }
             }
         }
     }
 
-    fn used(&self, name: &str) -> u64 {
+    fn used(&self, name: &str) -> u128 {
         self.units.get(name).copied().unwrap_or(0)
     }
 
@@ -172,22 +302,49 @@ impl<'a> Usage<'a> {
             true => self.loading == 0,
             false => !(self.exclusive && need.is_load()),
         };
-        let shortage = |(name, amount)| self.shortage(name, amount, policy);
-        has_space && need.parts().all(|part| shortage(part).is_none())
+        has_space && self.shortages(need, policy).is_empty()
     }
 
-    /// Why this part of a request has to wait.
-    fn shortage(&self, name: &String, amount: &Amount, policy: &Policy) -> Option<String> {
-        let capacity = policy.capacities.get(name).copied().unwrap_or(0);
-        let used = self.used(name);
-        if self.whole.contains(name.as_str()) {
+    /// The resources for which a request has to wait, and why.
+    fn shortages<'n>(&self, need: &'n Need, policy: &Policy) -> Vec<(&'n str, String)> {
+        let mut found: Vec<(&str, String)> = Vec::new();
+        for take in policy.takes(need) {
+            // Without a slot, it is no news that the cores of the slot are missing too.
+            if take.is_share && found.iter().any(|(name, _)| *name == SLOTS) {
+                continue;
+            }
+            let reason = self.shortage(&take, policy);
+            found.extend(reason.map(|mut text| {
+                if take.is_share
+                    && let Some(slots) = need.amount(SLOTS)
+                {
+                    text = text.replacen(',', &format!(" for {SLOTS}={slots},"), 1);
+                }
+                (take.name, text)
+            }));
+        }
+        found
+    }
+
+    fn shortage(&self, take: &Take, policy: &Policy) -> Option<String> {
+        let name = take.name;
+        if self.whole.contains(name) {
             return Some(format!("all of {name} is taken"));
         }
-        match amount {
-            Amount::All if used > 0 => Some(format!("needs all of {name}, {used} in use")),
-            Amount::Units(units) if used.saturating_add(*units) > capacity => {
-                let free = capacity.saturating_sub(used);
-                Some(format!("needs {name}={units}, {free} of {capacity} free"))
+        let all = policy.quantity(name, policy.capacity(name));
+        let used = Quantity {
+            parts: self.used(name),
+            ..all
+        };
+        match take.quantity {
+            None if used.parts > 0 => Some(format!("needs all of {name}, {used} in use")),
+            Some(wanted) if used.parts.saturating_add(wanted.parts) > all.parts => {
+                let free = Quantity {
+                    parts: all.parts.saturating_sub(used.parts),
+                    ..all
+                };
+                let free = free.rounded_down();
+                Some(format!("needs {name}={wanted}, {free} of {all} free"))
             }
             _ => None,
         }
@@ -203,16 +360,15 @@ struct Barrier<'a> {
 }
 
 impl<'a> Barrier<'a> {
-    fn add(&mut self, need: &'a Need) {
+    fn add(&mut self, need: &'a Need, policy: &Policy) {
         self.load |= need.is_load();
         self.exclusive |= need.is_exclusive();
-        self.names
-            .extend(need.parts().map(|(name, _)| name.as_str()));
+        self.names.extend(policy.takes(need).map(|take| take.name));
     }
 
-    /// The same question as `compete`, asked of all of them at once.
-    fn stops(&self, need: &Need) -> bool {
-        let mut names = need.parts().map(|(name, _)| name.as_str());
+    /// The same question as `Policy::compete`, asked of all of them at once.
+    fn stops(&self, need: &Need, policy: &Policy) -> bool {
+        let mut names = policy.takes(need).map(|take| take.name);
         (need.is_exclusive() && self.load)
             || (self.exclusive && need.is_load())
             || names.any(|name| self.names.contains(name))
@@ -267,7 +423,7 @@ impl<'a> Queue<'a> {
 
     fn run(&mut self, record: &'a Record, need: &'a Need) {
         self.running.push((record, need));
-        self.usage.add(need);
+        self.usage.add(need, self.policy);
         *self.load.entry(&record.project).or_default() += 1;
     }
 
@@ -322,11 +478,11 @@ impl<'a> Queue<'a> {
             if paused(need, self.policy).is_some() {
                 continue;
             }
-            if !barrier.stops(need) && self.usage.has_room_for(need, self.policy) {
+            if !barrier.stops(need, self.policy) && self.usage.has_room_for(need, self.policy) {
                 return Some(place);
             }
             if self.stops_later_ones(waiter) {
-                barrier.add(need);
+                barrier.add(need, self.policy);
             }
         }
         None
@@ -342,7 +498,7 @@ impl<'a> Queue<'a> {
         for (index, waiter) in self.waiting.iter_mut().enumerate() {
             let came_first = waiter.record.id < granted.id || index < place;
             if came_first
-                && compete(&waiter.record.need, &granted.need)
+                && self.policy.compete(&waiter.record.need, &granted.need)
                 && paused(&waiter.record.need, self.policy).is_none()
             {
                 waiter.passed = waiter.passed.saturating_add(1);
@@ -358,7 +514,7 @@ impl<'a> Queue<'a> {
         let earlier: Vec<_> = self.waiting[..place]
             .iter()
             .filter(|other| {
-                compete(need, &other.record.need)
+                self.policy.compete(need, &other.record.need)
                     && paused(&other.record.need, self.policy).is_none()
             })
             .collect();
@@ -378,9 +534,9 @@ impl<'a> Queue<'a> {
             };
             return (text, Vec::new());
         }
-        let running_with = |wanted: &Need| -> Vec<Blocker> {
+        let running_with = |is_in_the_way: &dyn Fn(&Need) -> bool| -> Vec<Blocker> {
             let running = self.running.iter();
-            let in_the_way = running.filter(|(_, need)| compete(wanted, need));
+            let in_the_way = running.filter(|(_, need)| is_in_the_way(need));
             let blockers = in_the_way.map(|(record, _)| Blocker {
                 id: record.id,
                 since: record.granted_at,
@@ -389,19 +545,19 @@ impl<'a> Queue<'a> {
         };
         if self.usage.exclusive && need.is_load() {
             let text = "a command runs alone on the machine";
-            return (text.to_owned(), running_with(&Need::Exclusive));
+            return (text.to_owned(), running_with(&Need::is_load));
         }
         let mut texts = Vec::new();
         let mut by = BTreeSet::new();
         if need.is_exclusive() && self.usage.loading > 0 {
             texts.push("needs the machine alone".to_owned());
-            by.extend(running_with(&Need::Exclusive));
+            by.extend(running_with(&Need::is_load));
         }
-        for (name, amount) in need.parts() {
-            if let Some(text) = self.usage.shortage(name, amount, self.policy) {
-                texts.push(text);
-                by.extend(running_with(&Need::Use([(name.clone(), *amount)].into())));
-            }
+        for (name, text) in self.usage.shortages(need, self.policy) {
+            texts.push(text);
+            by.extend(running_with(&|need| {
+                self.policy.takes(need).any(|take| take.name == name)
+            }));
         }
         if !texts.is_empty() {
             return (texts.join("; "), by.into_iter().collect());
@@ -646,6 +802,43 @@ mod tests {
                 "1 waits gpu=1,slots=1\n 2 waits slots=1\n 3 waits gpu=all\n 4 waits slots=1", &[2, 4], ""),
             ("a running command keeps a resource that is gone", "slots=2", "",
                 "1 runs gpu=1\n 2 waits slots=1\n 3 waits exclusive", &[2], ""),
+
+            // Slots without cores take their share of the cores.
+            ("two slots of two are all the cores", "cores=12,slots=2", "",
+                "1 waits slots=1\n 2 waits slots=1\n 3 waits cores=1", &[1, 2], ""),
+            ("one of two leaves the other half", "cores=12,slots=2", "",
+                "1 runs slots=1\n 2 waits cores=4\n 3 waits cores=2\n 4 waits cores=1", &[2, 3], ""),
+            ("the same the other way round", "cores=12,slots=2", "",
+                "1 runs cores=7\n 2 waits slots=1\n 3 waits cores=1", &[], ""),
+            ("exactly the rest is enough", "cores=12,slots=2", "",
+                "1 runs cores=6\n 2 waits slots=1", &[2], ""),
+            ("who names both means what it says", "cores=12,slots=2", "",
+                "1 runs cores=11\n 2 waits cores=1,slots=1\n 3 waits slots=1", &[2], ""),
+            ("a share need not be a whole number: 0.6 twenty times", "cores=12,slots=20", "",
+                "1 runs slots=17\n 2 waits slots=1\n 3 waits slots=1\n 4 waits slots=1\n 5 waits slots=1",
+                &[2, 3, 4], ""),
+            ("1.6 five times", "cores=8,slots=5", "",
+                "1 runs slots=1\n 2 runs slots=1\n 3 runs slots=1\n 4 runs slots=1\n 5 waits slots=1", &[5], ""),
+            ("4.8 and 3 are less than 8, and 4.8 and 4 are more", "cores=8,slots=5", "backfill",
+                "1 runs slots=3\n 2 waits cores=4\n 3 waits cores=3", &[3], "2:1"),
+            ("a third three times is one", "cores=1,slots=3", "",
+                "1 runs slots=1\n 2 runs slots=1\n 3 waits slots=1\n 4 waits cores=1", &[3], ""),
+            ("numbers that are too big for the product", "cores=18446744073709551615,slots=18446744073709551615", "",
+                "1 runs slots=18446744073709551614\n 2 waits cores=1\n 3 waits slots=1", &[2], ""),
+            ("all slots have all cores", "cores=12,slots=2,gpu=1", "",
+                "1 runs slots=all\n 2 waits gpu=1\n 3 waits cores=1", &[2], ""),
+            ("and wait for all of them", "cores=12,slots=2", "",
+                "1 runs cores=1\n 2 waits slots=all", &[], ""),
+            ("all cores leave no share", "cores=12,slots=2", "",
+                "1 runs cores=all\n 2 waits slots=1", &[], ""),
+            ("exclusive takes no share besides", "cores=12,slots=2,port=1", "",
+                "1 runs exclusive\n 2 waits port=1\n 3 waits slots=1", &[2], ""),
+            ("a thing of its own name has none", "cores=12,slots=2,port=1", "",
+                "1 runs slots=2\n 2 waits port=1", &[2], ""),
+            ("cores at 0 pause only who names them", "cores=all,slots=2", "",
+                "1 waits cores=1\n 2 waits slots=1\n 3 waits slots=1\n 4 waits cores=1,slots=1", &[2, 3], ""),
+            ("fewer slots than run: the share is more than there is", "cores=12,slots=2", "",
+                "1 runs slots=3\n 2 waits cores=1", &[], ""),
         ];
         for (what, resources, settings, commands, starts, passed) in cases {
             let expected = (starts.to_vec(), passed.to_string());
@@ -710,6 +903,18 @@ mod tests {
                 0, "the queue is paused: slots is set to 0", &[]),
             ("slots=2,gpu=all", "", "1 waits gpu=1", 0, "gpu is set to 0", &[]),
             ("slots=2", "", "1 waits slots=1", 0, "starts in a moment", &[]),
+            ("cores=12,slots=2", "", "1 runs cores=8\n 2 runs slots=1,cores=1\n 3 waits slots=1",
+                0, "needs cores=6 for slots=1, 3 of 12 free", &[1, 2]),
+            ("cores=8,slots=5", "", "1 runs slots=1\n 2 runs cores=6\n 3 waits slots=2",
+                0, "needs cores=3.2 for slots=2, 0.4 of 8 free", &[1, 2]),
+            ("cores=8,slots=3", "", "1 runs slots=1\n 2 waits cores=6",
+                0, "needs cores=6, 5.33 of 8 free", &[1]),
+            ("cores=12,slots=2", "", "1 runs slots=2\n 2 runs cores=1\n 3 waits slots=1",
+                0, "needs slots=1, 0 of 2 free", &[1]),
+            ("cores=12,slots=2", "", "1 runs cores=1\n 2 waits slots=all",
+                0, "needs all of cores for slots=all, 1 in use", &[1]),
+            ("cores=12,slots=2", "backfill", "1 runs cores=1\n 2 waits cores=all\n 3 waits cores=12\n 4 waits slots=1,cores=12",
+                2, "needs cores=12, 11 of 12 free", &[1]),
         ];
         for (resources, settings, commands, ahead, why, by) in cases {
             let (records, policy) = (records(commands), policy(resources, settings));
@@ -750,10 +955,13 @@ mod tests {
             "--use cores=1",
             "--use cores=3,gpu=1",
             "--use tape",
+            "--use slots=1",
+            "--use slots=2",
+            "--use slots=1,cores=2",
         ];
         for round in 0..200 {
             let settings = ["", "fair", "backfill", "fair backfill"][round % 4];
-            let policy = policy("cores=8,gpu=2,tape=1", &format!("{settings} max=3"));
+            let policy = policy("cores=8,gpu=2,slots=5,tape=1", &format!("{settings} max=3"));
             let mut commands: Vec<Record> = Vec::new();
             let mut arrived = 0;
             let mut ended = 0;
@@ -762,7 +970,8 @@ mod tests {
                 if arrived < 60 && random(3) > 0 {
                     arrived += 1;
                     let mut record = records(&format!("{arrived} waits exclusive")).remove(0);
-                    let options = Options::parse(needs[random(7) as usize]).unwrap();
+                    let options =
+                        Options::parse(needs[random(needs.len() as u64) as usize]).unwrap();
                     record.need = options.need.unwrap();
                     record.priority = random(3) as i64;
                     record.project = ["a", "b", "c"][random(3) as usize].into();
@@ -790,9 +999,10 @@ mod tests {
                 }
                 let queue = Queue::new(&commands, &policy);
                 let usage = &queue.usage;
-                assert!(
-                    usage.used("cores") <= 8 && usage.used("gpu") <= 2 && usage.used("tape") <= 1
-                );
+                for name in policy.capacities.keys() {
+                    let all = policy.quantity(name, policy.capacity(name));
+                    assert!(usage.used(name) <= all.parts, "too much of {name}");
+                }
                 assert!(!usage.exclusive || usage.loading == 1);
                 assert!(!usage.whole.contains("gpu") || usage.used("gpu") == 0);
                 assert!(
@@ -804,6 +1014,59 @@ mod tests {
                     "nothing runs although commands wait"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn what_is_in_use_counts_the_shares() {
+        for (resources, commands, expected) in [
+            (
+                "cores=12,slots=2",
+                "1 runs slots=1\n 2 runs cores=1",
+                "7 of 12, 1 of 2",
+            ),
+            ("cores=8,slots=5", "1 runs slots=1", "1.6 of 8, 1 of 5"),
+            ("cores=8,slots=3", "1 runs slots=1", "2.67 of 8, 1 of 3"),
+            (
+                "cores=8,slots=3",
+                "1 runs slots=1\n 2 runs slots=2",
+                "8 of 8, 3 of 3",
+            ),
+            ("cores=8,slots=3", "1 runs slots=all", "8 of 8, 3 of 3"),
+            ("cores=all,slots=3", "1 runs slots=1", "0 of 0, 1 of 3"),
+        ] {
+            let policy = policy(resources, "");
+            let records = records(commands);
+            let used = in_use(&records, &policy).into_values();
+            let used: Vec<_> = used.map(|(used, all)| format!("{used} of {all}")).collect();
+            assert_eq!(used.join(", "), expected, "{resources}: {commands}");
+        }
+    }
+
+    #[test]
+    fn a_place_has_its_share_too() {
+        for (resources, outer, inner, enough) in [
+            ("cores=12,slots=2", "slots=1", "cores=6", true),
+            ("cores=12,slots=2", "slots=1", "cores=7", false),
+            ("cores=12,slots=5", "slots=1", "cores=2", true),
+            ("cores=12,slots=5", "slots=1", "cores=3", false),
+            ("cores=12,slots=20", "slots=1", "cores=1", false),
+            ("cores=12,slots=2", "slots=1", "cores=2,slots=1", true),
+            ("cores=12,slots=2", "slots=1", "cores=2,gpu=1", false),
+            ("cores=12,slots=2", "slots=1", "exclusive", false),
+            ("cores=12,slots=2", "slots=all", "cores=all", true),
+            ("cores=12,slots=2", "cores=2,slots=1", "cores=3", false),
+            ("cores=12,slots=2", "cores=2,slots=1", "slots=1", true),
+            ("cores=12,slots=2", "cores=6", "slots=1", false),
+            ("cores=all,slots=2", "slots=1", "cores=1", false),
+        ] {
+            let (has, wants) = (parse_need(outer).unwrap(), parse_need(inner).unwrap());
+            let has = policy(resources, "").with_share(&has);
+            assert_eq!(
+                has.covers(&wants),
+                enough,
+                "{inner} in {outer} of {resources}"
+            );
         }
     }
 }

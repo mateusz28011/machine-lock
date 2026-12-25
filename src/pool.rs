@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::files::Stamp;
 use crate::ledger::{Ledger, Mutex, PATIENCE, Passed, SHORT_PATIENCE, built_in_settings, now};
-use crate::options::{Amount, Need, Options};
+use crate::options::{Amount, CORES, Need, Options};
 use crate::record::{Outer, Record, State};
 use crate::request::Request;
 use crate::schedule::{self, Policy, Waiting};
@@ -152,15 +152,28 @@ impl Pool {
         if let Some(outer) = outer.filter(|_| request.own_need) {
             self.check_inside(&outer.need, &request.need)?;
         }
-        match outer {
-            Some(outer) if !request.fits_in(&outer.need) => Err(format!(
-                "this command asks for {} ({}), but it runs inside command {}, which has only {}; \
-                 ask for enough there, or start that one with --use none if its parts are to queue \
-                 for themselves",
-                request.need, request.sources[0], outer.id, outer.need
-            )),
-            outer => Ok(outer),
+        let Some(outer) = outer else {
+            return Ok(None);
+        };
+        let has = self.settings.policy.with_share(&outer.need);
+        if request.fits_in(&has) {
+            return Ok(Some(outer));
         }
+        // The cores that go with its slots are not in what it asked for.
+        let share = has
+            .amount(CORES)
+            .filter(|_| request.need.amount(CORES).is_some() && outer.need.amount(CORES).is_none());
+        let share = share.map(|cores| format!(", and with that {CORES}={cores}"));
+        Err(format!(
+            "this command asks for {} ({}), but it runs inside command {}, which has only {}{}; \
+             ask for enough there, or start that one with --use none if its parts are to queue \
+             for themselves",
+            request.need,
+            request.sources[0],
+            outer.id,
+            outer.need,
+            share.unwrap_or_default()
+        ))
     }
 
     /// Whether this directory is the pool's, which may have several names.

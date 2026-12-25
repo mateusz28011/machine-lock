@@ -21,7 +21,7 @@ fn looking_at_a_new_pool_creates_no_file() {
 
 #[test]
 fn it_prints_who_runs_who_waits_and_why() {
-    let place = Place::with("slots 2");
+    let place = Place::with("slots 2\nresources.cores 5");
     let a = place.hold(&["--use", "slots=1,cores=1"], "a");
     let b = place.hold(&[], "b");
     let options = ["--exclusive", "--label", "nightly\nrun", "--priority", "2"];
@@ -45,7 +45,8 @@ fn it_prints_who_runs_who_waits_and_why() {
         .filter(|line| !line.starts_with("machine: "))
         .collect();
     assert_eq!(lines.len(), 10, "{text}");
-    assert!(lines[1].contains("cores 1 of "), "{text}");
+    // One by name, and half of them with one of the two slots.
+    assert!(lines[1].contains("cores 3.5 of 5 "), "{text}");
     assert!(lines[1].ends_with("slots 2 of 2"), "{text}");
     assert_eq!(*lines[2], "running:");
     expect(lines[3], "  1  cores=1,slots=1  ", "");
@@ -59,6 +60,7 @@ fn it_prints_who_runs_who_waits_and_why() {
     expect(lines[8], "  4  slots=1          ", "");
 
     let json: Value = serde_json::from_str(&place.ask(&["status", "--json"])).unwrap();
+    assert_eq!(json["resources"]["cores"]["in_use"], 3.5);
     assert_eq!(json["resources"]["slots"]["in_use"], 2);
     assert_eq!(json["resources"]["slots"]["capacity"], 2);
     let ids = |list: &str| -> Vec<_> {
