@@ -341,6 +341,8 @@ seconds and name the process, for you to continue or to end. Ctrl-Z cannot cause
 - Do not delete the pool's directory, or files in it, while commands use it. That ends all that is
   promised here: the next command makes a new pool that knows nothing of those that still run, so it can
   run beside an exclusive one, and the numbers start again from 1.
+- If the pool is stuck for a moment, `run` needs up to 15 seconds to join the queue, also with a shorter
+  `--answer-in`.
 - A settings file that cannot be read lets nobody start until it is put right. `status`, `wait`, `log` and
   `cancel` still work, with the built-in settings.
 - The tests run on macOS, Linux and Windows. On Windows it is known from its tests only.

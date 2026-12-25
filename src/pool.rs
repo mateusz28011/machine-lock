@@ -146,7 +146,8 @@ impl Pool {
         match outer {
             Some(outer) if !request.fits_in(&outer.need) => Err(format!(
                 "this command asks for {} ({}), but it runs inside command {}, which has only {}; \
-                 ask for enough there, or for less here",
+                 ask for enough there, or start that one with --use none if its parts are to queue \
+                 for themselves",
                 request.need, request.sources[0], outer.id, outer.need
             )),
             outer => Ok(outer),
