@@ -87,7 +87,7 @@ fn json_is_one_object_with_fields_that_stay() {
     for time in ["waited_ms", "ran_ms"] {
         assert!(object.remove(time).unwrap().is_u64());
     }
-    let log = place.pool.join("jobs/1/log");
+    let log = place.pool.join("jobs").join("1").join("log");
     let expected = serde_json::json!({
         "id": 1, "state": "failed", "exit_code": 3, "signal": null, "reason": null, "log": log,
     });
