@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::pool::Pool;
 use crate::rules::{Found, Search};
+use crate::shell::Language;
 
 /// A longer text passes unread, because everybody waits for this.
 const LONGEST_TEXT: usize = 100_000;
@@ -23,7 +24,8 @@ pub fn answer(event: &str) -> Option<String> {
     if let Some(call) = event.get("toolCall") {
         let args = &call["args"];
         let folders = [&args["Cwd"], &event["cwd"], &event["workspacePaths"][0]];
-        let reason = refusal(&args["CommandLine"], folders.into_iter().find_map(folder));
+        let folder = folders.into_iter().find_map(folder);
+        let reason = refusal(&args["CommandLine"], Language::Sh, folder);
         // Antigravity needs an answer. This one leaves the decision to its other hooks and settings.
         let answer = reason.map_or(
             json!({"decision": "allow"}),
@@ -31,12 +33,17 @@ pub fn answer(event: &str) -> Option<String> {
         );
         return Some(answer.to_string());
     }
-    // Other tools have a `command` that is no text for a shell.
-    let is_shell = matches!(event["tool_name"].as_str(), Some("Bash" | "PowerShell"));
-    if event["hook_event_name"] != "PreToolUse" || !is_shell {
+    let language = match event["tool_name"].as_str() {
+        Some("Bash") => Language::Sh,
+        Some("PowerShell") => Language::PowerShell,
+        // Other tools have a `command` that is no text for a shell.
+        _ => return None,
+    };
+    if event["hook_event_name"] != "PreToolUse" {
         return None;
     }
-    let reason = refusal(&event["tool_input"]["command"], folder(&event["cwd"]))?;
+    let command = &event["tool_input"]["command"];
+    let reason = refusal(command, language, folder(&event["cwd"]))?;
     let answer = json!({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": "deny",
@@ -51,24 +58,21 @@ fn folder(value: &Value) -> Option<PathBuf> {
 }
 
 /// Why the agent may not start this, and what to call instead.
-fn refusal(text: &Value, folder: Option<PathBuf>) -> Option<String> {
+fn refusal(text: &Value, language: Language, folder: Option<PathBuf>) -> Option<String> {
     let text = text.as_str().filter(|text| text.len() <= LONGEST_TEXT)?;
     if env::var_os("MACHINE_LOCK").is_some_and(|value| value == "off") {
         return None;
     }
     let pool = Pool::open().ok()?;
-    let found = find(
-        text,
-        Search::new(&pool.settings, pool.settings_file(), folder),
-    )
-    .ok()?;
-    (!found.is_empty()).then(|| reason(text, &found, &own_name()))
+    let search = Search::new(&pool.settings, pool.settings_file(), folder);
+    let found = find(text, language, search).ok()?;
+    (!found.is_empty()).then(|| reason(text, &found, &own_name(language)))
 }
 
 /// It is an error if the rules cannot be read.
-fn find(text: &str, mut search: Search) -> Result<Vec<Heavy>, String> {
+fn find(text: &str, language: Language, mut search: Search) -> Result<Vec<Heavy>, String> {
     let mut all = Vec::new();
-    for (found, call) in search.text(text)? {
+    for (found, call) in search.text(text, language)? {
         // A script that asks for nothing puts its own parts into the queue.
         let is_heavy = |found: &Found| found.need().is_none_or(|(_, need)| !need.is_nothing());
         if let Some(found) = found.filter(is_heavy) {
@@ -183,7 +187,7 @@ fn each_once(texts: impl Iterator<Item = String>) -> Vec<String> {
 
 /// How the agent can call this program. A desktop app may have found it in a folder that is not in the
 /// `PATH`.
-fn own_name() -> String {
+fn own_name(language: Language) -> String {
     let name = "machine-lock";
     let file = format!("{name}{}", env::consts::EXE_SUFFIX);
     let path = env::var_os("PATH").unwrap_or_default();
@@ -198,9 +202,11 @@ fn own_name() -> String {
         true => own.to_string_lossy().replace('\\', "/"),
         false => own.to_string_lossy().into_owned(),
     };
-    match own.contains(' ') {
-        true => format!("\"{own}\""),
-        false => own,
+    match (own.contains(' '), language) {
+        (false, _) => own,
+        (true, Language::Sh) => format!("\"{own}\""),
+        // Without the `&` it would print the name.
+        (true, Language::PowerShell) => format!("& \"{own}\""),
     }
 }
 
@@ -212,6 +218,10 @@ mod tests {
 
     /// The commands that these rules refuse in a text.
     fn found_in(text: &str, folder: Option<PathBuf>) -> Vec<Heavy> {
+        found_by(Language::Sh, text, folder)
+    }
+
+    fn found_by(language: Language, text: &str, folder: Option<PathBuf>) -> Vec<Heavy> {
         let mut settings = built_in_settings();
         for (key, options) in [
             ("cargo test", "--use cores=4"),
@@ -229,7 +239,7 @@ mod tests {
             settings.commands.push(Rule::parse(key, options).unwrap());
         }
         let search = Search::new(&settings, PathBuf::new(), folder);
-        find(text, search).unwrap()
+        find(text, language, search).unwrap()
     }
 
     /// Each case is the text of an agent with `RUN` or `ML` where `machine-lock run` or `machine-lock`
@@ -390,6 +400,24 @@ mod tests {
             "cat <<EOF\nmake",
         ] {
             assert_eq!(found_in(text, None).len(), 0, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_text_for_powershell_is_read_as_one() {
+        for (text, count) in [
+            ("Write-Host \"a`n\"; cargo test", 1),
+            ("cd C:\\work\\; if ($?) { cargo test }", 1),
+            ("$env:RUST_LOG='debug'; cargo test", 1),
+            ("$env:MACHINE_LOCK='on'; cargo test", 1),
+            ("Write-Host '$env:MACHINE_LOCK=off'; cargo test", 1),
+            ("Write-Host \"a`\"; cargo test\"", 0),
+            ("git commit -m @'\nfix: don't run\ncargo test\n'@", 0),
+            ("$env:MACHINE_LOCK='off'; cargo test", 0),
+            ("$env:MACHINE_LOCK = \"off\"; make; cargo test", 0),
+        ] {
+            let found = found_by(Language::PowerShell, text, None);
+            assert_eq!(found.len(), count, "{text}");
         }
     }
 

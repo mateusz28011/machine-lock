@@ -317,7 +317,8 @@ stdin, and refuses a command that has a rule and does not go through the queue. 
   command that reads from `|` or `<`.
 - **What passes:** everything without a rule, a rule that asks for nothing (`--use none`), and words that
   are only text, such as `git commit -m "cargo test"` or the lines of a heredoc.
-- **To run one beside the queue** all the same, put `MACHINE_LOCK=off` in front of it.
+- **To run one beside the queue** all the same, put `MACHINE_LOCK=off` in front of it, and in PowerShell
+  `$env:MACHINE_LOCK='off';`.
 - The rules are those of the folder in which the command runs. It follows `cd web && ...`, but no `cd` to a
   folder that only the shell knows, such as `cd "$DIR"`.
 - It is never in the way. If the event, a rule or the settings cannot be read, or the text is longer than
