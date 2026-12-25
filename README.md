@@ -152,8 +152,8 @@ command left behind is ended with it.
   when its turn comes.
 - The order of arrival comes from the clock. When the clock is set back, commands that arrive later
   can get in front of those that already wait.
-- The tests ran on macOS. For Linux and Windows the program is built and linted, but its tests have
-  not been run there yet.
+- The tests pass on macOS and Linux. For Windows the program is built and linted, but its tests have not
+  been run there yet.
 
 ## For coding agents
 
