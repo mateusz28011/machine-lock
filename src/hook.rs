@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::pool::Pool;
 use crate::rules::{Found, Search};
-use crate::shell::Language;
+use crate::shell::{Call, Language, Word};
 
 /// A longer text passes unread, because everybody waits for this.
 const LONGEST_TEXT: usize = 100_000;
@@ -74,17 +74,24 @@ fn refusal(text: &Value, language: Language, folder: Option<PathBuf>) -> Option<
 
 /// It is an error if the rules cannot be read.
 fn find(text: &str, language: Language, mut search: Search) -> Result<Vec<Heavy>, String> {
-    let mut all = Vec::new();
-    for (found, call) in search.text(text, language)? {
+    let mut all: Vec<Heavy> = Vec::new();
+    let commands = search.text(text, language)?;
+    let last = commands.last().map(|(_, call)| call);
+    let end = last.and_then(|last| only_the_end(text, last));
+    let count = commands.len();
+    for (index, (found, call)) in commands.into_iter().enumerate() {
         // A script that asks for nothing puts its own parts into the queue.
         let is_heavy = |found: &Found| found.need().is_none_or(|(_, need)| !need.is_nothing());
         if let Some(found) = found.filter(is_heavy) {
             let words = &call.words[found.place..];
             let written: Vec<_> = words.iter().map(|word| word.written.as_str()).collect();
+            let is_before_the_end = index + 2 == count;
             all.push(Heavy {
                 keys: found.keys,
                 words: written.join(" "),
                 at: words[0].at,
+                is_searched: call.is_searched,
+                end: end.filter(|end| is_before_the_end && leads_to(text, &call, *end)),
                 // A job of `run` gets nothing to read, and who needs the output would get the short
                 // result.
                 is_job: !call.is_captured
@@ -94,6 +101,49 @@ fn find(text: &str, language: Language, mut search: Search) -> Result<Vec<Heavy>
         }
     }
     Ok(all)
+}
+
+/// Where ` | tail -20` begins, if the text ends with that and `last` is it. It is of no use behind `run`, and
+/// hides the exit status.
+fn only_the_end(text: &str, last: &Call) -> Option<usize> {
+    let [program, options @ ..] = &*last.words else {
+        return None;
+    };
+    // Without a file, whose name would be another word.
+    let is_option = |word: &Word| {
+        let name = word.text.strip_prefix('-').unwrap_or_default();
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric())
+    };
+    let is_plain = match options {
+        [] => true,
+        [option] => is_option(option),
+        [option, number] => is_option(option) && number.text.parse::<u32>().is_ok(),
+        _ => false,
+    };
+    if !is_plain || !["tail", "head"].contains(&&*program.written) {
+        return None;
+    }
+    let at = program.at?;
+    let words: Vec<_> = last
+        .words
+        .iter()
+        .map(|word| word.written.as_str())
+        .collect();
+    let rest: String = text.chars().skip(at).collect();
+    let is_last = rest.split_whitespace().eq(words);
+    let before: Vec<char> = text.chars().take(at).collect();
+    let pipe = before.iter().rposition(|c| !c.is_whitespace())?;
+    (is_last && before[pipe] == '|').then_some(pipe)
+}
+
+/// Whether the output of the command, with its errors or without, is all that goes into the `|` at `end`.
+fn leads_to(text: &str, call: &Call, end: usize) -> bool {
+    let Some((last, at)) = call.words.last().and_then(|word| Some((word, word.at?))) else {
+        return false;
+    };
+    let from = at + last.written.chars().count();
+    let between: String = text.chars().take(end).skip(from).collect();
+    from <= end && ["", "2>&1"].contains(&between.trim())
 }
 
 /// A heavy command that does not go through the queue.
@@ -107,6 +157,10 @@ struct Heavy {
     at: Option<usize>,
     /// Whether `run` can start it.
     is_job: bool,
+    /// Whether its output goes to a program that searches it.
+    is_searched: bool,
+    /// Where the text can end, because the rest only shortens what the command prints.
+    end: Option<usize>,
 }
 
 impl Heavy {
@@ -135,14 +189,25 @@ fn reason(text: &str, found: &[Heavy], program: &str) -> String {
         true => "`run` prints a short result when its job has ended, so `| tail` is not needed.",
         false => "It waits for its turn and then prints the whole output.",
     };
-    let leads_on = text.replace("||", "").contains(['|', '<', '>']);
+    let shown = with_starts(text, found, program);
+    let shown = shown.as_deref().unwrap_or(text);
+    let leads_on = shown
+        .replace("||", "")
+        .replace("2>&1", "")
+        .contains(['|', '<', '>']);
     let other_way = match has_job && leads_on {
         true => " If a file or another program needs the whole output, leave out `run`.",
         false => "",
     };
+    let to_search = match found.iter().any(|heavy| heavy.is_searched && !heavy.is_job) {
+        true => format!(
+            " To search it as often as you like, call `{program} run …` and then `{program} log ID`."
+        ),
+        false => String::new(),
+    };
     format!(
         "{} {go} through the queue that all agents on this machine share. {call} in the background if you \
-         can. {what_comes}{other_way}",
+         can. {what_comes}{other_way}{to_search}",
         keys.join(" and ")
     )
 }
@@ -155,12 +220,18 @@ fn with_starts(text: &str, found: &[Heavy], program: &str) -> Option<String> {
         return None;
     }
     let mut characters: Vec<_> = text.chars().map(String::from).collect();
+    if let Some(end) = found
+        .iter()
+        .find_map(|heavy| heavy.end.filter(|_| heavy.is_job))
+    {
+        characters.truncate(end);
+    }
     for heavy in found {
         characters
             .get_mut(heavy.at?)?
             .insert_str(0, &format!("{} ", heavy.start(program)));
     }
-    Some(characters.concat())
+    Some(characters.concat().trim_end().to_owned())
 }
 
 fn shortened(text: &str) -> String {
@@ -258,9 +329,8 @@ mod tests {
         let cases = [
             "RUN cargo test",
             "RUN cargo test --all -- 'my test' > out.log 2>&1",
-            "RUN cargo test 2>&1 | tail -20",
-            "RUN cargo test 2>&1 | tee /tmp/out | grep -E '^error' | head",
-            "cd api && RUN cargo test; echo \"exit $?\"",
+            "RUN cargo test 2>&1 | less",
+                        "cd api && RUN cargo test; echo \"exit $?\"",
             "cargo fmt && RUN cargo test \\\n  --all \\\n  --locked",
             "# the tests\nRUN cargo test &\nwait",
             "RUN cargo test && RUN cargo bench --all",
@@ -284,7 +354,7 @@ mod tests {
             "RUN nohup nice -n 10 cargo test > log 2>&1 &",
             "RUN env -- make",
             "RUN rtk cargo test",
-            "RUN rtk proxy cargo test | tail",
+            "RUN rtk proxy cargo test | cat",
             "RUN rtk proxy sh -c 'make'",
             "RUN sudo -u builder -E ./gradlew test",
             "RUN caffeinate -is cargo test",
@@ -299,7 +369,7 @@ mod tests {
             "ls | time xargs RUN cargo test",
             // In the text for another shell, which can need all of it.
             "RUN sh -c 'cargo test > log'",
-            "RUN bash -lc \"cd api && make\" | tail",
+            "RUN bash -lc \"cd api && make\" | cat",
             "RUN bash -euo pipefail -c 'make | tail'",
             "time RUN zsh -o errexit -c 'sh -c \"make\"'",
             "RUN timeout 60 sh -c 'cat dump.sql | psql'",
@@ -336,8 +406,12 @@ mod tests {
             // Somebody reads these.
             "RUN make &> log",
             "RUN make > /dev/null",
-            "RUN make | grep -c error | tail -1",
-            "{ RUN make && RUN cargo test; } 2>&1 | tee log",
+            "{ RUN make && RUN cargo test; } 2>&1 | less",
+            // Who searches the output, or saves it, misses what is not in the short one.
+            "ML make | grep -c error | tail -1",
+            "ML cargo test 2>&1 | tee /tmp/out | grep -E '^error' | head",
+            "{ ML make && ML cargo test; } 2>&1 | tee log",
+            "ML cargo test | tail -50 | rg error",
             "results=($(ML cargo test -- --list) make)",
             // The last assignment counts.
             "export MACHINE_LOCK=off; export MACHINE_LOCK=on; RUN make",
@@ -352,6 +426,49 @@ mod tests {
             // The agent can do as it is told.
             assert_eq!(found_in(&call, None).len(), 0, "{call}");
         }
+    }
+
+    #[test]
+    fn what_only_shortens_the_output_is_left_out_at_the_end() {
+        for (text, expected) in [
+            ("make | tail", "ML make"),
+            ("cd a && make 2>&1 | tail -20\n", "cd a && ML make 2>&1"),
+            ("make |& head -n 20", ""),
+            ("make | tail -n20", "ML make"),
+            ("make 'a | b' | tail -c 100", "ML make 'a | b'"),
+            (
+                "make a && timeout 5 make b |\n  tail -5",
+                "ML make a && ML timeout 5 make b",
+            ),
+            // Here it does something else too, or it is not sure what it does.
+            ("make | tail -5; echo $?", ""),
+            ("make | tail -5 > /dev/null", ""),
+            ("make | tail -5 log", ""),
+            ("make | tail log", ""),
+            ("make | tail -f", "ML make"),
+            ("make | tail -n +5", "ML make"),
+            ("make | tail -5 | cat", ""),
+            ("make | cat | tail -5", ""),
+            ("make; echo a | tail", ""),
+            ("(make) | tail", ""),
+            ("(make | tail)", ""),
+            ("{ make; cat log; } | tail", ""),
+            ("for a in b; do make; done | tail", ""),
+            ("make || tail -5", ""),
+            ("make > /dev/null | tail", ""),
+            ("make # a | tail", ""),
+        ] {
+            let call = with_starts(text, &found_in(text, None), "ML").unwrap();
+            let expected = match expected {
+                "" => text.replace("timeout", "").replace("make", "ML run make"),
+                _ => expected.replace("ML", "ML run"),
+            };
+            assert_eq!(call, expected, "{text}");
+        }
+        // Not a job, so all of its output would come.
+        let text = "cat a | psql b | tail";
+        let call = with_starts(text, &found_in(text, None), "ML").unwrap();
+        assert_eq!(call, "cat a | ML psql b | tail");
     }
 
     #[test]
@@ -508,8 +625,21 @@ mod tests {
             (
                 "cd api && cargo test --all | tail\n",
                 format!(
-                    "`cargo test` goes {QUEUE} Call `cd api && machine-lock run cargo test --all | tail` \
-                     instead, {RUN}{LEADS_ON}"
+                    "`cargo test` goes {QUEUE} Call `cd api && machine-lock run cargo test --all` \
+                     instead, {RUN}"
+                ),
+            ),
+            (
+                "make &> log",
+                format!(
+                    "`make` goes {QUEUE} Call `machine-lock run make &> log` instead, {RUN}{LEADS_ON}"
+                ),
+            ),
+            (
+                "make | grep error",
+                format!(
+                    "`make` goes {QUEUE} Call `machine-lock make | grep error` instead, {OTHER} To search \
+                     it as often as you like, call `machine-lock run …` and then `machine-lock log ID`."
                 ),
             ),
             (

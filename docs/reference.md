@@ -360,7 +360,7 @@ says the same for all projects:
 shell command, once [the plugin](../README.md#tell-your-agents) is installed. It reads what they tell on
 stdin, and refuses a command that has a rule and does not go through the queue. The agent then reads:
 
-    `cargo test` goes through the queue that all agents on this machine share. Call `cd api && machine-lock run cargo test --all | tail` instead, in the background if you can. `run` prints a short result when its job has ended, so `| tail` is not needed. If a file or another program needs the whole output, leave out `run`.
+    `cargo test` goes through the queue that all agents on this machine share. Call `cd api && machine-lock run cargo test --all` instead, in the background if you can. `run` prints a short result when its job has ended, so `| tail` is not needed.
 
 - **Refused** is a command that [has a rule](#rules-for-commands), wherever a shell would start it: after `&&`
   or `|`, in `$(...)`, in `if` and in loops.
@@ -370,8 +370,11 @@ stdin, and refuses a command that has a rule and does not go through the queue. 
   job after ten minutes, while a `timeout` in front of `machine-lock run` would only stop the waiting. Behind
   `xargs`, `time`, `exec` and `command` it goes in front of the command itself.
 - **Without `run`** it is where a program or a file needs the input or the output: in `$(...)`, with `<` or
-  behind `|`, in front of `|` unless that program only shows or searches (`tail`, `grep`), and with `> file`
-  unless the errors go there too, as in `> log 2>&1`.
+  behind `|`, in front of `|` unless that program only shows what it gets (`tail`, `less`), and with `> file`
+  unless the errors go there too, as in `> log 2>&1`. `grep` and `tee` need the whole output too. To search
+  it more than once, use `run`, and then `machine-lock log ID | grep ...`.
+- **A `| tail` or `| head` at the very end** is left out of that call: the answer of `run` is short, and
+  behind a `|` the shell forgets that the command failed.
 - **What passes:** everything without a rule, a rule that asks for nothing (`--use none`), and words that
   are only text, such as `git commit -m "cargo test"` or the lines of a heredoc.
 - **To run one beside the queue** all the same, put `MACHINE_LOCK=off` in front of it, and in PowerShell

@@ -101,9 +101,8 @@ fn each_program_gets_an_answer_that_it_understands() {
     let place = Place::new();
     place.rule("", "\"cargo test\" = \"--use cores=4\"");
     let heavy = "cd . && cargo test --all 2>&1 | tail -5";
-    let call = "cd . && machine-lock run cargo test --all 2>&1 | tail -5";
-    let reason = REASON.replace("machine-lock run cargo test --all", call)
-        + " If a file or another program needs the whole output, leave out `run`.";
+    let call = "cd . && machine-lock run cargo test --all 2>&1";
+    let reason = REASON.replace("machine-lock run cargo test --all", call);
     let of_claude = event(heavy, &place.root);
     let mut of_codex = event(heavy, &place.root);
     of_codex["turn_id"] = json!("2");
