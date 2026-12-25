@@ -25,9 +25,9 @@ Everything light you run directly. So does a server that stays up, which would k
 
 ## Give it the plain command
 
-- **Output.** The answer is short, and it has the lines that name the error. All the rest is kept: search
-  it with `machine-lock log ID | grep …`, which costs nothing, where a second run costs minutes. Leave
-  the call itself without a pipe, so that its exit status is that of the job and not that of `tail`.
+- **Output.** Let the call print straight to you, without `| tail` and without `> file`. The answer is
+  about twenty lines: the ID, the lines that name the error, and the exit status is that of the job. All
+  the rest is kept, so search it with `machine-lock log ID | grep …` instead of running the command again.
 - **Build jobs.** Builds find their number of jobs in the environment, as a share of the machine. Leave
   out `-j`. A tool that needs it as an argument gets it with
   `machine-lock run sh -c 'make -j"$MACHINE_LOCK_JOBS"'`.
