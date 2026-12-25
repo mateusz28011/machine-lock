@@ -85,9 +85,11 @@ fn find(text: &str, language: Language, mut search: Search) -> Result<Vec<Heavy>
                 keys: found.keys,
                 words: written.join(" "),
                 at: words[0].at,
-                // A job of `run` gets nothing to read, and the shell would take the short result for
-                // the output.
-                is_job: !call.is_captured && (!call.has_input || found.is_behind_xargs),
+                // A job of `run` gets nothing to read, and who needs the output would get the short
+                // result.
+                is_job: !call.is_captured
+                    && call.is_data != Some(true)
+                    && (call.has_input != Some(true) || found.is_behind_xargs),
             });
         }
     }
@@ -128,16 +130,19 @@ fn reason(text: &str, found: &[Heavy], program: &str) -> String {
             format!("Put {} and call it again,", places.join(" and "))
         }
     };
-    let what_comes = match found.iter().any(|heavy| heavy.is_job) {
-        true => {
-            "`run` prints a short result when its job has ended, so `| tail` is not needed. If a file or \
-             another program needs the whole output, leave out `run`."
-        }
+    let has_job = found.iter().any(|heavy| heavy.is_job);
+    let what_comes = match has_job {
+        true => "`run` prints a short result when its job has ended, so `| tail` is not needed.",
         false => "It waits for its turn and then prints the whole output.",
+    };
+    let leads_on = text.replace("||", "").contains(['|', '<', '>']);
+    let other_way = match has_job && leads_on {
+        true => " If a file or another program needs the whole output, leave out `run`.",
+        false => "",
     };
     format!(
         "{} {go} through the queue that all agents on this machine share. {call} in the background if you \
-         can. {what_comes}",
+         can. {what_comes}{other_way}",
         keys.join(" and ")
     )
 }
@@ -276,7 +281,7 @@ mod tests {
             "RUN timeout -k 5s 10m make -j8",
             "A=1 RUN timeout 600 env -u CI B=1 cargo test",
             "RUN /usr/bin/time -l cargo test",
-            "RUN nohup nice -n 10 cargo test > log &",
+            "RUN nohup nice -n 10 cargo test > log 2>&1 &",
             "RUN env -- make",
             "RUN rtk cargo test",
             "RUN rtk proxy cargo test | tail",
@@ -317,8 +322,23 @@ mod tests {
             "ML psql app < dump.sql",
             "ML psql app <<'EOF'\nselect 1;\nEOF",
             "RUN psql app -c 'select 1' < /dev/null",
-            "RUN pg_dump app | ML psql other",
-            "cat a | (b; RUN make)\nRUN make",
+            "cat a | (b; ML make)\nRUN make",
+            "cat dump.sql | (cd api && ML psql app)",
+            "while read p; do ML cargo test -p $p; done < packages",
+            // A file or another program needs all of it.
+            "ML pg_dump app > backup.sql",
+            "ML pg_dump app 2> errors >> backup.sql",
+            "ML pg_dump app | ML psql other",
+            "ML pg_dump app | grep -v '^--' | gzip > a.gz",
+            "ML pg_dump app | grep -v '^--' > backup.sql",
+            "(cd db && ML pg_dump app) | gzip",
+            "for d in a b; do ML pg_dump $d; done > all.sql",
+            // Somebody reads these.
+            "RUN make &> log",
+            "RUN make > /dev/null",
+            "RUN make | grep -c error | tail -1",
+            "{ RUN make && RUN cargo test; } 2>&1 | tee log",
+            "results=($(ML cargo test -- --list) make)",
         ];
         for case in cases {
             let text = case.replace("RUN ", "").replace("ML ", "");
@@ -418,9 +438,16 @@ mod tests {
             ("git commit -m @'\nfix: don't run\ncargo test\n'@", 0),
             ("$env:MACHINE_LOCK='off'; cargo test", 0),
             ("$env:MACHINE_LOCK = \"off\"; make; cargo test", 0),
+            ("$env:MACHINE_LOCK='off'; $env:A='b'; cargo test", 0),
+            ("Write-Host @\"\n$(cargo test)\n\"@", 1),
         ] {
             let found = found_by(Language::PowerShell, text, None);
             assert_eq!(found.len(), count, "{text}");
+        }
+        // A block gets what comes from `|` as a variable.
+        for (text, is_job) in [("a | % { make $_ }", true), ("a | make", false)] {
+            let found = found_by(Language::PowerShell, text, None);
+            assert_eq!(found[0].is_job, is_job, "{text}");
         }
     }
 
@@ -438,6 +465,9 @@ mod tests {
             long("a <<E "),
             long("\"$(a)\" "),
             long("make;"),
+            long("make | "),
+            long("{ make; }; "),
+            long("x=($(make)) "),
             deep,
         ] {
             let start = std::time::Instant::now();
@@ -457,8 +487,9 @@ mod tests {
     fn the_reason_says_what_to_call() {
         const QUEUE: &str = "through the queue that all agents on this machine share.";
         const RUN: &str = "in the background if you can. `run` prints a short result when its job has \
-            ended, so `| tail` is not needed. If a file or another program needs the whole output, leave \
-            out `run`.";
+            ended, so `| tail` is not needed.";
+        const LEADS_ON: &str =
+            " If a file or another program needs the whole output, leave out `run`.";
         const OTHER: &str =
             "in the background if you can. It waits for its turn and then prints the whole output.";
         let filler = "a".repeat(LONGEST_CALL);
@@ -467,14 +498,20 @@ mod tests {
                 "cd api && cargo test --all | tail\n",
                 format!(
                     "`cargo test` goes {QUEUE} Call `cd api && machine-lock run cargo test --all | tail` \
-                     instead, {RUN}"
+                     instead, {RUN}{LEADS_ON}"
                 ),
             ),
             (
-                "make && cargo test && make install",
+                "make && cargo test || make install",
                 format!(
                     "`make` and `cargo test` go {QUEUE} Call `machine-lock run make && machine-lock run \
-                     cargo test && machine-lock run make install` instead, {RUN}"
+                     cargo test || machine-lock run make install` instead, {RUN}"
+                ),
+            ),
+            (
+                "make | gzip > a.gz",
+                format!(
+                    "`make` goes {QUEUE} Call `machine-lock make | gzip > a.gz` instead, {OTHER}"
                 ),
             ),
             (
@@ -483,11 +520,13 @@ mod tests {
             ),
             // Too long to be shown, or changed by the shell before it is read.
             (
-                &format!("echo {filler}; timeout 60 cargo test --all > log; make; make; x=$(make)"),
+                &format!(
+                    "echo {filler}; timeout 60 cargo test --all | tail; make; make; x=$(make)"
+                ),
                 format!(
                     "`cargo test` and `make` go {QUEUE} Put `machine-lock run` in front of `timeout 60 \
                      cargo test --all` and `machine-lock run` in front of `make` and `machine-lock` in \
-                     front of `make` and call it again, {RUN}"
+                     front of `make` and call it again, {RUN}{LEADS_ON}"
                 ),
             ),
             (
