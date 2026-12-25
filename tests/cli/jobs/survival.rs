@@ -69,6 +69,7 @@ fn whoever_reads_the_pipes_of_run_does_not_wait_for_the_job() {
         place.release(&name);
         place.release(&format!("{name}-child"));
         place.wait(id).expect(0, "passed");
+        place.wait_for(&format!("{name}-child"), "done");
     }
 }
 
