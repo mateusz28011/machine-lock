@@ -26,7 +26,7 @@ main() {
     fi
 
     work="$(mktemp -d)"
-    trap 'rm -rf "$work"' EXIT
+    trap 'rm -rf "$work" "$folder/.machine-lock.$$"' EXIT
     trap 'exit 1' HUP INT TERM
     fetch "$package.tar.gz"
     fetch SHA256SUMS
@@ -71,8 +71,8 @@ target() {
 
 fetch() {
     case "$from" in
-        /*) cp "$from/$1" "$work/$1" ;;
-        *) if has curl; then curl -fsSL --retry 3 -o "$work/$1" "$from/$1"; else wget -qO "$work/$1" "$from/$1"; fi ;;
+        *://*) if has curl; then curl -fsSL --retry 3 -o "$work/$1" "$from/$1"; else wget -qO "$work/$1" "$from/$1"; fi ;;
+        *) cp "$from/$1" "$work/$1" ;;
     esac || fail "cannot get $from/$1"
 }
 

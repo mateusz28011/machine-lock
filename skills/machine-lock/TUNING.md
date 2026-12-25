@@ -62,10 +62,13 @@ value:
 | Big jobs start late, because small ones keep passing them | `machine-lock set queue.max_passed 2` |
 | One project takes all the places | `machine-lock set queue.order fair` |
 | A job that hangs keeps its place | `machine-lock set defaults.run_limit 1h` |
-| An agent's calls are cut off after ten minutes | `machine-lock set defaults.answer_in 9m` |
-| `load` is far above the cores in use | nothing: that work was started without `machine-lock`; find it |
+| `load` stays far above the cores in use | nothing yet: a job takes more than it asks for, so correct its rule, or the work was started without `machine-lock`; find out which |
 
 `machine-lock help settings` explains each one.
+
+Calls that your own tool cuts off after ten minutes need no setting: give `run` and `wait` `--answer-in 9m`,
+or set `MACHINE_LOCK_ANSWER_IN=9m` in the environment of that tool alone. For everybody it would break
+`machine-lock run cargo test && ./deploy`, which stops at the status 75 of a job that is still well.
 
 ## 4. Check
 

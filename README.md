@@ -77,8 +77,8 @@ can: it answers when the job has ended. If the call is cut off or ends with stat
 
 The first line comes at once, the rest when the command has ended. For a command that failed you get the
 end of its output, before that the first lines that name an error, and what the machine was like: a test
-that ran out of time or of disk is not broken. For a command that passed, only the last line. If there is
-no room yet, the job waits, says why, and starts by itself:
+that ran out of time beside others, or out of disk, may be fine alone. For a command that passed, only the
+last line. If there is no room yet, the job waits, says why, and starts by itself:
 
     $ machine-lock run --use cores=6 npx vitest run
     job 6 waiting · 1 ahead · needs cores=6, 4 of 12 free · in the way: 3 (4m), 4 (1m) · starts by itself · if this call is cut off: machine-lock wait 6
@@ -141,7 +141,7 @@ These are budgets: `machine-lock` adds them up, and does not measure or limit wh
 
 A setting holds for everybody, at once. Without any, there is one slot per six cores, and commands start in
 the order in which they came, except that up to five that fit may pass one that does not fit yet. While a
-command runs, the machine does not fall asleep. Each command finds its share of the cores in
+command runs, macOS and Windows do not fall asleep by themselves. Each command finds its share of the cores in
 `MACHINE_LOCK_JOBS`, `CARGO_BUILD_JOBS` and `CMAKE_BUILD_PARALLEL_LEVEL`, so that builds side by side do not
 start twelve jobs each. [All settings](docs/reference.md#settings)
 

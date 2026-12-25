@@ -234,10 +234,41 @@ fn update_replaces_the_program_and_refreshes_the_plugins_that_there_are() {
 }
 
 #[test]
+fn update_says_when_an_agent_does_not_tell_its_plugins() {
+    let place = Place::new();
+    agent(&place, "claude", "not today", "nothing");
+    agent(&place, "codex", r#"{"installed": []}"#, "list");
+    let program = installed(&place);
+    let (status, text) = update(&place, &program, &release(&place, &program));
+    assert_eq!(status, Some(1), "{text}");
+    assert!(text.contains("is the newest"), "{text}");
+    for call in ["claude plugin list --json", "codex plugin list --json"] {
+        assert!(text.contains(&format!("`{call}` failed: ")), "{text}");
+    }
+}
+
+#[test]
+fn update_leaves_everything_as_it_is_when_the_new_program_does_not_run() {
+    let place = Place::new();
+    let program = installed(&place);
+    let before = fs::read(&program).unwrap();
+    let broken = place.root.join(program.file_name().unwrap());
+    fs::write(&broken, "no program").unwrap();
+    let (status, text) = update(&place, &program, &release(&place, &broken));
+    assert_eq!(status, Some(1), "{text}");
+    assert_eq!(fs::read(&program).unwrap(), before);
+    // Nothing of the attempt is left beside it.
+    let folder = fs::read_dir(program.parent().unwrap()).unwrap();
+    assert_eq!(folder.count(), 1);
+}
+
+#[test]
 fn update_says_when_there_is_nothing_newer() {
     let place = Place::new();
     let program = installed(&place);
-    let (status, text) = update(&place, &program, &release(&place, &program));
+    release(&place, &program);
+    // A folder can be named from where the call is made.
+    let (status, text) = update(&place, &program, Path::new("release"));
     assert_eq!(status, Some(0), "{text}");
     assert!(text.contains("is the newest"), "{text}");
 }

@@ -49,8 +49,16 @@ fn a_job_of_another_session_is_cancelled_only_with_force() {
     );
     let status = place.answer(&["status"]).text;
     assert!(status.contains("  1  slots=1  "), "{status}");
-    place
-        .answer(&["cancel", "--force", "1"])
+    // Whoever cannot be found has no jobs, and `--force` does not ask.
+    let of_nobody = |words: &[&str]| {
+        let mut command = place.tool();
+        command
+            .args(words)
+            .env("MACHINE_LOCK_REQUESTER", "999999999");
+        Watcher::new(command).finish()
+    };
+    assert_eq!(of_nobody(&["cancel", "1"]).status, Some(2));
+    of_nobody(&["cancel", "--force", "1"])
         .expect(0, "job 1 cancelled · by `machine-lock cancel` · after ");
     watcher.finish().expect(130, "cancelled");
 }

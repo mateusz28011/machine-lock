@@ -123,6 +123,30 @@ fn a_job_whose_supervisor_was_killed_is_interrupted() {
 }
 
 #[test]
+fn a_job_of_another_session_stays_theirs_without_its_supervisor() {
+    let place = Place::for_jobs();
+    let mut command = place.run(&[], "hold", "job");
+    // The first process lives as long as the machine, and is nobody's session here.
+    command.env("MACHINE_LOCK_REQUESTER", "1");
+    let mut watcher = Watcher::new(command);
+    let command = place.wait_for("job", "started").pid;
+    wait_until("the last word before the end", || {
+        place.job_record(1)["process"].is_object().then_some(())
+    });
+    send(supervisor(&place, 1), libc::SIGKILL);
+    watcher.finish().expect(125, "interrupted");
+    let (answer, errors) = cancel(&place, 1);
+    assert_eq!(answer.status, Some(2), "{errors}");
+    assert!(errors.contains("it belongs to another session"), "{errors}");
+    assert!(!is_gone(command));
+    let answer = place.answer(&["cancel", "--force", "1"]);
+    answer.expect(0, "interrupted");
+    wait_until("the command to end", || is_gone(command).then_some(()));
+    // Nothing is left that could be somebody's.
+    cancel(&place, 1).0.expect(0, "interrupted");
+}
+
+#[test]
 fn cancel_does_not_say_that_all_is_well_while_somebody_keeps_the_place() {
     let place = Place::for_jobs();
     let mut watcher = Watcher::new(place.run(&["--exclusive"], "tree", "job"));

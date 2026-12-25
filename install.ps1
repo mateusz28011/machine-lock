@@ -38,13 +38,24 @@
 
         $unpacked = Join-Path $work "$package\machine-lock.exe"
         $new = & $unpacked --version
-        $old = if (Test-Path -LiteralPath $program) { & $program --version }
+        if ($LASTEXITCODE -ne 0) { throw 'the new program does not run here; nothing was installed' }
+        $old = if (Test-Path -LiteralPath $program) { try { & $program --version } catch { 'a program that does not run' } }
         if ($old -and (& $hash $program) -eq (& $hash $unpacked)) { "$new is the newest, in $folder" }
         else {
-            # A program that runs can be renamed, but not replaced. Those that have ended go now.
+            # All that can take long or fail comes before the change itself, which is two names.
+            $staged = Join-Path $folder "machine-lock.new-$([Guid]::NewGuid()).exe"
+            $aside = Join-Path $folder "machine-lock.old-$([Guid]::NewGuid()).exe"
+            try {
+                Copy-Item $unpacked $staged
+                # A program that runs can be renamed, but not replaced.
+                $has = Test-Path -LiteralPath $program
+                if ($has) { Move-Item -LiteralPath $program $aside }
+                try { Move-Item -LiteralPath $staged $program }
+                catch { if ($has) { Move-Item -LiteralPath $aside $program }; throw }
+            }
+            finally { Remove-Item -LiteralPath $staged -ErrorAction SilentlyContinue }
+            # Those that have ended go now.
             Remove-Item (Join-Path $folder 'machine-lock.old-*.exe') -ErrorAction SilentlyContinue
-            if ($old) { Move-Item -LiteralPath $program (Join-Path $folder "machine-lock.old-$([Guid]::NewGuid()).exe") }
-            Copy-Item $unpacked $program
             if ($old) { "$new replaces $($old -replace '^machine-lock ', ''), in $folder" } else { "$new is in $folder" }
         }
     }

@@ -13,7 +13,7 @@ use super::keep;
 use super::parse;
 use super::record::{Jobs, Own, Record, State};
 use super::system::{self, Group};
-use crate::conditions::Conditions;
+use crate::conditions::Watcher;
 use crate::duration::show_limit;
 use crate::ledger::now;
 use crate::owner::Owner;
@@ -353,8 +353,6 @@ impl Job {
         if self.pool.settings.keep_awake {
             crate::system::keep_awake();
         }
-        let folder = std::env::current_dir().unwrap_or_default();
-        let mut worst = Conditions::now(&folder);
         let (mut child, group) = Group::start(&mut command, held)?;
         drop(command);
         let first = crate::system::process(child.id()).ok();
@@ -362,13 +360,13 @@ impl Job {
         // If this fails the job may be shown as waiting until its end, which is written with more care.
         let _ = self.own.save();
         let started = Instant::now();
+        let conditions = Watcher::start(std::env::current_dir().unwrap_or_default());
         let (sender, ended) = channel();
         thread::spawn(move || sender.send(child.wait()));
         let result = loop {
             let ran = started.elapsed();
             let left = self.run_limit.map(|(limit, _)| limit.saturating_sub(ran));
             let pause = look_after(ran);
-            worst = worst.or_worse(Conditions::now(&folder));
             match ended.recv_timeout(left.map_or(pause, |left| left.min(pause))) {
                 Ok(status) => break status.map(Ended::ByItself),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -388,7 +386,7 @@ impl Job {
             }
         };
         group.leave();
-        self.own.record.conditions = Some(worst.or_worse(Conditions::now(&folder)));
+        self.own.record.conditions = conditions.stop();
         result
     }
 }

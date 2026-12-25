@@ -72,28 +72,36 @@ impl Agent {
         })
     }
 
-    fn has_plugin(&self) -> bool {
-        let Some(Ok(list)) = self.plugin(&["list", "--json"]) else {
-            return false;
+    /// An error says that it is here and does not tell.
+    fn has_plugin(&self) -> Result<bool, String> {
+        let args = ["list", "--json"];
+        let Some(list) = self.plugin(&args) else {
+            return Ok(false);
         };
-        let list = serde_json::from_str::<Value>(&list).unwrap_or_default();
-        let list = list.get("installed").unwrap_or(&list);
-        list.as_array().into_iter().flatten().any(|plugin| {
+        let read = |list: String| {
+            let list: Value = serde_json::from_str(&list).map_err(|error| error.to_string())?;
+            let plugins = list.get("installed").unwrap_or(&list).as_array().cloned();
+            plugins.ok_or("it is no list".to_owned())
+        };
+        let plugins = list
+            .and_then(read)
+            .map_err(|error| self.failed(&args, &error))?;
+        Ok(plugins.iter().any(|plugin| {
             let names = ["id", "pluginId", "name"].map(|key| plugin[key].as_str());
             names.contains(&Some(PLUGIN)) || names.contains(&Some("machine-lock"))
-        })
+        }))
+    }
+
+    fn failed(&self, args: &[&str], error: &str) -> String {
+        let call = format!("{} plugin {}", self.program, args.join(" "));
+        format!("{}: `{call}` failed: {}", self.name, error.trim())
     }
 
     /// What there is to say, or why it failed. None if there is no such program.
     fn set_up(&self) -> Option<Result<String, String>> {
         for step in self.steps {
             if let Err(error) = self.plugin(step)? {
-                let call = format!("{} plugin {}", self.program, step.join(" "));
-                return Some(Err(format!(
-                    "{}: `{call}` failed: {}",
-                    self.name,
-                    error.trim()
-                )));
+                return Some(Err(self.failed(step, &error)));
             }
         }
         Some(Ok(format!("{} has the plugin: {}", self.name, self.then)))
@@ -154,14 +162,23 @@ pub fn update(args: &[OsString]) -> Result<End, String> {
     if !installed.success() {
         return Ok(End::Exit(1));
     }
-    let agents = AGENTS.iter().filter(|agent| agent.has_plugin());
-    let agents: Vec<_> = agents.map(|agent| agent.program).collect();
+    let (mut agents, mut is_well) = (Vec::new(), true);
+    for agent in &AGENTS {
+        match agent.has_plugin() {
+            Ok(true) => agents.push(agent.program),
+            Ok(false) => {}
+            Err(problem) => {
+                say(&problem);
+                is_well = false;
+            }
+        }
+    }
     if agents.is_empty() {
-        return Ok(End::Exit(0));
+        return Ok(End::Exit(i32::from(!is_well)));
     }
     let set_up = Command::new(&program).arg("setup").args(agents).status();
     let set_up = set_up.map_err(|error| format!("cannot run {}: {error}", program.display()))?;
-    Ok(End::Exit(i32::from(!set_up.success())))
+    Ok(End::Exit(i32::from(!(is_well && set_up.success()))))
 }
 
 /// Where this program is, and not a link to it.
