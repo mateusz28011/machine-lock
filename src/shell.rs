@@ -40,9 +40,18 @@ pub enum Step {
     Close,
 }
 
+/// Whose grammar a text has.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Language {
+    /// Of `sh`, `bash`, `zsh` and the like.
+    Sh,
+    PowerShell,
+}
+
 /// The commands in the order in which they start. None if the text is not understood.
-pub fn read(text: &str) -> Option<Vec<Step>> {
+pub fn read(text: &str, language: Language) -> Option<Vec<Step>> {
     let mut reader = Reader {
+        language,
         text: text.chars().collect(),
         at: 0,
         start: Some(0),
@@ -100,6 +109,7 @@ fn system_path(path: &str) -> PathBuf {
 }
 
 struct Reader {
+    language: Language,
     text: Vec<char>,
     at: usize,
     /// Where this text begins in the whole one, see `Word::at`.
@@ -138,6 +148,15 @@ impl Reader {
     fn follows(&self, text: &str) -> bool {
         let mut characters = text.chars().enumerate();
         characters.all(|(distance, c)| self.peek(distance) == Some(c))
+    }
+
+    fn is_powershell(&self) -> bool {
+        self.language == Language::PowerShell
+    }
+
+    /// The sign that takes the meaning from the next one.
+    fn escape(&self) -> char {
+        if self.is_powershell() { '`' } else { '\\' }
     }
 
     fn end_word(&self, draft: &mut Draft) {
@@ -236,9 +255,15 @@ impl Reader {
                     self.steps.truncate(steps);
                     String::new()
                 }
+                '{' | '}' if self.is_powershell() => {
+                    self.end_command(&mut draft);
+                    self.at += 1;
+                    continue;
+                }
                 '(' => {
                     self.end_command(&mut draft);
-                    self.inner(false)?;
+                    // PowerShell makes a value of what is in brackets.
+                    self.inner(self.is_powershell())?;
                     draft.has_input = false;
                     continue;
                 }
@@ -263,18 +288,24 @@ impl Reader {
                     self.redirection(&mut draft)?;
                     continue;
                 }
-                '\\' => self.escaped()?,
+                '@' if self.is_powershell()
+                    && matches!(self.peek(1), Some('\'' | '"'))
+                    && matches!(self.peek(2), Some('\r' | '\n')) =>
+                {
+                    self.lines_in_quotes()?
+                }
+                _ if character == self.escape() => self.escaped()?,
                 '\'' => self.single_quoted()?,
                 '"' => self.double_quoted()?,
                 '`' => self.backticks()?,
-                '$' => self.dollar(false)?,
+                '$' => self.dollar(self.is_powershell())?,
                 _ => {
                     self.at += 1;
                     character.to_string()
                 }
             };
             // A line that goes on in the next one adds nothing, also no word.
-            if !piece.is_empty() || character != '\\' {
+            if !piece.is_empty() || character != self.escape() {
                 let word = draft.word.get_or_insert_with(|| (start, String::new()));
                 word.1.push_str(&piece);
             }
@@ -320,6 +351,7 @@ impl Reader {
     }
 
     fn escaped(&mut self) -> Option<String> {
+        let sign = self.peek(0);
         let next = self.peek(1);
         self.at += 2;
         Some(match next? {
@@ -328,8 +360,11 @@ impl Reader {
                 self.at += 1;
                 String::new()
             }
-            // In a path, as PowerShell and cmd have them.
-            next if cfg!(windows) && (next.is_alphanumeric() || next == '.') => {
+            // In a path, as cmd has them.
+            next if cfg!(windows)
+                && sign == Some('\\')
+                && (next.is_alphanumeric() || next == '.') =>
+            {
                 format!("\\{next}")
             }
             next => next.to_string(),
@@ -344,6 +379,16 @@ impl Reader {
         Some(text)
     }
 
+    /// `@'` and lines up to one that begins with `'@`, or the same with `"`.
+    fn lines_in_quotes(&mut self) -> Option<String> {
+        let end = ['\n', self.peek(1)?, '@'];
+        let rest = &self.text[self.at..];
+        let length = rest.windows(end.len()).position(|part| part == end)?;
+        let lines = rest[..length].iter().skip(2).collect();
+        self.at += length + end.len();
+        Some(lines)
+    }
+
     fn double_quoted(&mut self) -> Option<String> {
         self.at += 1;
         let mut text = String::new();
@@ -353,7 +398,10 @@ impl Reader {
                     self.at += 1;
                     return Some(text);
                 }
-                '\\' if matches!(self.peek(1), Some('"' | '\\' | '$' | '`' | '\n')) => {
+                '`' if self.is_powershell() => text.push_str(&self.escaped()?),
+                '\\' if !self.is_powershell()
+                    && matches!(self.peek(1), Some('"' | '\\' | '$' | '`' | '\n')) =>
+                {
                     text.push_str(&self.escaped()?);
                 }
                 '`' => text.push_str(&self.backticks()?),
@@ -385,6 +433,7 @@ impl Reader {
         }
         self.at += 1;
         let mut reader = Reader {
+            language: self.language,
             text: inside.chars().collect(),
             at: 0,
             start: inside_start,
@@ -498,7 +547,7 @@ mod tests {
     use super::*;
 
     /// The commands with `|` between their words, and brackets around what is in a shell of its own.
-    fn show(text: &str) -> Option<Vec<String>> {
+    fn show(text: &str, language: Language) -> Option<Vec<String>> {
         let show_step = |step: &Step| match step {
             Step::Command(call) => {
                 let words: Vec<_> = call.words.iter().map(|word| word.text.as_str()).collect();
@@ -507,7 +556,7 @@ mod tests {
             Step::Open => "(".to_owned(),
             Step::Close => ")".to_owned(),
         };
-        Some(read(text)?.iter().map(show_step).collect())
+        Some(read(text, language)?.iter().map(show_step).collect())
     }
 
     #[test]
@@ -567,11 +616,41 @@ mod tests {
         ];
         for (text, commands) in cases {
             assert_eq!(
-                show(text).as_deref(),
+                show(text, Language::Sh).as_deref(),
                 Some(own(commands)).as_deref(),
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn powershell_has_its_own_signs() {
+        #[rustfmt::skip]
+        let cases: &[(&str, &[&str])] = &[
+            ("a \"b`n\"; c `\n  d", &["a|bn", "c|d"]),
+            ("a \"`\"; b\" 'c`'; d `; e", &["a|\"; b|c`", "d|;|e"]),
+            ("cd C:\\a\\; .\\b \"C:\\c\\\" 'd\\'; e", &["cd|C:\\a\\", ".\\b|C:\\c\\|d\\", "e"]),
+            ("if ($?) { a b }; c", &["(", "$?", ")", "a|b", "c"]),
+            ("try { a } finally {b}", &["try", "a", "finally", "b"]),
+            ("1..3 | % { a $_ }", &["1..3", "%", "a|$_"]),
+            ("a ${b c} \"$(d)\"", &["(", "d", ")", "a|${b c}|$(d)"]),
+            ("a @'\nit's; b\n'@; c", &["a|\nit's; b", "c"]),
+            ("a @\"\r\n\"b\"; c\r\n\"@ d", &["a|\r\n\"b\"; c\r|d"]),
+            ("$env:A = 'b'; & c", &["$env:A|=|b", "c"]),
+        ];
+        for (text, commands) in cases {
+            let shown = show(text, Language::PowerShell);
+            assert_eq!(shown.as_deref(), Some(own(commands)).as_deref(), "{text}");
+        }
+        for text in ["a \"b", "a \"b`\"", "a @'\nb'@", "(a", "a `"] {
+            assert_eq!(read(text, Language::PowerShell), None, "{text}");
+        }
+        let is_captured = |step: &Step| matches!(step, Step::Command(call) if call.is_captured);
+        let steps = read("a; (b)", Language::PowerShell).unwrap();
+        assert_eq!(
+            steps.iter().map(is_captured).collect::<Vec<_>>(),
+            [false, false, true, false]
+        );
     }
 
     fn own(texts: &[&str]) -> Vec<String> {
@@ -597,18 +676,16 @@ mod tests {
             deep.as_str(),
         ] {
             let start: String = text.chars().take(20).collect();
-            assert_eq!(read(text), None, "{start}");
+            assert_eq!(read(text, Language::Sh), None, "{start}");
         }
     }
 
     fn calls(text: &str) -> Vec<Call> {
-        let calls = read(text)
-            .unwrap()
-            .into_iter()
-            .filter_map(|step| match step {
-                Step::Command(call) => Some(call),
-                _ => None,
-            });
+        let steps = read(text, Language::Sh).unwrap().into_iter();
+        let calls = steps.filter_map(|step| match step {
+            Step::Command(call) => Some(call),
+            _ => None,
+        });
         calls.collect()
     }
 
@@ -684,7 +761,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn paths_of_windows_are_understood() {
-        let commands = show("cd C:\\a\\.b; & .\\gradlew test").unwrap();
+        let commands = show("cd C:\\a\\.b; & .\\gradlew test", Language::Sh).unwrap();
         assert_eq!(commands, ["cd|C:\\a\\.b", ".\\gradlew|test"]);
         let folder = Path::new("D:\\x");
         for (word, expected) in [

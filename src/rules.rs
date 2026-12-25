@@ -7,13 +7,14 @@ use std::rc::Rc;
 use crate::options::{Need, Options};
 use crate::project::{Candidate, Project, best};
 use crate::settings::Settings;
-use crate::shell::{self, Call, Step};
+use crate::shell::{self, Call, Language, Step};
 
 /// So deep is `sh -c` looked into.
 const DEEPEST: usize = 5;
 /// No `cd` leads to a longer path than macOS has. Each folder on the way is searched for rules.
 const LONGEST_PATH: usize = 1024;
-/// The way past the queue for somebody who knows better, in front of the command.
+/// The way past the queue for somebody who knows better, in front of the command. PowerShell has it as
+/// `$env:MACHINE_LOCK = 'off'`, a command of its own.
 const OFF: &str = "MACHINE_LOCK=off";
 /// The words of a shell among the wrappers: no other program can start them.
 const OF_SHELLS: [&str; 3] = ["time", "exec", "command"];
@@ -76,11 +77,11 @@ impl<'a> Search<'a> {
 
     /// The commands that a shell would start for this text, each with its rules if it has any. Nothing
     /// if the text is not understood. It is an error if rules cannot be read.
-    pub fn text(&mut self, text: &str) -> Result<Commands, String> {
+    pub fn text(&mut self, text: &str, language: Language) -> Result<Commands, String> {
         let mut commands = Vec::new();
         // The folders and switches of the shells around the current one.
         let mut around = Vec::new();
-        for step in shell::read(text).unwrap_or_default() {
+        for step in shell::read(text, language).unwrap_or_default() {
             match step {
                 Step::Open => around.push((self.folder.clone(), self.is_off)),
                 Step::Close => {
@@ -104,6 +105,9 @@ impl<'a> Search<'a> {
         match words {
             [export, variables @ ..] if export == "export" => {
                 self.is_off = self.is_off || variables.iter().any(|word| word == OFF);
+            }
+            [variable, ..] if variable.starts_with("$env:") => {
+                self.is_off = self.is_off || words.concat() == format!("$env:{OFF}");
             }
             [cd, folder] if cd == "cd" || cd == "Set-Location" => {
                 // A folder that cannot be known leaves the last one.
@@ -201,7 +205,7 @@ impl<'a> Search<'a> {
         }
         let around = (self.folder.clone(), self.is_off);
         self.depth += 1;
-        let commands = self.text(text);
+        let commands = self.text(text, Language::Sh);
         self.depth -= 1;
         (self.folder, self.is_off) = around;
         let commands = commands?.into_iter().map(|(found, _)| found).collect();

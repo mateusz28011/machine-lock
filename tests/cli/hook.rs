@@ -108,12 +108,16 @@ fn each_program_gets_an_answer_that_it_understands() {
     let mut of_codex = event(heavy, &place.root);
     of_codex["turn_id"] = json!("2");
     of_codex["model"] = json!("some-model");
-    let mut of_powershell = event("cargo test --all", &place.root);
+    let mut of_powershell = event("Write-Host \"a`n\"; cargo test --all", &place.root);
     of_powershell["tool_name"] = json!("PowerShell");
+    let its_reason = REASON.replace(
+        "`machine-lock run cargo test --all`",
+        "`` Write-Host \"a`n\"; machine-lock run cargo test --all ``",
+    );
     for (event, reason) in [
         (of_claude, reason.as_str()),
         (of_codex, &reason),
-        (of_powershell, REASON),
+        (of_powershell, &its_reason),
     ] {
         assert_eq!(parse(&place.hook(&event)), denied(reason), "{event}");
     }
