@@ -3,6 +3,8 @@
 use std::fs;
 use std::io::Error;
 use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
 
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent, GetConsoleCP,
@@ -72,4 +74,24 @@ fn a_command_that_goes_on_after_an_interrupt_keeps_its_tool_and_its_place() {
     if let Some(job) = interrupted(&place, "insist", "ready") {
         place.assert_goes_on("first", job, 7);
     }
+}
+
+/// Git Bash looks at what it may do with a stream, and other programs write to the same one.
+#[test]
+fn a_job_keeps_what_git_bash_prints() {
+    let git = Command::new("git").arg("--exec-path").output().unwrap();
+    let folder = String::from_utf8(git.stdout).unwrap();
+    let shell = Path::new(folder.trim()).join("../../../bin/sh.exe");
+    let place = Place::new();
+    let mut command = place.tool();
+    command.arg("run").arg(shell);
+    command.args([
+        "-c",
+        "echo one && cmd.exe //c echo two && echo three && echo four >&2",
+    ]);
+    let output = command.output().unwrap();
+    let answer = String::from_utf8_lossy(&output.stdout);
+    let printed: Vec<_> = answer.lines().map(str::trim_end).skip(2).take(4).collect();
+    assert_eq!(printed, ["one", "two", "three", "four"], "{answer}");
+    assert_eq!(output.status.code(), Some(0));
 }
