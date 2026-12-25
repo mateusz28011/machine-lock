@@ -219,7 +219,7 @@ keep_mb = 500        # how much their logs may take together; the oldest go firs
 [rules]              # see "Rules for commands"
 wrappers = [         # the programs that only start another one
   "env", "time", "timeout", "gtimeout", "nohup", "nice", "ionice", "stdbuf", "setsid", "caffeinate",
-  "exec", "command", "sudo", "doas", "xargs", "rtk",
+  "exec", "command", "sudo", "doas", "xargs", "rtk", "rtk proxy",
 ]
 interpreters = ["sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3"]   # those that run a script
 

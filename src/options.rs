@@ -110,6 +110,27 @@ impl Need {
         (is_exclusive || !inner.is_exclusive()) && inner.parts().all(has)
     }
 
+    /// The most of each resource that one of the two asks for.
+    pub fn or_more(&self, other: &Need) -> Need {
+        let is_exclusive = self.is_exclusive() || other.is_exclusive();
+        let mut most = BTreeMap::new();
+        for (name, amount) in self.parts().chain(other.parts()) {
+            let is_more = match (most.get(name), amount) {
+                (None, _) | (_, Amount::All) => true,
+                (Some(Amount::All), _) => false,
+                (Some(Amount::Units(has)), Amount::Units(wants)) => wants > has,
+            };
+            if is_more && !(is_exclusive && is_load(name)) {
+                most.insert(name.clone(), *amount);
+            }
+        }
+        match is_exclusive {
+            true if most.is_empty() => Need::Exclusive,
+            true => with_whole(most),
+            false => Need::Use(most),
+        }
+    }
+
     /// Takes no room, so it never waits and nobody waits for it.
     pub fn is_nothing(&self) -> bool {
         matches!(self, Need::Use(amounts) if amounts.is_empty())
@@ -138,14 +159,18 @@ impl fmt::Display for Need {
 }
 
 /// The machine alone, and these things besides.
-fn exclusive_with(mut amounts: BTreeMap<String, Amount>) -> Result<Need, String> {
+fn exclusive_with(amounts: BTreeMap<String, Amount>) -> Result<Need, String> {
     if let Some(name) = amounts.keys().find(|name| is_load(name)) {
         return Err(format!(
             "{EXCLUSIVE} means all of {name} already; leave that out"
         ));
     }
+    Ok(with_whole(amounts))
+}
+
+fn with_whole(mut amounts: BTreeMap<String, Amount>) -> Need {
     amounts.extend(WHOLE.map(|name| (name.to_owned(), Amount::All)));
-    Ok(Need::Use(amounts))
+    Need::Use(amounts)
 }
 
 pub fn is_resource_name(name: &str) -> bool {

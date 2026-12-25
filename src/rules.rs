@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::options::{Amount, Need, Options};
+use crate::options::{Need, Options};
 use crate::project::{Candidate, Project, best};
 use crate::settings::Settings;
 use crate::shell::{self, Step, Word};
@@ -194,13 +194,13 @@ fn together(commands: Vec<Option<Found>>, place: usize) -> Option<Found> {
     let has_others = found.len() < count;
     let is_alone = count == 1;
     let (mut keys, mut sources) = (Vec::new(), Vec::new());
-    let mut most = None;
+    let mut most: Option<Need> = None;
     for found in &found {
         add_new(&mut keys, &found.keys);
         if let Some((source, need)) = found.need() {
             add_new(&mut sources, std::slice::from_ref(source));
             most = Some(match most {
-                Some(most) => more(most, need.clone()),
+                Some(most) => most.or_more(need),
                 None => need.clone(),
             });
         }
@@ -229,31 +229,16 @@ fn add_new(all: &mut Vec<String>, more: &[String]) {
     }
 }
 
-fn more(one: Need, other: Need) -> Need {
-    let (Need::Use(mut all), Need::Use(others)) = (one, other) else {
-        return Need::Exclusive;
-    };
-    for (name, amount) in others {
-        let is_more = match (all.get(&name), amount) {
-            (None, _) | (_, Amount::All) => true,
-            (Some(Amount::All), _) => false,
-            (Some(Amount::Units(has)), Amount::Units(wants)) => wants > *has,
-        };
-        if is_more {
-            all.insert(name, amount);
-        }
-    }
-    Need::Use(all)
-}
-
 /// The places among the words of a command where a program can begin: the first one, and after a program
 /// that only starts another, that one. Nobody knows here which options have a value, so after an option
 /// both the next word and the one behind it can be the program.
 fn places(words: &[String], start: usize, wrappers: &[String]) -> Vec<usize> {
-    let is_wrapper = |word: &str| wrappers.iter().any(|wrapper| wrapper == name(word));
     let mut places = Vec::new();
     let (mut is_program_next, mut can_be_a_value) = (true, false);
-    for (place, word) in words.iter().enumerate().skip(start) {
+    let mut behind = start;
+    while let Some(word) = words.get(behind) {
+        let place = behind;
+        behind += 1;
         if !is_program_next {
             break;
         }
@@ -269,10 +254,24 @@ fn places(words: &[String], start: usize, wrappers: &[String]) -> Vec<usize> {
             continue;
         }
         places.push(place);
-        is_program_next = can_be_a_value || is_wrapper(word);
+        let wrapper = wrapper(&words[place..], wrappers);
+        behind = place + wrapper.unwrap_or(1);
+        is_program_next = can_be_a_value || wrapper.is_some();
         can_be_a_value = false;
     }
     places
+}
+
+/// How many words the wrapper has with which these begin, such as two for `rtk proxy`.
+fn wrapper(words: &[String], wrappers: &[String]) -> Option<usize> {
+    let length = |wrapper: &String| {
+        let own: Vec<_> = wrapper.split_whitespace().collect();
+        let is_here = own.len() <= words.len()
+            && own[0] == name(&words[0])
+            && own.iter().zip(words).skip(1).all(|(a, b)| a == b);
+        is_here.then_some(own.len())
+    };
+    wrappers.iter().filter_map(length).max()
 }
 
 /// The name of a program without its folder.
@@ -352,6 +351,7 @@ mod tests {
     fn a_text_for_a_shell_needs_the_most_of_what_its_commands_need() {
         let test = "cores=4,memory=2 (\"yarn test\" in s)";
         let both = "cores=4,memory=2,simulator=1 (\"yarn test\" in s and \"yarn e2e\" in s)";
+        let bench_and_e2e = "exclusive,simulator=1 (\"cargo bench\" in s and \"yarn e2e\" in s)";
         let bench = "exclusive (\"yarn test\" in s and \"cargo bench\" in s)";
         #[rustfmt::skip]
         let cases = [
@@ -362,6 +362,7 @@ mod tests {
             ("yarn test a; yarn test b", "yarn test", Some(test), false),
             ("yarn test && yarn e2e", "yarn test,yarn e2e", Some(both), false),
             ("yarn test && cargo bench", "yarn test,cargo bench", Some(bench), false),
+            ("cargo bench; yarn e2e", "cargo bench,yarn e2e", Some(bench_and_e2e), false),
             ("cd app && scripts/verify", "scripts/verify", Some("none (\"scripts/verify\" in s)"), false),
             // What is beside the script does not queue for itself.
             ("scripts/verify && yarn build", "scripts/verify", None, false),

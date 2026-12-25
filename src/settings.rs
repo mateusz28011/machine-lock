@@ -18,7 +18,7 @@ const CORES: &str = "cores";
 const MEMORY: &str = "memory";
 
 /// The settings with a fixed name. Resources and commands have the names that people give them.
-const KNOWN: [(&str, &str); 16] = [
+const KNOWN: [(&str, &str); 17] = [
     ("queue", "order"),
     ("queue", "backfill"),
     ("queue", "max_passed"),
@@ -148,6 +148,7 @@ impl Settings {
                 "doas",
                 "xargs",
                 "rtk",
+                "rtk proxy",
             ]
             .map(str::to_owned)
             .to_vec(),
@@ -246,7 +247,7 @@ impl Settings {
             ("answer", "lines") => self.lines = whole(value)? as usize,
             ("answer", "keep_days") => self.keep_days = whole(value)?,
             ("answer", "keep_mb") => self.keep_mb = whole(value)?,
-            ("rules", "wrappers") => self.wrappers = programs(value)?,
+            ("rules", "wrappers") => self.wrappers = calls(value)?,
             ("rules", "interpreters") => self.interpreters = programs(value)?,
             _ => return Ok(false),
         }
@@ -478,6 +479,13 @@ fn programs(value: &Value) -> Result<Vec<String>, String> {
     names(value, allowed).ok_or("must be a list of names of programs".to_owned())
 }
 
+/// The same, where more words may follow the name, as in `rtk proxy`.
+fn calls(value: &Value) -> Result<Vec<String>, String> {
+    let is_call = |text: &String| !text.trim().is_empty() && !text.contains(['/', '\\']);
+    let calls = list(value).filter(|calls| calls.iter().all(is_call));
+    calls.ok_or("must be a list of names of programs, which can have more words".to_owned())
+}
+
 /// A list, or a text with commas, which is easier to give to `set`.
 fn list(value: &Value) -> Option<Vec<String>> {
     match (value.as_array(), value.as_str()) {
@@ -571,7 +579,7 @@ mod tests {
             overcommit = 1
             variables = ["MAKE_JOBS"]
             [rules]
-            wrappers = ["env", "my-timer"]
+            wrappers = ["env", "my-timer on"]
             interpreters = ["bash", "python3.12"]
             [commands]
             "cargo bench" = "--exclusive"
@@ -596,7 +604,11 @@ mod tests {
             ("defaults.timeout", "\"10m\"", "settings.toml"),
             ("jobs.overcommit", "1.0", "settings.toml"),
             ("jobs.variables", "[\"MAKE_JOBS\"]", "settings.toml"),
-            ("rules.wrappers", "[\"env\",\"my-timer\"]", "settings.toml"),
+            (
+                "rules.wrappers",
+                "[\"env\",\"my-timer on\"]",
+                "settings.toml",
+            ),
             (
                 "rules.interpreters",
                 "[\"bash\",\"python3.12\"]",
@@ -630,7 +642,7 @@ mod tests {
             ("jobs.overcommit = 0", "jobs.overcommit must be"),
             ("jobs.memory = \"much\"", "jobs.memory must be a number"),
             ("jobs.variables = [\"A=B\"]", "jobs.variables must be"),
-            ("rules.wrappers = [\"a b\"]", "rules.wrappers must be"),
+            ("rules.wrappers = [\" \"]", "rules.wrappers must be"),
             ("rules.interpreters = 1", "rules.interpreters must be"),
             (
                 "rules.wrappers = \"/usr/bin/env\"",
