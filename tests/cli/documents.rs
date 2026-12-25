@@ -1,4 +1,4 @@
-//! README.md and the skill for agents name only commands, options and settings that there are. What they
+//! The documents and the skill for agents name only commands, options and settings that there are. What they
 //! say about them has to be read by somebody.
 
 use std::fs;
@@ -6,8 +6,9 @@ use std::path::Path;
 
 use crate::support::Place;
 
-const DOCUMENTS: [&str; 3] = [
+const DOCUMENTS: [&str; 4] = [
     "README.md",
+    "docs/reference.md",
     "skills/machine-lock/SKILL.md",
     "skills/machine-lock/TUNING.md",
 ];
@@ -113,7 +114,15 @@ fn the_documents_name_only_options_that_there_are() {
         .split(|c: char| !(c.is_alphanumeric() || c == '-'))
         .collect();
     // The option that shows the help, and those of other programs in examples.
-    let foreign = ["--help", "--path", "--build", "--parallel", "--test-dir"];
+    let foreign = [
+        "--help",
+        "--build",
+        "--git",
+        "--interactive",
+        "--locked",
+        "--parallel",
+        "--test-dir",
+    ];
     for document in DOCUMENTS {
         let text = read(document);
         for word in text.split(|c: char| !(c.is_alphanumeric() || c == '-')) {
