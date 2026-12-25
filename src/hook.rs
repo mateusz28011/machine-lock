@@ -33,8 +33,11 @@ pub fn answer(event: &str) -> Option<String> {
         );
         return Some(answer.to_string());
     }
+    // Codex, which numbers its turns, says Bash on Windows too, but starts PowerShell there.
+    let is_codex_on_windows = cfg!(windows) && event.get("turn_id").is_some();
     let language = match event["tool_name"].as_str() {
-        Some("Bash") => Language::Sh,
+        Some("Bash") if !is_codex_on_windows => Language::Sh,
+        Some("Bash") => Language::PowerShell,
         Some("PowerShell") => Language::PowerShell,
         // Other tools have a `command` that is no text for a shell.
         _ => return None,
