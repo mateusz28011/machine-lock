@@ -110,6 +110,16 @@ fn json_is_one_object_with_fields_that_stay() {
         (&unknown["id"], &unknown["state"]),
         (&8.into(), &"unknown".into())
     );
+    let mut command = place.tool();
+    command.args(["wait", "--json", "8"]);
+    command.env("MACHINE_LOCK_ANSWER_IN", "soon");
+    let refused = Watcher::new(command).finish();
+    assert_eq!(refused.status, Some(2));
+    let refused: Value = serde_json::from_str(&refused.text).unwrap();
+    assert_eq!(
+        (&refused["id"], &refused["state"]),
+        (&8.into(), &"refused".into())
+    );
 }
 
 #[test]

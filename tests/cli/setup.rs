@@ -111,6 +111,23 @@ fn setup_can_be_for_one_agent() {
 }
 
 #[test]
+fn setup_can_be_for_those_that_have_the_plugin() {
+    let place = Place::new();
+    let has_it = r#"[{"id": "machine-lock@machine-lock"}]"#;
+    agent(&place, "claude", has_it, "nothing");
+    let others = r#"{"installed": [], "available": [{"pluginId": "machine-lock@machine-lock"}]}"#;
+    agent(&place, "codex", others, "nothing");
+    let (status, text) = setup(&place, &["--installed"]);
+    assert_eq!(status, Some(0), "{text}");
+    let calls = calls(&place);
+    assert!(calls.contains(&"claude plugin update machine-lock@machine-lock".to_owned()));
+    assert!(
+        calls.iter().all(|call| call.starts_with("claude ")),
+        "{calls:?}"
+    );
+}
+
+#[test]
 fn setup_says_what_failed_and_goes_on_with_the_others() {
     let place = Place::new();
     agent(&place, "claude", "[]", "install");
@@ -207,14 +224,6 @@ fn update(place: &Place, program: &Path, release: &Path) -> (Option<i32>, String
 #[test]
 fn update_replaces_the_program_and_refreshes_the_plugins_that_there_are() {
     let place = Place::new();
-    agent(
-        &place,
-        "claude",
-        r#"[{"id": "machine-lock@machine-lock"}]"#,
-        "nothing",
-    );
-    let others = r#"{"installed": [], "available": [{"pluginId": "machine-lock@machine-lock"}]}"#;
-    agent(&place, "codex", others, "nothing");
     let program_file = installed(&place);
     let newer = place.root.join("machine-lock");
     let calls_file = place.root.join("calls");
@@ -230,7 +239,7 @@ fn update_replaces_the_program_and_refreshes_the_plugins_that_there_are() {
     assert!(text.contains(&replaced), "{text}");
     assert_eq!(fs::read(&program_file).unwrap(), fs::read(&newer).unwrap());
     // The new program does it, because it knows better how.
-    assert_eq!(calls(&place), ["new setup claude"]);
+    assert_eq!(calls(&place), ["new setup --installed"]);
 }
 
 #[test]

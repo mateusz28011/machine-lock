@@ -144,12 +144,11 @@ fn descends_from(
 }
 
 /// The nearest ancestor that is more than a shell or a small wrapper: an agent, a terminal, or a tool
-/// such as make. `wrappers` are more small wrappers, by their first words. An error says that the system refused to
-/// tell about a process on the way there.
+/// such as make. `wrappers` are more small wrappers; those with more than one word are left out, because a
+/// process only shows its program, and `node` can be an agent as well. An error says that the system
+/// refused to tell about a process on the way there.
 pub fn find(wrappers: &[String]) -> io::Result<Option<Owner>> {
-    let first = |wrapper: &String| wrapper.split_whitespace().next().map(str::to_owned);
-    let wrappers: Vec<_> = wrappers.iter().filter_map(first).collect();
-    let found = find_from(std::process::id(), &wrappers, system::process)?;
+    let found = find_from(std::process::id(), wrappers, system::process)?;
     Ok(found.map(Owner::from))
 }
 

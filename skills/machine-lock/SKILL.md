@@ -21,8 +21,9 @@ Everything light you run directly. So does a server that stays up, which would k
    time limit that the tool takes.
 2. **Go on with other work.** The call answers by itself when the job has ended. Independent jobs you
    start all at once, and the queue puts them in order.
-3. **Read the answer.** You have a result when it says `passed`, `failed` or `cancelled`. If the call was
-   cut off, or ended with status 75, the job still goes on: get its answer with `machine-lock wait ID`,
+3. **Read the answer.** You have a result when it says `passed`, `failed`, `cancelled` or `gave up`. After
+   `interrupted` nobody knows it, and parts may still run: look at `machine-lock status` first. If the call
+   was cut off, or ended with status 75, the job still goes on: get its answer with `machine-lock wait ID`,
    started like in step 1. The first line of `run` has the ID, and so has `machine-lock status --recent`.
 4. **Before you mend what failed**, read `While it ran`. With a load of twice the cores or more, or with less
    than a few GB of disk, a time limit or a write may have failed and not the code: run the failed test alone,

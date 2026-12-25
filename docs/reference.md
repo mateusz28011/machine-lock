@@ -55,15 +55,16 @@ together with a job object that nobody may leave ends the job as well.
 **A job ends with the session that started it.** The session is the nearest program behind the call that is
 neither a shell nor a wrapper: the agent, the terminal, or a tool such as make. This is a guess from the
 processes, so ask `machine-lock explain run <command>` which one it is. If it names a launcher that ends with
-each call, add it to the list in `rules.wrappers`, which `machine-lock settings` shows. For a single call,
-`MACHINE_LOCK_REQUESTER` names the process. With `--outlive-session` the
-job goes on by itself. A job inside another command ends with that command in any case.
+each call, add the name of that program to the list in `rules.wrappers`, which `machine-lock settings` shows.
+For a single call, `MACHINE_LOCK_REQUESTER` names the process. With `--outlive-session` the job goes on by
+itself. A job inside another command ends with that command in any case.
 
 **Cancel.** `machine-lock cancel 6 7` stops jobs with the processes that they started. They are asked to
 end, and after 10 seconds (`jobs.stop_after`) they are killed. Then the jobs that were started inside of
 them end in the same way, and `cancel` answers when all have ended. If something does not end even so,
 `cancel` names it and ends with status 2. A job of another session that is still there goes on, unless you
-say `cancel --force`: somebody waits for its result. A process that has left the process group of the job
+say `cancel --force`: somebody waits for its result. A shell in the terminal that an agent was started from
+counts as the session of that agent. A process that has left the process group of the job
 lives on; on Windows none can. `cancel` works only for jobs. It says which process runs any other command,
 and leaves it alone.
 

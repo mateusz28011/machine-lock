@@ -178,7 +178,7 @@ pub fn run(args: &[OsString]) -> Result<End, String> {
                  look at machine-lock status --recent before you start it again",
                 show(start_limit)
             );
-            return Ok(no_job(2, "unknown", reason));
+            return Ok(no_job(125, "unknown", reason));
         }
     };
     let mut watch = Watch::new(id, &pool, limit.map(|limit| begun + limit));
@@ -281,8 +281,17 @@ pub fn wait(args: &[OsString]) -> Result<End, String> {
     };
     let id = number(id)?;
     let begun = Instant::now();
-    let pool = open_for_control()?;
-    let (limit, _) = answer_limit(answer_in, &pool)?;
+    let opened = open_for_control().and_then(|pool| {
+        let (limit, _) = answer_limit(answer_in, &pool)?;
+        Ok((pool, limit))
+    });
+    let (pool, limit) = match opened {
+        Err(reason) if json => {
+            print(&json!({ "id": id, "state": "refused", "reason": reason }).to_string());
+            return Ok(End::Exit(2));
+        }
+        opened => opened?,
+    };
     let mut watch = Watch::new(id, &pool, limit.map(|limit| begun + limit));
     watch.json = json;
     watch.until_the_answer()

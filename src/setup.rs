@@ -108,8 +108,14 @@ impl Agent {
     }
 }
 
+/// Those that have the plugin already, for `update`: the new program knows best who can have it.
+const INSTALLED: &str = "--installed";
+
 /// `setup [PROGRAM...]`: gives them the plugin; without a name, all that are here.
 pub fn setup(names: &[String]) -> Result<End, String> {
+    if names == [INSTALLED] {
+        return bring_up_to_date();
+    }
     let programs = AGENTS.map(|agent| agent.program);
     if let Some(name) = names.iter().find(|name| !programs.contains(&name.as_str())) {
         let known = programs.join(", ");
@@ -162,23 +168,29 @@ pub fn update(args: &[OsString]) -> Result<End, String> {
     if !installed.success() {
         return Ok(End::Exit(1));
     }
-    let (mut agents, mut is_well) = (Vec::new(), true);
+    let set_up = Command::new(&program).args(["setup", INSTALLED]).status();
+    let set_up = set_up.map_err(|error| format!("cannot run {}: {error}", program.display()))?;
+    Ok(End::Exit(i32::from(!set_up.success())))
+}
+
+fn bring_up_to_date() -> Result<End, String> {
+    let mut is_well = true;
     for agent in &AGENTS {
-        match agent.has_plugin() {
-            Ok(true) => agents.push(agent.program),
-            Ok(false) => {}
-            Err(problem) => {
+        let set_up = match agent.has_plugin() {
+            Ok(true) => agent.set_up(),
+            Ok(false) => None,
+            Err(problem) => Some(Err(problem)),
+        };
+        match set_up {
+            Some(Ok(text)) => println!("{text}"),
+            Some(Err(problem)) => {
                 say(&problem);
                 is_well = false;
             }
+            None => {}
         }
     }
-    if agents.is_empty() {
-        return Ok(End::Exit(i32::from(!is_well)));
-    }
-    let set_up = Command::new(&program).arg("setup").args(agents).status();
-    let set_up = set_up.map_err(|error| format!("cannot run {}: {error}", program.display()))?;
-    Ok(End::Exit(i32::from(!(is_well && set_up.success()))))
+    Ok(End::Exit(i32::from(!is_well)))
 }
 
 /// Where this program is, and not a link to it.
