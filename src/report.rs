@@ -100,10 +100,13 @@ fn live_line(record: &Record, since_when: u64) -> Line {
 }
 
 fn ended_line(record: &job::Record) -> Line {
-    let ran = Duration::from_millis(answer::ran(record, now()).unwrap_or_default());
+    let mut times = format!("waited {}", answer::roughly(answer::waited(record, now())));
+    if let Some(ran) = answer::ran(record, now()) {
+        times += &format!(" · ran {}", answer::roughly(ran));
+    }
     let ended_at = record.ended_at;
     let ago = ended_at.map(|time| answer::roughly(now().saturating_sub(time)));
-    line(&record.request, &answer::result(record), show(ran), ago)
+    line(&record.request, &answer::result(record), times, ago)
 }
 
 /// `recent` are the jobs that ended last, if somebody wants to see them.

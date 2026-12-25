@@ -62,7 +62,7 @@ pub fn earlier_runs(mut took: Vec<u64>) -> Option<String> {
 }
 
 /// How long it has waited, or did.
-fn waited(record: &Record, now: u64) -> u64 {
+pub fn waited(record: &Record, now: u64) -> u64 {
     let until = record.request.granted_at.or(record.ended_at).unwrap_or(now);
     let waited = until.saturating_sub(record.request.queued_at);
     record.waited_ms.unwrap_or(waited)
