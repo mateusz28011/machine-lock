@@ -13,7 +13,9 @@ fn looking_at_a_new_pool_creates_no_file() {
     let lines: Vec<_> = text.lines().collect();
     assert_eq!(lines[0], format!("pool: {}", place.pool.display()));
     assert!(lines[1].starts_with("in use: cores 0 of "), "{text}");
-    assert_eq!(lines[2..], ["nothing runs", "nothing waits"]);
+    assert!(lines[2].starts_with("machine: "), "{text}");
+    assert!(lines[2].ends_with(" GB of disk free"), "{text}");
+    assert_eq!(lines[3..], ["nothing runs", "nothing waits"]);
     assert_eq!(fs::read_dir(&place.root).unwrap().count(), 0);
 }
 
@@ -37,18 +39,23 @@ fn it_prints_who_runs_who_waits_and_why() {
         let end = format!(" {}{end})", std::process::id());
         assert!(line.ends_with(&end), "{text}");
     };
+    // One about the machine comes in between, and it is always another one.
+    let lines: Vec<_> = lines
+        .iter()
+        .filter(|line| !line.starts_with("machine: "))
+        .collect();
     assert_eq!(lines.len(), 10, "{text}");
     assert!(lines[1].contains("cores 1 of "), "{text}");
     assert!(lines[1].ends_with("slots 2 of 2"), "{text}");
-    assert_eq!(lines[2], "running:");
+    assert_eq!(*lines[2], "running:");
     expect(lines[3], "  1  cores=1,slots=1  ", "");
     expect(lines[4], "  2  slots=1          ", "");
-    assert_eq!(lines[5], "waiting, first to last:");
+    assert_eq!(*lines[5], "waiting, first to last:");
     let line = without_times(lines[6]);
     let start = "  3  exclusive        0s  nightly...: ";
     expect(&line, start, ", priority 2");
     let why = "     0 ahead · needs the machine alone · in the way: 1, 2";
-    assert_eq!(lines[7], why);
+    assert_eq!(*lines[7], why);
     expect(lines[8], "  4  slots=1          ", "");
 
     let json: Value = serde_json::from_str(&place.ask(&["status", "--json"])).unwrap();

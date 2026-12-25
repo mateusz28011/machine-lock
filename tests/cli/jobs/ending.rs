@@ -29,6 +29,49 @@ fn cancel_ends_every_process_of_a_job_and_frees_its_place() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_job_of_another_session_is_cancelled_only_with_force() {
+    let place = Place::for_jobs();
+    let mut command = place.run(&[], "hold", "job");
+    // The first process lives as long as the machine, and is nobody's session here.
+    command.env("MACHINE_LOCK_REQUESTER", "1");
+    let mut watcher = Watcher::new(command);
+    place.wait_for("job", "started");
+    let refusal = place.refused(&["cancel", "1"], 2);
+    assert!(
+        refusal.contains("job 1 goes on: it belongs to another session, "),
+        "{refusal}"
+    );
+    assert!(
+        refusal.contains("machine-lock cancel --force 1"),
+        "{refusal}"
+    );
+    let status = place.answer(&["status"]).text;
+    assert!(status.contains("  1  slots=1  "), "{status}");
+    place
+        .answer(&["cancel", "--force", "1"])
+        .expect(0, "job 1 cancelled · by `machine-lock cancel` · after ");
+    watcher.finish().expect(130, "cancelled");
+}
+
+#[test]
+fn a_job_that_prints_nothing_for_long_is_shown_as_silent() {
+    let place = Place::for_jobs();
+    let mut job = place.hold_job(&[], "job");
+    let line = || place.answer(&["status"]).text;
+    assert!(!line().contains("silent"), "{}", line());
+    let log = File::options()
+        .append(true)
+        .open(place.pool.join("jobs/1/log"))
+        .unwrap();
+    log.set_modified(SystemTime::now() - Duration::from_secs(25 * 60))
+        .unwrap();
+    assert!(line().contains(", silent for 25m)"), "{}", line());
+    place.release("job");
+    job.finish().expect(0, "passed");
+}
+
 #[test]
 fn cancel_takes_a_waiting_job_out_of_the_queue() {
     let place = Place::for_jobs();

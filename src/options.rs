@@ -40,18 +40,76 @@ impl TryFrom<Value> for Amount {
     }
 }
 
+/// With 0 of these the whole queue is paused.
+pub const SLOTS: &str = "slots";
+/// The resources that say how much a command loads the machine. All others are things that few can use
+/// at a time, such as a port or a device, and who only holds one of those disturbs no measurement.
+const LOAD: [&str; 4] = [SLOTS, "cores", "memory", "gpu"];
+/// Who asks for all of these asks for the machine alone.
+const WHOLE: [&str; 3] = [SLOTS, "cores", "memory"];
 /// The word for a need without any resource.
 const NOTHING: &str = "none";
+const EXCLUSIVE: &str = "exclusive";
+
+pub fn is_load(resource: &str) -> bool {
+    LOAD.contains(&resource)
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Need {
-    /// Alone in the pool. Not the same as all of every resource: one may be added later.
+    /// The machine alone, and nothing else. With something else it is a `Use` with all of `WHOLE`,
+    /// which other versions of this program can read too.
     Exclusive,
     Use(BTreeMap<String, Amount>),
 }
 
 impl Need {
+    fn amounts(&self) -> impl Iterator<Item = (&String, &Amount)> {
+        let amounts = match self {
+            Need::Exclusive => None,
+            Need::Use(amounts) => Some(amounts),
+        };
+        amounts.into_iter().flatten()
+    }
+
+    /// Whether no other command that loads the machine may run beside it.
+    pub fn is_exclusive(&self) -> bool {
+        match self {
+            Need::Exclusive => true,
+            Need::Use(amounts) => {
+                let has_all = |name: &&str| amounts.get(*name) == Some(&Amount::All);
+                WHOLE.iter().all(has_all)
+            }
+        }
+    }
+
+    /// What it asks for by name, besides the machine alone if it wants that.
+    pub fn parts(&self) -> impl Iterator<Item = (&String, &Amount)> {
+        let is_exclusive = self.is_exclusive();
+        self.amounts()
+            .filter(move |(name, _)| !(is_exclusive && is_load(name)))
+    }
+
+    pub fn is_load(&self) -> bool {
+        self.is_exclusive() || self.amounts().any(|(name, _)| is_load(name))
+    }
+
+    /// Whether who has this may start a command that needs `inner`.
+    pub fn covers(&self, inner: &Need) -> bool {
+        let is_exclusive = self.is_exclusive();
+        let has = |(wanted_name, wanted): (&String, &Amount)| {
+            let own = self.amounts().find(|(name, _)| *name == wanted_name);
+            match (own.map(|(_, amount)| amount), wanted) {
+                _ if is_exclusive && is_load(wanted_name) => true,
+                (Some(Amount::All), _) => true,
+                (Some(Amount::Units(has)), Amount::Units(wanted)) => has >= wanted,
+                _ => false,
+            }
+        };
+        (is_exclusive || !inner.is_exclusive()) && inner.parts().all(has)
+    }
+
     /// Takes no room, so it never waits and nobody waits for it.
     pub fn is_nothing(&self) -> bool {
         matches!(self, Need::Use(amounts) if amounts.is_empty())
@@ -60,20 +118,34 @@ impl Need {
 
 impl fmt::Display for Need {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let amounts = match self {
-            Need::Exclusive => return f.write_str("exclusive"),
-            Need::Use(amounts) if amounts.is_empty() => return f.write_str(NOTHING),
-            Need::Use(amounts) => amounts,
-        };
-        for (index, (name, amount)) in amounts.iter().enumerate() {
-            let comma = if index > 0 { "," } else { "" };
+        if self.is_nothing() {
+            return f.write_str(NOTHING);
+        }
+        let mut comma = "";
+        if self.is_exclusive() {
+            f.write_str(EXCLUSIVE)?;
+            comma = ",";
+        }
+        for (name, amount) in self.parts() {
             match amount {
                 Amount::Units(units) => write!(f, "{comma}{name}={units}")?,
                 Amount::All => write!(f, "{comma}{name}=all")?,
             }
+            comma = ",";
         }
         Ok(())
     }
+}
+
+/// The machine alone, and these things besides.
+fn exclusive_with(mut amounts: BTreeMap<String, Amount>) -> Result<Need, String> {
+    if let Some(name) = amounts.keys().find(|name| is_load(name)) {
+        return Err(format!(
+            "{EXCLUSIVE} means all of {name} already; leave that out"
+        ));
+    }
+    amounts.extend(WHOLE.map(|name| (name.to_owned(), Amount::All)));
+    Ok(Need::Use(amounts))
 }
 
 pub fn is_resource_name(name: &str) -> bool {
@@ -110,10 +182,11 @@ fn parse_amounts(text: &str) -> Result<BTreeMap<String, Amount>, String> {
     Ok(amounts)
 }
 
-/// `exclusive`, or amounts as after `--use`.
+/// `exclusive`, amounts as after `--use`, or both with a comma between them.
 pub fn parse_need(text: &str) -> Result<Need, String> {
-    match text {
-        "exclusive" => Ok(Need::Exclusive),
+    match text.split_once(',') {
+        _ if text == EXCLUSIVE => Ok(Need::Exclusive),
+        Some((EXCLUSIVE, rest)) => exclusive_with(parse_amounts(rest)?),
         _ => parse_amounts(text).map(Need::Use),
     }
 }
@@ -249,17 +322,18 @@ impl Options {
                     "--use {NOTHING} asks for nothing; leave out the others"
                 ));
             }
+            (Some(Need::Exclusive), Need::Use(more)) => {
+                self.need = Some(exclusive_with(more)?);
+            }
+            (Some(Need::Use(all)), Need::Exclusive) => {
+                self.need = Some(exclusive_with(std::mem::take(all))?);
+            }
             (Some(Need::Use(all)), Need::Use(more)) => {
                 for (name, amount) in more {
                     if all.insert(name.clone(), amount).is_some() {
                         return Err(format!("{name} is asked for twice"));
                     }
                 }
-            }
-            _ => {
-                return Err(
-                    "--exclusive already has everything; leave out --use and --all".to_owned(),
-                );
             }
         }
         Ok(())
@@ -313,6 +387,8 @@ mod tests {
     fn requests_are_read_and_shown() {
         for (text, shown) in [
             ("--exclusive", "exclusive"),
+            ("--exclusive --use tape", "exclusive,tape=1"),
+            ("--all tape --exclusive", "exclusive,tape=all"),
             ("--use gpu", "gpu=1"),
             ("--use=gpu", "gpu=1"),
             ("--use cores=6,memory=8", "cores=6,memory=8"),
@@ -373,8 +449,14 @@ mod tests {
             ("--use cores=1,cores=2", "cores is asked for twice"),
             ("--use cores=1 --all cores", "cores is asked for twice"),
             ("--use a/b", "'a/b' is no request"),
-            ("--exclusive --use cores=1", "--exclusive already has"),
-            ("--all gpu --exclusive", "--exclusive already has"),
+            (
+                "--exclusive --use cores=1",
+                "exclusive means all of cores already",
+            ),
+            (
+                "--all gpu --exclusive",
+                "exclusive means all of gpu already",
+            ),
             ("--use none --use cores=1", "--use none asks for nothing"),
             ("--exclusive --use none", "--use none asks for nothing"),
             ("--use none,cores=1", "'none' is no request"),
@@ -389,6 +471,31 @@ mod tests {
         ] {
             let error = Options::parse(text).unwrap_err();
             assert!(error.contains(reason), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn what_an_outer_command_has_is_enough_or_not() {
+        for (outer, inner, enough) in [
+            ("exclusive", "exclusive", true),
+            ("exclusive", "cores=64,gpu=all", true),
+            ("exclusive", "cores=1,tape=1", false),
+            ("exclusive,tape=2", "exclusive", true),
+            ("exclusive,tape=2", "exclusive,tape=1", true),
+            ("exclusive,tape=2", "gpu=1,tape=3", false),
+            ("exclusive", "exclusive,tape=1", false),
+            ("cores=all", "exclusive", false),
+            ("cores=8,memory=16", "cores=8", true),
+            ("cores=8", "none", true),
+            ("cores=8,memory=16", "cores=2,memory=16", true),
+            ("cores=8", "cores=9", false),
+            ("cores=8", "cores=2,gpu=1", false),
+            ("gpu=all", "gpu=3", true),
+            ("gpu=all", "gpu=all", true),
+            ("gpu=4", "gpu=all", false),
+        ] {
+            let [has, wants] = [outer, inner].map(|text| parse_need(text).unwrap());
+            assert_eq!(has.covers(&wants), enough, "{inner} in {outer}");
         }
     }
 }

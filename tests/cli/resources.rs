@@ -58,37 +58,43 @@ fn any_capacity_and_any_share_of_it() {
 
 #[test]
 fn an_exclusive_command_waits_for_the_others_and_later_ones_wait_behind_it() {
-    let place = Place::with("slots 2");
+    let place = Place::with("slots 2\nbackfill false\nresources.port 2");
+    let device = place.hold(&["--use", "port"], "device");
     let a = place.hold(&[], "a");
     let (e, report) = place.queue_up(&["--exclusive"], "hold", "e");
     assert!(
-        report.contains("needs the machine alone · in the way: 1"),
+        report.contains("needs the machine alone · in the way: 2\n"),
         "{report}"
     );
     // There is room for a second one, but the exclusive command came first.
     let (mut s, report) = place.queue_up(&[], "go", "s");
     assert!(
-        report.contains("1 ahead · others come first · in the way: 2"),
+        report.contains("1 ahead · others come first · in the way: 3"),
         "{report}"
     );
     place.assert_waits("s");
     place.let_go("a", a);
     place.wait_for("e", "started");
     place.assert_waits("s");
-    // A resource that did not exist when it started does not slip past it either.
-    place.set("resources.tape", "1");
-    let (mut t, report) = place.queue_up(&["--use", "tape"], "go", "t");
-    assert!(
-        report.contains("a command runs alone on the machine"),
-        "{report}"
-    );
-    place.assert_waits("t");
+    // Who only holds a thing of its own, as the first one does, is no load.
+    place.start(&["--use", "port"], "go", "beside").succeed();
+    let options = ["--exclusive", "--use", "port=2"];
+    let (mut both, report) = place.queue_up(&options, "go", "both");
+    let why = "a command runs alone on the machine";
+    assert!(report.contains(why), "{report}");
     place.let_go("e", e);
     s.succeed();
-    t.succeed();
+    place.assert_waits("both");
+    let status = place.ask(&["status"]);
+    let why = "needs port=2, 1 of 2 free · in the way: 1";
+    assert!(
+        status.contains(why) && status.contains("exclusive,port=2"),
+        "{status}"
+    );
+    place.let_go("device", device);
+    both.succeed();
     place.assert_order("a", "e");
     place.assert_order("e", "s");
-    place.assert_order("e", "t");
 }
 
 #[test]

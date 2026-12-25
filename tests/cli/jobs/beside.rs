@@ -23,7 +23,7 @@ fn live(place: &Place) -> (usize, usize) {
 
 #[test]
 fn jobs_and_wrapped_commands_wait_for_each_other_in_one_queue() {
-    let place = Place::with("resources.cores 8\nslots 9");
+    let place = Place::with("resources.cores 8\nslots 9\nbackfill false");
     let first = place.hold(&["--use", "cores=5"], "first");
     let mut job = place.queue_job(&["--use", "cores=4"], "hold", "job");
     let why = "0 ahead · needs cores=4, 3 of 8 free · in the way: 1";

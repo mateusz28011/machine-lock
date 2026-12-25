@@ -6,7 +6,7 @@ allow, whichever project, terminal or script started them.
 
     machine-lock run cargo test                     # beside others, as many as there are slots
     machine-lock run --use cores=6 ./gradlew test   # beside others, as long as 6 cores are free
-    machine-lock run --exclusive cargo bench        # alone on the machine
+    machine-lock run --exclusive cargo bench        # with no other load on the machine
     machine-lock status                             # what runs, what waits, and why
 
 - **Nobody polls.** The call answers when the job has ended, with a few lines instead of the whole output.
@@ -68,14 +68,16 @@ can: it answers when the job has ended. If the call is cut off or ends with stat
     thread 'parses_a_time' panicked at src/lib.rs:41:5:
     assertion `left == right` failed
     test result: FAILED. 2 passed; 1 failed
+    While it ran: load 9 on 12 cores · 212 GB of disk free
     Log: machine-lock log 2
 
 The first line comes at once, the rest when the command has ended. For a command that failed you get the
-end of its output, and before that the first lines that name an error. For one that passed, only the last
-line. If there is no room yet, the job waits, says why, and starts by itself:
+end of its output, before that the first lines that name an error, and what the machine was like: a test
+that ran out of time or of disk is not broken. For a command that passed, only the last line. If there is
+no room yet, the job waits, says why, and starts by itself:
 
     $ machine-lock run --use cores=6 npx vitest run
-    job 6 waiting · 1 ahead · needs cores=6, 4 of 12 free · in the way: 3, 4 · if this call is cut off: machine-lock wait 6
+    job 6 waiting · 1 ahead · needs cores=6, 4 of 12 free · in the way: 3 (4m), 4 (1m) · starts by itself · if this call is cut off: machine-lock wait 6
     job 6 running
     job 6 passed · waited 3m 18s · ran 41s
     Log: machine-lock log 6
@@ -84,7 +86,7 @@ From there on:
 
     machine-lock wait 6               # the same answer again, or the first one after a cut-off call
     machine-lock log 6 --tail 100     # more of the output, or all of it without --tail
-    machine-lock cancel 6             # stop the job
+    machine-lock cancel 6             # stop the job; one of another session only with --force
     machine-lock status --recent      # find a job whose number is lost
 
 A job ends with the session that started it, so that nothing runs on for nobody. `machine-lock explain
@@ -126,11 +128,12 @@ These are budgets: `machine-lock` adds them up, and does not measure or limit wh
     machine-lock set slots 20                     # how many ordinary commands run at once
     machine-lock set resources.licenses 500       # a resource of your own: any name, any whole number
     machine-lock set queue.order fair             # first the project with the fewest commands running
-    machine-lock set queue.backfill true          # small commands may pass one that does not fit yet
+    machine-lock set queue.max_passed 20          # how many may pass a command that does not fit yet
     machine-lock set slots 0                      # pause: what runs goes on, what waits keeps its place
 
 A setting holds for everybody, at once. Without any, there is one slot per six cores, and commands start
-in the order in which they came. Each command finds its share of the cores in `MACHINE_LOCK_JOBS`,
+in the order in which they came, except that up to five that fit may pass one that does not fit yet. While
+a command runs, the machine does not fall asleep. Each command finds its share of the cores in `MACHINE_LOCK_JOBS`,
 `CARGO_BUILD_JOBS` and `CMAKE_BUILD_PARALLEL_LEVEL`, so that builds side by side do not start twelve jobs
 each. [All settings](docs/reference.md#settings)
 

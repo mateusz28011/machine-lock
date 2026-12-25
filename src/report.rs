@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::conditions::Conditions;
 use crate::duration::{show, show_limit};
 use crate::job::answer;
 use crate::job::record::{self as job, Jobs};
@@ -18,6 +19,8 @@ use crate::system;
 const LONGEST_COMMAND: usize = 200;
 const LONGEST_WORD: usize = 100;
 const LONGEST_PATH: usize = 400;
+/// What has run or been silent for less than this, in milliseconds, is nothing to speak of.
+const LONG: u64 = 60_000;
 
 /// Records are printed on one line, and other users may have written them.
 fn one_line(text: &str, longest: usize) -> String {
@@ -29,16 +32,33 @@ fn one_line(text: &str, longest: usize) -> String {
     line
 }
 
-/// `1 ahead · needs slots=1, 0 of 2 free · in the way: 11, 12`
-pub fn why(waiting: &Waiting) -> String {
+/// `silent for 25m`, for a job of this user that prints nothing. It may hang.
+fn silence(jobs: &Jobs, id: u64) -> Option<String> {
+    let silent = jobs.silent_for(id).filter(|time| *time >= LONG)?;
+    Some(format!("silent for {}", answer::roughly(silent)))
+}
+
+/// `1 ahead · needs slots=1, 0 of 2 free · in the way: 11 (40m, silent for 25m), 12`
+pub fn why(waiting: &Waiting, jobs: &Jobs) -> String {
     let mut text = format!("{} ahead · {}", waiting.ahead, waiting.blocked_on);
-    let ids = &waiting.blocked_by;
-    if !ids.is_empty() {
-        let shown: Vec<_> = ids.iter().take(5).map(u64::to_string).collect();
-        text += &format!(" · in the way: {}", shown.join(", "));
-        if ids.len() > shown.len() {
-            text += &format!(" and {} more", ids.len() - shown.len());
+    let blockers = &waiting.blocked_by;
+    let shown = blockers.iter().take(5).map(|blocker| {
+        let id = blocker.id;
+        let ran = blocker.since.map(|since| now().saturating_sub(since));
+        match ran.filter(|ran| *ran >= LONG).map(answer::roughly) {
+            None => id.to_string(),
+            Some(ran) => match silence(jobs, id) {
+                Some(silent) => format!("{id} ({ran}, {silent})"),
+                None => format!("{id} ({ran})"),
+            },
         }
+    });
+    let shown: Vec<_> = shown.collect();
+    if !shown.is_empty() {
+        text += &format!(" · in the way: {}", shown.join(", "));
+    }
+    if blockers.len() > shown.len() {
+        text += &format!(" and {} more", blockers.len() - shown.len());
     }
     text
 }
@@ -73,7 +93,8 @@ fn who(record: &Record) -> String {
 /// three are aligned.
 type Line = [String; 4];
 
-fn line(record: &Record, what: &str, time: String, ago: Option<String>) -> Line {
+/// `more` is what else there is to say about it.
+fn line(record: &Record, what: &str, time: String, more: Option<String>) -> Line {
     let label = record.label.as_ref();
     let label = label
         .map(|label| shortened(label) + ": ")
@@ -85,18 +106,18 @@ fn line(record: &Record, what: &str, time: String, ago: Option<String>) -> Line 
     if record.priority != 0 {
         rest += &format!(", priority {}", record.priority);
     }
-    if let Some(ago) = ago {
-        rest += &format!(", {ago} ago");
+    if let Some(more) = more {
+        rest += &format!(", {more}");
     }
     let what = one_line(what, LONGEST_COMMAND);
     [record.id.to_string(), what, time, rest + ")"]
 }
 
 /// A command that waits or runs, and the time since it does.
-fn live_line(record: &Record, since_when: u64) -> Line {
+fn live_line(record: &Record, since_when: u64, more: Option<String>) -> Line {
     let need = record.need.to_string();
     let what = record.without_place.as_deref().unwrap_or(&need);
-    line(record, what, since(since_when), None)
+    line(record, what, since(since_when), more)
 }
 
 fn ended_line(record: &job::Record) -> Line {
@@ -105,19 +126,25 @@ fn ended_line(record: &job::Record) -> Line {
         times += &format!(" · ran {}", answer::roughly(ran));
     }
     let ended_at = record.ended_at;
-    let ago = ended_at.map(|time| answer::roughly(now().saturating_sub(time)));
+    let ago = ended_at.map(|time| answer::roughly(now().saturating_sub(time)) + " ago");
     line(&record.request, &answer::result(record), times, ago)
 }
 
 /// `recent` are the jobs that ended last, if somebody wants to see them.
-pub fn status(pool: &Pool, snapshot: &Snapshot, recent: Option<&[job::Record]>) -> String {
+pub fn status(
+    pool: &Pool,
+    snapshot: &Snapshot,
+    recent: Option<&[job::Record]>,
+    jobs: &Jobs,
+    machine: &Conditions,
+) -> String {
     let in_use = schedule::in_use(&snapshot.running, &pool.settings.policy);
     let in_use: Vec<_> = in_use
         .iter()
         .map(|(name, (used, capacity))| format!("{name} {used} of {capacity}"))
         .collect();
     let mut text = format!(
-        "pool: {}\nin use: {}\n",
+        "pool: {}\nin use: {}\nmachine: {machine}\n",
         pool.directory().display(),
         in_use.join(" · ")
     );
@@ -145,11 +172,12 @@ pub fn status(pool: &Pool, snapshot: &Snapshot, recent: Option<&[job::Record]>) 
             )
         });
         let note = note.or(left.map(|_| format!("it still runs{what_it_keeps}")));
-        (live_line(record, since), note)
+        let silent = silence(jobs, record.id).filter(|_| record.job);
+        (live_line(record, since, silent), note)
     });
     let waiting = snapshot.waiting.iter().map(|(record, waiting)| {
-        let line = live_line(record, record.queued_at);
-        (line, Some(why(waiting)))
+        let line = live_line(record, record.queued_at, None);
+        (line, Some(why(waiting, jobs)))
     });
     let (running, waiting): (Vec<_>, Vec<_>) = (running.collect(), waiting.collect());
     let ended = recent.unwrap_or_default().iter();
@@ -197,6 +225,7 @@ pub fn status_json(
     snapshot: &Snapshot,
     recent: Option<&[job::Record]>,
     jobs: &Jobs,
+    machine: &Conditions,
 ) -> Value {
     let in_use = schedule::in_use(&snapshot.running, &pool.settings.policy);
     let resources: serde_json::Map<_, _> = in_use
@@ -213,14 +242,21 @@ pub fn status_json(
             let mut value = json!(record);
             value["ahead"] = json!(waiting.ahead);
             value["blocked_on"] = json!(waiting.blocked_on);
-            value["blocked_by"] = json!(waiting.blocked_by);
+            let ids = waiting.blocked_by.iter().map(|blocker| json!(blocker.id));
+            value["blocked_by"] = ids.collect();
             value
         })
         .collect();
+    let running = snapshot.running.iter().map(|record| {
+        let mut value = json!(record);
+        value["silent_ms"] = json!(jobs.silent_for(record.id).filter(|_| record.job));
+        value
+    });
     let mut status = json!({
         "pool": pool.directory().to_string_lossy(),
         "resources": resources,
-        "running": snapshot.running,
+        "machine": machine,
+        "running": running.collect::<Vec<_>>(),
         "waiting": waiting,
         "problem": snapshot.problem,
     });
@@ -290,16 +326,24 @@ pub fn explain(pool: &Pool, request: &Request, is_inside: bool, now: &str) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::schedule::Blocker;
 
     #[test]
     fn what_is_in_the_way_stays_short() {
         let waiting = Waiting {
             ahead: 1,
             blocked_on: "needs the machine alone".to_owned(),
-            blocked_by: (1..=7).collect(),
+            blocked_by: (1..=7)
+                .map(|id| Blocker {
+                    id,
+                    since: (id < 4).then(|| now() - id * 40_000),
+                })
+                .collect(),
         };
-        let expected = "1 ahead · needs the machine alone · in the way: 1, 2, 3, 4, 5 and 2 more";
-        assert_eq!(why(&waiting), expected);
+        let jobs = Jobs::of_directory(std::path::Path::new("nowhere"));
+        let expected = "1 ahead · needs the machine alone · in the way: 1, 2 (1m), 3 (2m), 4, 5 and 2 \
+                        more";
+        assert_eq!(why(&waiting, &jobs), expected);
     }
 
     #[test]

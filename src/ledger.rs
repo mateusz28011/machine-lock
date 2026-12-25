@@ -101,7 +101,16 @@ impl Ledger {
 
     fn cannot(&self, what: &str) -> impl Fn(io::Error) -> String + use<> {
         let text = format!("cannot {what} the pool {}", self.directory.display());
-        move |error| format!("{text}: {error}")
+        move |error| {
+            // An agent's sandbox often allows only the project.
+            let hint = match error.kind() {
+                ErrorKind::PermissionDenied => {
+                    "; if this is a sandbox, it has to allow writing there"
+                }
+                _ => "",
+            };
+            format!("{text}: {error}{hint}")
+        }
     }
 
     pub fn exists(&self) -> bool {
