@@ -14,6 +14,7 @@ mod queue;
 mod resources;
 mod rules;
 mod settings;
+mod setup;
 #[cfg(unix)]
 mod signals;
 mod status;

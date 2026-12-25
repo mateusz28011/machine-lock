@@ -1,0 +1,64 @@
+# Installs machine-lock on Windows, or updates it: the same call does both.
+#
+#   powershell -c "irm https://github.com/mateusz28011/machine-lock/releases/latest/download/install.ps1 | iex"
+#
+# MACHINE_LOCK_BIN      the folder for the program; otherwise where it is already, or
+#                       %LOCALAPPDATA%\Programs\machine-lock, which is then added to your Path
+# MACHINE_LOCK_RELEASE  another place to take the packages from, an address or a folder
+& {
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'   # the bar makes a download many times slower
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072   # TLS 1.2
+
+    $from = $env:MACHINE_LOCK_RELEASE
+    if (-not $from) { $from = 'https://github.com/mateusz28011/machine-lock/releases/latest/download' }
+    $package = 'machine-lock-x86_64-pc-windows-msvc'
+    $folder = $env:MACHINE_LOCK_BIN
+    if (-not $folder) {
+        $present = Get-Command machine-lock.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($present) { $folder = Split-Path $present.Source } else { $folder = Join-Path $env:LOCALAPPDATA 'Programs\machine-lock' }
+    }
+    $program = Join-Path $folder 'machine-lock.exe'
+    $work = Join-Path ([IO.Path]::GetTempPath()) "machine-lock-$([Guid]::NewGuid())"
+    New-Item -ItemType Directory -Force $folder, $work | Out-Null
+    try {
+        foreach ($name in "$package.zip", 'SHA256SUMS') {
+            $to = Join-Path $work $name
+            if (Test-Path -LiteralPath $from) { Copy-Item (Join-Path $from $name) $to }
+            else { Invoke-WebRequest -UseBasicParsing "$from/$name" -OutFile $to }
+        }
+        $sum = (Get-FileHash -Algorithm SHA256 (Join-Path $work "$package.zip")).Hash
+        $said = Get-Content (Join-Path $work 'SHA256SUMS') | Where-Object { $_ -match "[ *]$([Regex]::Escape($package)).zip$" }
+        if (-not $said -or ($said -split ' ')[0] -ne $sum) { throw 'the package is not what the release says it is; nothing was installed' }
+        Expand-Archive (Join-Path $work "$package.zip") $work
+
+        $new = & (Join-Path $work "$package\machine-lock.exe") --version
+        $old = if (Test-Path -LiteralPath $program) { & $program --version }
+        if ($new -eq $old) { "$new is the newest, in $folder" }
+        else {
+            # A program that runs can be renamed, but not replaced. Those that have ended go now.
+            Remove-Item (Join-Path $folder 'machine-lock.old-*.exe') -ErrorAction SilentlyContinue
+            if ($old) { Move-Item -LiteralPath $program (Join-Path $folder "machine-lock.old-$([Guid]::NewGuid()).exe") }
+            Copy-Item (Join-Path $work "$package\machine-lock.exe") $program
+            if ($old) { "$new replaces $($old -replace '^machine-lock ', ''), in $folder" } else { "$new is in $folder" }
+        }
+    }
+    finally { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }
+
+    if (($env:Path -split ';') -notcontains $folder) {
+        if ($env:MACHINE_LOCK_BIN) { "Add $folder to your Path" }
+        else {
+            # Read and written as it is, because other entries can have variables in them.
+            $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+            $path = $key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+            if (($path -split ';') -notcontains $folder) {
+                $key.SetValue('Path', (@($path.TrimEnd(';'), $folder) | Where-Object { $_ }) -join ';', 'ExpandString')
+                # This tells the programs that run that something has changed.
+                [Environment]::SetEnvironmentVariable('MACHINE_LOCK_INSTALLED', $null, 'User')
+            }
+            $env:Path += ";$folder"
+            "$folder is on your Path now; terminals and agents that run already have to be started again to see it"
+        }
+    }
+    if (-not $old) { 'Then call `machine-lock setup`: it teaches Claude Code, Codex and Antigravity to use it.' }
+}

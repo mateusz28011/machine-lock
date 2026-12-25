@@ -56,6 +56,38 @@ jobs:
           fi
           rm -r "$name"
           ls -l
+      # As anybody would, over the last release.
+      - name: Install it on macOS or Linux
+        if: runner.os != 'Windows' && matrix.target != 'x86_64-apple-darwin'
+        run: |
+          export MACHINE_LOCK_BIN="$RUNNER_TEMP/bin" MACHINE_LOCK_RELEASE=
+          sh install.sh
+          mkdir "$RUNNER_TEMP/release"
+          cp dist/* "$RUNNER_TEMP/release"
+          (cd "$RUNNER_TEMP/release" && shasum -a 256 machine-lock-* > SHA256SUMS)
+          MACHINE_LOCK_RELEASE="$RUNNER_TEMP/release" sh install.sh
+          cmp "$MACHINE_LOCK_BIN/machine-lock" "target/$TARGET/release/machine-lock"
+      - name: Install it on Windows
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          $program = Join-Path $env:LOCALAPPDATA 'Programs\machine-lock\machine-lock.exe'
+          if ([Environment]::GetEnvironmentVariable('Path', 'User') -notlike '*Programs\machine-lock*') { throw 'it is not in the Path' }
+          # The old one runs meanwhile, as it does on a machine that is in use.
+          $running = Start-Process $program 'ping -n 60 127.0.0.1' -PassThru
+          $release = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'release')
+          Copy-Item dist\* $release
+          $package = Get-ChildItem "$release\*.zip"
+          "$((Get-FileHash $package).Hash.ToLower())  $($package.Name)" | Out-File -Encoding ascii "$release\SHA256SUMS"
+          $env:MACHINE_LOCK_RELEASE = "$release"
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          $built = "target\$env:TARGET\release\machine-lock.exe"
+          $same = (Get-FileHash $program).Hash -eq (Get-FileHash $built).Hash
+          if ((& $program --version) -ne (& $built --version)) { throw 'it is still the old one' }
+          if (-not $same -and -not $running.HasExited) { 'the versions are the same, so the old one stays' }
+          Stop-Process $running -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
@@ -70,6 +102,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -80,4 +115,4 @@ jobs:
         run: |
           cd dist
           sha256sum machine-lock-* > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes machine-lock-* SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes machine-lock-* SHA256SUMS ../install.sh ../install.ps1

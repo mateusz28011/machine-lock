@@ -17,16 +17,23 @@ allow, whichever project, terminal or script started them.
 
 ## Install
 
-Take the program for your system from the
-[latest release](https://github.com/mateusz28011/machine-lock/releases/latest) and put it into a folder
-of your `PATH`. On a Mac with Apple silicon, for example:
+On macOS and Linux:
 
-    curl -fsSL https://github.com/mateusz28011/machine-lock/releases/latest/download/machine-lock-aarch64-apple-darwin.tar.gz | tar -xz
-    sudo install machine-lock-aarch64-apple-darwin/machine-lock /usr/local/bin
+    curl -fsSL https://github.com/mateusz28011/machine-lock/releases/latest/download/install.sh | sh
 
-Or build it, with Rust 1.89 or newer:
+On Windows:
 
-    cargo install --locked --git https://github.com/mateusz28011/machine-lock
+    powershell -c "irm https://github.com/mateusz28011/machine-lock/releases/latest/download/install.ps1 | iex"
+
+Then once, for the agents:
+
+    machine-lock setup
+
+It gives Claude Code, Codex and Antigravity, whichever you have, a plugin that teaches them to use the queue.
+`machine-lock update` gets the newest version of the program and of these plugins.
+
+The installer needs no rights of an administrator, and compares the checksum. To choose the folder, or to
+build it yourself, see [the reference](docs/reference.md#install-update-and-remove).
 
 ## Tell your agents
 

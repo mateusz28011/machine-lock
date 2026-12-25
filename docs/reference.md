@@ -2,6 +2,28 @@
 
 What [README.md](../README.md) leaves out.
 
+## Install, update and remove
+
+**The program.** The installer puts one file where `machine-lock` is already, or into `~/.local/bin`; on
+Windows into `%LOCALAPPDATA%\Programs\machine-lock`, which it adds to your `Path`. `MACHINE_LOCK_BIN` names
+another folder. If the new version does not come from GitHub, `MACHINE_LOCK_RELEASE` is the address or the
+folder that has the packages and their `SHA256SUMS`:
+
+    curl -fsSL https://github.com/mateusz28011/machine-lock/releases/latest/download/install.sh | MACHINE_LOCK_BIN=/opt/tools sh
+
+With Rust 1.89 or newer you can build it: `cargo install --locked --git https://github.com/mateusz28011/machine-lock`.
+
+**The plugin.** `machine-lock setup` calls the plugin commands of `claude`, `codex` and `agy`, whichever are in
+the `PATH`; `machine-lock setup codex` only those of one. It can be called again at any time. A session that
+runs already does not have the plugin yet. Codex asks once, at its next start, whether you trust the hook.
+
+**Update.** `machine-lock update` runs the installer for the folder that the program is in, and `setup` for
+those agents that have the plugin. What runs or waits goes on undisturbed.
+
+**Remove.** Delete the program and the folder of the pool, which `machine-lock settings` names, and call
+`claude plugin uninstall machine-lock`, `codex plugin remove machine-lock@machine-lock` or
+`agy plugin uninstall machine-lock`.
+
 ## Jobs
 
 `machine-lock run` starts the command as a job: apart from its caller, without a terminal and without
