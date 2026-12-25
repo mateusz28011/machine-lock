@@ -1,12 +1,10 @@
 //! Unix: signals, and a tool that is killed.
 
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::thread::sleep;
-use std::time::Duration;
 
-use crate::support::{Job, Place, age};
+use crate::support::{Job, Place};
 
-fn send(pid: u32, signal: i32) {
+pub fn send(pid: u32, signal: i32) {
     assert_eq!(unsafe { libc::kill(pid as i32, signal) }, 0);
 }
 
@@ -16,31 +14,30 @@ fn ends_by(job: &mut Job, signal: i32) {
 }
 
 #[test]
-fn when_the_tool_is_killed_its_command_keeps_the_lock_until_it_ends() {
-    for options in [&[][..], &["--shared"]] {
-        let place = Place::new();
-        let mut first = place.hold(options, "first");
-        send(first.child.id(), libc::SIGKILL);
-        first.child.wait().unwrap();
-        let (mut next, busy) = place.queue_up(&[], "go", "next");
-        assert!(busy.contains("no longer running"), "{busy}");
-        place.wait_for_an_attempt(&place.tickets()[0]);
-        assert!(!place.has("next", "started"));
-        place.release("first");
-        next.succeed();
-        place.assert_order("first", "next");
-    }
+fn when_the_tool_is_killed_its_command_keeps_the_place_until_it_ends() {
+    let place = Place::with("slots 1");
+    let mut first = place.hold(&[], "first");
+    send(first.child.id(), libc::SIGKILL);
+    first.child.wait().unwrap();
+    let (mut next, _) = place.queue_up(&[], "go", "next");
+    let status = place.ask(&["status"]);
+    assert!(status.contains("its machine-lock is gone"), "{status}");
+    place.assert_waits("next");
+    place.release("first");
+    next.succeed();
+    place.assert_order("first", "next");
+    place.assert_empty();
 }
 
 #[test]
-fn when_the_tool_and_its_command_are_killed_the_lock_is_free() {
-    let place = Place::new();
+fn when_the_tool_and_its_command_are_killed_the_place_is_free() {
+    let place = Place::with("slots 2");
     for name in ["a", "b"] {
-        let job = place.hold(&["--shared"], name);
+        let job = place.hold(&[], name);
         send(job.child.id(), libc::SIGKILL);
         send(place.wait_for(name, "started").pid, libc::SIGKILL);
     }
-    place.start(&[], "go", "after").succeed();
+    place.start(&["--exclusive"], "go", "after").succeed();
 }
 
 #[test]
@@ -52,7 +49,7 @@ fn a_command_killed_by_a_signal_ends_the_tool_by_the_same_signal() {
         send(place.wait_for(&name, "started").pid, signal);
         ends_by(&mut job, signal);
     }
-    place.start(&[], "go", "after").succeed();
+    place.start(&["--exclusive"], "go", "after").succeed();
 }
 
 #[test]
@@ -84,11 +81,11 @@ fn ctrl_c_ends_the_command_and_then_the_tool() {
     assert_eq!(unsafe { libc::kill(group, libc::SIGINT) }, 0);
     ends_by(&mut job, libc::SIGINT);
     assert!(!place.has("first", "done"));
-    place.start(&[], "go", "after").succeed();
+    place.start(&["--exclusive"], "go", "after").succeed();
 }
 
 #[test]
-fn a_command_that_goes_on_after_ctrl_c_keeps_its_tool_and_the_lock() {
+fn a_command_that_goes_on_after_ctrl_c_keeps_its_tool_and_its_place() {
     let place = Place::new();
     let mut command = place.start_with("insist", "first", "7");
     command.process_group(0);
@@ -118,53 +115,38 @@ fn a_signal_that_the_caller_ignores_stays_ignored() {
 }
 
 #[test]
-fn a_signal_ends_a_waiter_and_its_ticket_goes_too() {
-    let place = Place::new();
+fn a_signal_ends_a_waiter_and_its_record_goes_too() {
+    let place = Place::with("slots 1");
     let first = place.hold(&[], "first");
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
         let (mut waiter, _) = place.queue_up(&[], "go", "waiter");
         send(waiter.child.id(), signal);
         ends_by(&mut waiter, signal);
-        assert!(place.tickets().is_empty(), "the waiter left its ticket");
+        assert_eq!(place.records().len(), 1, "the waiter left its record");
     }
     place.let_go("first", first);
     assert!(!place.has("waiter", "started"));
 }
 
-fn suspend(pid: u32) {
+pub fn suspend(pid: u32) {
     send(pid, libc::SIGSTOP);
     let mut state = 0;
     let stopped = unsafe { libc::waitpid(pid as i32, &mut state, libc::WUNTRACED) };
     assert!(stopped == pid as i32 && libc::WIFSTOPPED(state));
 }
 
+/// Ctrl-Z must not stop a command while it has the mutex, or it would hold up everybody.
 #[test]
-fn a_waiter_that_wakes_after_its_time_gives_up_although_the_lock_is_free() {
-    let place = Place::new();
-    let first = place.hold(&[], "first");
-    let (mut late, _) = place.queue_up(&["--timeout", "0.02"], "go", "late");
-    suspend(late.child.id());
-    // Longer than the 1.2 s that it may wait. Here time is what the test is about.
-    sleep(Duration::from_millis(1300));
-    place.let_go("first", first);
-    send(late.child.id(), libc::SIGCONT);
-    late.exit_with(124);
-    assert!(!place.has("late", "started"));
-}
-
-#[test]
-fn the_queue_passes_a_suspended_waiter_which_goes_on_when_it_wakes() {
-    let place = Place::new();
+fn a_waiter_that_the_terminal_stops_does_not_hold_up_the_others() {
+    let place = Place::with("slots 1");
     let first = place.hold(&[], "first");
     let (mut asleep, _) = place.queue_up(&[], "go", "asleep");
-    let pid = asleep.child.id();
-    suspend(pid);
-    age(&place.tickets()[0]);
-    let (mut next, _) = place.queue_up(&[], "go", "next");
+    for _ in 0..20 {
+        send(asleep.child.id(), libc::SIGTSTP);
+        // This needs the mutex, and fails if it does not get it.
+        place.pass();
+        send(asleep.child.id(), libc::SIGCONT);
+    }
     place.let_go("first", first);
-    next.succeed();
-    assert!(!place.has("asleep", "started"));
-    send(pid, libc::SIGCONT);
     asleep.succeed();
-    place.assert_order("next", "asleep");
 }

@@ -1,0 +1,42 @@
+//! What the pool knows about one command, as it is kept in `requests/ID.json`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::options::Need;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Waiting,
+    /// It has its place, and that counts, also before the command itself has started.
+    Running,
+    /// It can never start any more, for `reason`.
+    Refused,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Record {
+    pub id: u64,
+    pub state: State,
+    pub need: Need,
+    pub priority: i64,
+    /// How often a command that came later, or ranks lower, got a place before this one.
+    pub passed: u32,
+    pub project: String,
+    pub folder: String,
+    pub words: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// The machine-lock that speaks for the command.
+    pub pid: u32,
+    /// Times are in milliseconds since 1970 and only for people: nothing is decided by them.
+    pub queued_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// What a newer version wrote, kept when this one writes the record again.
+    #[serde(flatten)]
+    pub other: Map<String, Value>,
+}

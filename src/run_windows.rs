@@ -2,10 +2,10 @@
 //!
 //! The lock belongs to the tool alone: the command inherits its standard streams and nothing that
 //! the tool opened. The tool puts itself in a job that Windows ends together with the tool. What it
-//! starts is in the job too, so a killed tool leaves no command running without the lock.
+//! starts is in the job too, so a killed tool leaves no command running without a place.
 
 use std::ffi::{OsStr, c_void};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::windows::fs::OpenOptionsExt;
@@ -15,7 +15,10 @@ use std::process::{Command, exit};
 use std::ptr::null;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
-use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING, ERROR_INVALID_PARAMETER, ERROR_SHARING_VIOLATION,
+    FILETIME, HANDLE, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
 };
@@ -30,12 +33,12 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess, GetProcessTimes, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows_sys::core::BOOL;
 
-use crate::lock::Held;
+use crate::pool::Held;
 use crate::{End, cannot_run, say};
 
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
@@ -142,7 +145,7 @@ impl Drop for Supervisor {
 }
 
 impl Supervisor {
-    /// Created before the lock file is opened, so the lock is never held outside the job.
+    /// Created before the command gets its number, so its place is never held outside the job.
     pub fn new(requester: Option<i32>) -> Result<Self, String> {
         let job = owned(unsafe { CreateJobObjectW(null(), null()) })
             .and_then(|job| {
@@ -181,7 +184,7 @@ impl Supervisor {
             })
     }
 
-    /// Runs the command under the lock and frees the lock.
+    /// Runs the command in its place and frees the place.
     pub fn run(self, mut command: Command, held: Held) -> End {
         let end = match pending_signal() {
             Some(signal) => End::Signal(signal),
@@ -220,7 +223,7 @@ impl Supervisor {
 }
 
 pub fn run_without_lock(mut command: Command) -> End {
-    // As under the lock, Ctrl-C is the command's to handle. Without this the tool would end first.
+    // As in a place, Ctrl-C is the command's to handle. Without this the tool would end first.
     unsafe { SetConsoleCtrlHandler(Some(on_console_event), 1) };
     match command.status() {
         Ok(status) => End::Exit(status.code().unwrap_or(1)),
@@ -265,22 +268,47 @@ pub fn without_following_links(options: &mut OpenOptions) -> &mut OpenOptions {
 }
 
 /// How many names (hard links) the file has.
-pub fn names(file: &File) -> io::Result<u64> {
+pub fn names(file: &File, _data: &Metadata) -> io::Result<u64> {
     let mut data: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
     succeeded(unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut data) })?;
     Ok(data.nNumberOfLinks.into())
 }
 
-/// Files here take their permissions from the directory.
-pub fn allow_everyone(_file: &File, _mode: u32) {}
-
-pub fn create_shared_directory(path: &Path) -> io::Result<()> {
-    fs::create_dir(path)
+/// Files that follow each other under one name differ in their times, which are exact here.
+pub fn number(_data: &Metadata) -> u64 {
+    0
 }
 
-/// The lock never outlives its holder here, so there is nothing to add.
-pub fn with_liveness(who: &str, _lock: &Path) -> String {
-    who.to_owned()
+/// Somebody else has the file open in a way that keeps this process out, or it is being deleted.
+pub fn will_pass(error: &io::Error) -> bool {
+    let errors = [
+        ERROR_ACCESS_DENIED,
+        ERROR_SHARING_VIOLATION,
+        ERROR_DELETE_PENDING,
+    ];
+    let code = error.raw_os_error();
+    errors.iter().any(|known| code == Some(*known as i32))
+}
+
+/// Files here take their permissions from the directory.
+pub fn share_like_directory(_path: &Path, _file: &File) {}
+
+pub fn create_shared_directory(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)
+}
+
+/// No terminal stops a process here.
+pub struct NotStoppedByTerminal;
+
+impl NotStoppedByTerminal {
+    pub fn new() -> Self {
+        NotStoppedByTerminal
+    }
+}
+
+/// A command never outlives its tool here, so a tool that has a place is running.
+pub fn is_alive(_pid: i32) -> bool {
+    true
 }
 
 pub fn default_directory() -> Option<PathBuf> {
@@ -290,9 +318,14 @@ pub fn default_directory() -> Option<PathBuf> {
         .map(|path| path.join("machine-lock"))
 }
 
-/// The local application data of a user is closed to other users already.
+/// It takes its permissions from the directory above.
 pub fn create_private_directory(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)
+}
+
+/// The local application data of a user is closed to other users already.
+pub fn make_private(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Bytes of memory in the machine, if the system says.
@@ -301,4 +334,11 @@ pub fn memory() -> Option<u64> {
     status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     succeeded(unsafe { GlobalMemoryStatusEx(&mut status) }).ok()?;
     Some(status.ullTotalPhys)
+}
+
+/// The cores of the machine, in all of its processor groups.
+pub fn cores() -> u64 {
+    unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
+        .max(1)
+        .into()
 }

@@ -1,18 +1,30 @@
-//! What the tests share: a place for one lock, the commands that run under it, and their markers.
+//! What the tests share: a place for one pool, the commands that run in it, and their markers.
 
 use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio, exit};
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Output, Stdio, exit};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde_json::Value;
+
 /// Far longer than anything here takes. Reaching it is a failure, never a result.
 pub const HANG: Duration = Duration::from_secs(30);
+
+/// The variables that a command may be told, in the order in which its markers have them.
+const TOLD: [&str; 6] = [
+    "MACHINE_LOCK_HELD",
+    "MACHINE_LOCK_JOBS",
+    "MACHINE_LOCK_REQUESTER",
+    "CMAKE_BUILD_PARALLEL_LEVEL",
+    "CARGO_BUILD_JOBS",
+    "OWN_JOBS",
+];
 
 /// Polls until `check` returns something.
 pub fn wait_until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
@@ -26,7 +38,8 @@ pub fn wait_until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-fn now() -> u128 {
+/// In nanoseconds since 1970.
+pub fn now() -> u128 {
     let time = SystemTime::now().duration_since(UNIX_EPOCH);
     time.expect("the clock is set").as_nanos()
 }
@@ -44,11 +57,11 @@ fn tool() -> PathBuf {
         .with_file_name(name)
 }
 
-/// One lock in a directory of its own, which is removed at the end. Helpers that a failed test left
+/// One pool in a directory of its own, which is removed at the end. Helpers that a failed test left
 /// behind notice that and end.
 pub struct Place {
     pub root: PathBuf,
-    pub lock: PathBuf,
+    pub pool: PathBuf,
 }
 
 impl Drop for Place {
@@ -62,13 +75,31 @@ impl Place {
         static COUNT: AtomicUsize = AtomicUsize::new(0);
         let number = COUNT.fetch_add(1, Ordering::Relaxed);
         let name = format!("machine-lock-test-{}-{number}", std::process::id());
-        let root = env::temp_dir().join(name);
+        // The real path, as programs see it that ask where they are.
+        let parent = fs::canonicalize(env::temp_dir()).expect("a temporary directory");
+        // Windows would give it in a form that few programs understand.
+        let parent = if cfg!(windows) {
+            env::temp_dir()
+        } else {
+            parent
+        };
+        let root = parent.join(name);
         fs::create_dir(&root).expect("a new directory");
-        let lock = root.join("test.lock");
-        Place { root, lock }
+        let pool = root.join("pool");
+        Place { root, pool }
     }
 
-    /// `program` with nothing in its environment that would change how it locks.
+    /// A pool with these settings, one per line: `NAME VALUE`.
+    pub fn with(settings: &str) -> Self {
+        let place = Place::new();
+        for line in settings.lines() {
+            let (name, value) = line.trim().split_once(' ').expect("a name and a value");
+            place.set(name, value);
+        }
+        place
+    }
+
+    /// `program` with nothing in its environment that would change what the tool does.
     pub fn neutral(&self, program: impl Into<OsString>) -> Command {
         let mut command = Command::new(program.into());
         for (name, _) in env::vars_os() {
@@ -76,15 +107,104 @@ impl Place {
                 command.env_remove(name);
             }
         }
-        command.env_remove("CI").current_dir(&self.root);
+        for name in TOLD {
+            command.env_remove(name);
+        }
+        command.current_dir(&self.root);
         command
     }
 
-    /// The program under test on this lock.
+    /// The program under test in this pool.
     pub fn tool(&self) -> Command {
         let mut command = self.neutral(tool());
-        command.env("MACHINE_LOCK_FILE", &self.lock);
+        command.env("MACHINE_LOCK_DIR", &self.pool);
         command
+    }
+
+    pub fn output(&self, args: &[&str]) -> Output {
+        self.tool().args(args).output().expect("the tool runs")
+    }
+
+    /// What the tool prints, if it ends well.
+    pub fn ask(&self, args: &[&str]) -> String {
+        let output = self.output(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).expect("text")
+    }
+
+    /// The end of the tool with this status, and what it says.
+    pub fn refused(&self, args: &[&str], status: i32) -> String {
+        let output = self.output(args);
+        let errors = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(status), "{args:?}: {errors}");
+        errors
+    }
+
+    /// The number of build jobs that `explain` names for these options.
+    pub fn explain_jobs(&self, options: &[&str]) -> u64 {
+        let text = self.ask(&[&["explain"], options, &["x"]].concat());
+        let line = text
+            .lines()
+            .find_map(|line| line.strip_prefix("build jobs"));
+        line.and_then(|jobs| jobs.trim().parse().ok())
+            .expect("a number")
+    }
+
+    pub fn set(&self, name: &str, value: &str) {
+        self.ask(&["set", name, value]);
+    }
+
+    /// Has a pass made. When this returns, everybody who may start has a grant in their record, so
+    /// whoever has none does not start.
+    pub fn pass(&self) {
+        self.set("answer.lines", "20");
+    }
+
+    /// The records of all commands, in the order of their numbers.
+    pub fn records(&self) -> Vec<Value> {
+        let items = fs::read_dir(self.requests())
+            .into_iter()
+            .flatten()
+            .flatten();
+        let paths = items.map(|item| item.path());
+        let mut records: Vec<Value> = paths
+            .filter(|path| path.extension().is_some_and(|name| name == "json"))
+            .filter_map(|path| serde_json::from_str(&fs::read_to_string(path).ok()?).ok())
+            .collect();
+        records.sort_by_key(|record| record["id"].as_u64());
+        records
+    }
+
+    /// The record of the command that runs the helper `name`.
+    pub fn record(&self, name: &str) -> Option<Value> {
+        let is_its = |record: &Value| {
+            let words = record["words"].as_array().expect("words");
+            words.iter().any(|word| word == name)
+        };
+        self.records().into_iter().find(is_its)
+    }
+
+    pub fn id(&self, name: &str) -> String {
+        self.record(name).expect("a record")["id"].to_string()
+    }
+
+    /// Checks that nobody lets this command start.
+    pub fn assert_waits(&self, name: &str) {
+        self.pass();
+        let record = self.record(name).expect("a record");
+        assert_eq!(record["state"], "waiting", "{record}");
+        assert!(!self.has(name, "started"), "{name} started without a grant");
+    }
+
+    pub fn requests(&self) -> PathBuf {
+        self.pool.join("requests")
+    }
+
+    /// Checks that no command left any file.
+    pub fn assert_empty(&self) {
+        let items = fs::read_dir(self.requests()).expect("a directory");
+        let names: Vec<_> = items.flatten().map(|item| item.file_name()).collect();
+        assert!(names.is_empty(), "{names:?} were left");
     }
 
     /// The words that run `helper` in `mode` under `name`.
@@ -105,13 +225,12 @@ impl Place {
         command
     }
 
-    /// Checks that a command which was interrupted and goes on still has its tool and the lock, and
+    /// Checks that a command which was interrupted and goes on still has its tool and its place, and
     /// that its own exit code comes through in the end.
     pub fn assert_goes_on(&self, name: &str, mut job: Job, code: i32) {
         self.wait_for(name, "interrupted");
-        let (mut next, _) = self.queue_up(&[], "go", "next");
-        self.wait_for_an_attempt(&self.tickets()[0]);
-        assert!(!self.has("next", "started"), "the lock was given up");
+        let (mut next, _) = self.queue_up(&["--exclusive"], "go", "next");
+        self.assert_waits("next");
         assert!(job.child.try_wait().unwrap().is_none(), "the tool is gone");
         self.release(name);
         job.exit_with(code);
@@ -125,7 +244,7 @@ impl Place {
         Job::new(command)
     }
 
-    /// Starts a command that holds the lock until `release`.
+    /// Starts a command that runs until `release`.
     pub fn hold(&self, options: &[&str], name: &str) -> Job {
         let job = self.start(options, "hold", name);
         self.wait_for(name, "started");
@@ -135,9 +254,9 @@ impl Place {
     /// Starts a command and returns once it reports that it waits, with that report.
     pub fn queue_up(&self, options: &[&str], mode: &str, name: &str) -> (Job, String) {
         let mut job = self.start(options, mode, name);
-        let busy = job.busy();
-        assert!(!self.has(name, "started"), "{name} did not wait: {busy}");
-        (job, busy)
+        let report = job.waits();
+        assert!(!self.has(name, "started"), "{name} did not wait: {report}");
+        (job, report)
     }
 
     pub fn release(&self, name: &str) {
@@ -168,8 +287,16 @@ impl Place {
         Marker {
             pid: number().expect("a pid") as u32,
             time: number().expect("a time"),
-            variables: lines.collect(),
+            told: lines.collect(),
         }
+    }
+
+    /// What the command `name` was told in this variable.
+    pub fn told(&self, name: &str, variable: &str) -> String {
+        let place = TOLD.iter().position(|told| *told == variable);
+        let told = self.wait_for(name, "started").told;
+        let value = told.get(place.expect("one of the variables"));
+        value.cloned().unwrap_or_default()
     }
 
     /// Checks that `earlier` had ended before `later` started.
@@ -178,54 +305,14 @@ impl Place {
         let start = self.wait_for(later, "started").time;
         assert!(end <= start, "{later} started before {earlier} ended");
     }
-
-    pub fn queue_directory(&self) -> PathBuf {
-        self.root.join("test.lock.queue")
-    }
-
-    /// The tickets in the queue, oldest first.
-    pub fn tickets(&self) -> Vec<PathBuf> {
-        let directory = fs::read_dir(self.queue_directory());
-        let mut paths: Vec<_> = directory
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|item| item.path())
-            .collect();
-        paths.sort();
-        paths
-    }
-
-    /// Returns when the owner of `ticket` has been refused once more. It refreshes its ticket before
-    /// each attempt, so there is one whole attempt between two refreshes seen from now on.
-    pub fn wait_for_an_attempt(&self, ticket: &Path) {
-        let refreshed = || fs::metadata(ticket).and_then(|data| data.modified()).ok();
-        let mut last = refreshed();
-        for _ in 0..2 {
-            last = wait_until("a waiter to refresh its ticket", || {
-                refreshed().filter(|time| Some(*time) != last).map(Some)
-            });
-        }
-    }
 }
 
 /// What a helper wrote when it started or ended.
 pub struct Marker {
+    #[cfg_attr(windows, expect(dead_code))]
     pub pid: u32,
     pub time: u128,
-    pub variables: Vec<String>,
-}
-
-/// Sets the time when a ticket was refreshed.
-pub fn stamp(ticket: &Path, time: SystemTime) {
-    let file = fs::File::options().write(true).open(ticket);
-    file.and_then(|file| file.set_modified(time))
-        .expect("a ticket to change");
-}
-
-/// Makes a ticket look as if its owner had stopped refreshing it a minute ago.
-pub fn age(ticket: &Path) {
-    stamp(ticket, SystemTime::now() - Duration::from_secs(60));
+    told: Vec<String>,
 }
 
 /// A running command. Its messages are read as they come, and it is killed if the test fails.
@@ -276,12 +363,11 @@ impl Job {
         }
     }
 
-    /// The report that the command waits. An older program may need more than one line for it.
-    pub fn busy(&mut self) -> String {
-        while !self.messages.contains("waiting ...") {
+    /// The report that the command waits.
+    pub fn waits(&mut self) -> String {
+        while !self.messages.contains(" waiting · ") {
             assert!(self.read_line(), "it did not wait: {}", self.messages);
         }
-        assert!(self.messages.contains("is busy"), "{}", self.messages);
         self.messages.clone()
     }
 
@@ -320,12 +406,11 @@ pub fn helper() {
     let root = PathBuf::from(words.next().expect("a directory"));
     let name = words.next().expect("a name");
     let place = std::mem::ManuallyDrop::new(Place {
-        lock: root.join("test.lock"),
+        pool: root.join("pool"),
         root,
     });
     let mark = |event: &str| {
-        let variables = ["HELD", "KIND", "JOBS", "REQUESTER"]
-            .map(|name| env::var(format!("MACHINE_LOCK_{name}")).unwrap_or_default());
+        let variables = TOLD.map(|name| env::var(name).unwrap_or_default());
         let text = format!(
             "{}\n{}\n{}",
             std::process::id(),

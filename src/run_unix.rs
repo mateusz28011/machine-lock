@@ -2,9 +2,9 @@
 //!
 //! The command runs as a child that inherits the locked files. When it ends, the tool unlocks them,
 //! so a server that it left behind holds nothing. If the tool is killed instead, the inherited files
-//! keep the lock until the command is gone.
+//! keep the place until the command is gone.
 
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io;
 use std::mem::zeroed;
 use std::os::fd::AsRawFd;
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 
-use crate::lock::Held;
+use crate::pool::Held;
 use crate::{End, cannot_run};
 
 /// The running command's pid, or 0.
@@ -52,7 +52,7 @@ pub fn die_by(signal: i32) -> ! {
     exit(128 + signal)
 }
 
-fn is_alive(pid: i32) -> bool {
+pub fn is_alive(pid: i32) -> bool {
     let found = unsafe { libc::kill(pid, 0) } == 0;
     found || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
@@ -89,7 +89,7 @@ impl Supervisor {
             || self.requester.is_some_and(|pid| !is_alive(pid))
     }
 
-    /// Runs the command under the lock and frees the lock.
+    /// Runs the command in its place and frees the place.
     pub fn run(self, mut command: Command, held: Held) -> End {
         let end = run_child(&mut command, &held);
         held.release();
@@ -107,7 +107,7 @@ fn run_child(command: &mut Command, held: &Held) -> End {
             let error = io::Error::last_os_error();
             return End::Failed(
                 2,
-                format!("cannot share the lock with the command: {error}"),
+                format!("cannot share the place with the command: {error}"),
             );
         }
     }
@@ -135,7 +135,7 @@ fn run_child(command: &mut Command, held: &Held) -> End {
     }
 }
 
-/// Becomes the command: without a lock of its own, the tool has nothing to wait for.
+/// Becomes the command: without a place of its own, the tool has nothing to wait for.
 pub fn run_without_lock(mut command: Command) -> End {
     let error = command.exec();
     cannot_run(&command, &error)
@@ -151,37 +151,67 @@ pub fn without_following_links(options: &mut OpenOptions) -> &mut OpenOptions {
 }
 
 /// How many names (hard links) the file has.
-pub fn names(file: &File) -> io::Result<u64> {
-    Ok(file.metadata()?.nlink())
+pub fn names(_file: &File, data: &Metadata) -> io::Result<u64> {
+    Ok(data.nlink())
 }
 
+/// Tells files apart that follow each other under one name.
+pub fn number(data: &Metadata) -> u64 {
+    data.ino()
+}
+
+/// Nothing that fails here gets better by itself.
+pub fn will_pass(_error: &io::Error) -> bool {
+    false
+}
+
+/// Whoever may write into the directory may also use the files in it, whatever this user's umask is.
 /// Works on the open file, because another user could put a link in the place of its path.
-pub fn allow_everyone(file: &File, mode: u32) {
-    // A file system without modes is no reason to stop.
-    let _ = file.set_permissions(Permissions::from_mode(mode));
+pub fn share_like_directory(path: &Path, file: &File) {
+    let directory = path.parent().map(fs::metadata);
+    if let Some(Ok(directory)) = directory
+        && directory.mode() & 0o022 != 0
+        && let Ok(own) = file.metadata()
+    {
+        let mask = if own.is_dir() { 0o7777 } else { 0o666 };
+        // A file system without modes is no reason to stop.
+        let _ = file.set_permissions(Permissions::from_mode(directory.mode() & mask));
+    }
 }
 
 pub fn create_shared_directory(path: &Path) -> io::Result<()> {
-    fs::create_dir(path)?;
+    match fs::create_dir(path) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+        Err(_) if fs::symlink_metadata(path)?.is_dir() => return Ok(()),
+        Err(_) => return Err(io::Error::other("requests is no directory")),
+        Ok(()) => {}
+    }
     let directory = without_following_links(File::options().read(true)).open(path)?;
-    allow_everyone(&directory, 0o777);
+    share_like_directory(path, &directory);
     Ok(())
 }
 
-/// The holder's pid is the tool's. If it was killed, say who has the lock now.
-pub fn with_liveness(who: &str, lock: &Path) -> String {
-    let pid = who
-        .strip_prefix("pid ")
-        .and_then(|rest| rest.split(' ').next())
-        .and_then(|pid| pid.parse().ok());
-    if pid.is_none_or(is_alive) {
-        return who.to_owned();
+/// While this exists, Ctrl-Z in the terminal does not stop the process. It stops when this is gone.
+pub struct NotStoppedByTerminal(libc::sigset_t);
+
+impl NotStoppedByTerminal {
+    pub fn new() -> Self {
+        unsafe {
+            let (mut stops, mut before) = (zeroed(), zeroed());
+            libc::sigemptyset(&mut stops);
+            for signal in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
+                libc::sigaddset(&mut stops, signal);
+            }
+            libc::pthread_sigmask(libc::SIG_BLOCK, &stops, &mut before);
+            NotStoppedByTerminal(before)
+        }
     }
-    let lock = lock.display();
-    format!(
-        "{who}; that pid is no longer running, so a process it started still holds the lock: \
-         `lsof {lock}` names it"
-    )
+}
+
+impl Drop for NotStoppedByTerminal {
+    fn drop(&mut self) {
+        unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut()) };
+    }
 }
 
 pub fn default_directory() -> Option<PathBuf> {
@@ -199,10 +229,14 @@ pub fn default_directory() -> Option<PathBuf> {
     Some(base.join("machine-lock"))
 }
 
+/// Creates the directory, for this user alone, if it is not there.
 pub fn create_private_directory(path: &Path) -> io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(path)?;
-    // The directory is this tool's own, and one that was there already may be open to others. If the
-    // user put a link in its place, the mode of the directory behind it is theirs to choose.
+    DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
+/// Closes the tool's own directory to others, who may have been let in before. If the user put a link
+/// in its place, the mode of the directory behind it is theirs to choose.
+pub fn make_private(path: &Path) -> io::Result<()> {
     if fs::symlink_metadata(path)?.is_symlink() {
         return Ok(());
     }
@@ -218,4 +252,11 @@ pub fn memory() -> Option<u64> {
         )
     };
     Some(u64::try_from(pages).ok()? * u64::try_from(size).ok()?)
+}
+
+/// The cores of the machine. Everybody in a pool has to see the same number, so the limits of one
+/// process, such as a container's or `taskset`, are left out.
+pub fn cores() -> u64 {
+    let cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    u64::try_from(cores).unwrap_or(1).max(1)
 }
