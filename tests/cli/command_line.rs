@@ -86,6 +86,8 @@ fn unusable_settings_are_refused() {
         ("MACHINE_LOCK", "/some/file"),
         ("MACHINE_LOCK_FILE", "relative.lock"),
         ("MACHINE_LOCK_REQUESTER", "nobody"),
+        ("MACHINE_LOCK_SHARED_LIMIT", "0"),
+        ("MACHINE_LOCK_SHARED_LIMIT", "many"),
     ] {
         let mut command = place.tool();
         command.env(name, value).args(place.helper("go", "never"));

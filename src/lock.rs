@@ -1,9 +1,9 @@
 //! The lock: who may run, in which order, and who holds it now.
 //!
 //! An exclusive holder locks `<lock>` exclusively. A shared holder locks `<lock>` shared and one of
-//! `<lock>.slot1` and `<lock>.slot2` exclusively, so the system keeps the two kinds apart and the
-//! slots allow two shared holders at most. The system frees these locks when a process dies, so
-//! nothing has to be repaired.
+//! `<lock>.slot1`, `<lock>.slot2` and so on exclusively, so the system keeps the two kinds apart and
+//! the number of slots limits the shared holders. The system frees these locks when a process dies,
+//! so nothing has to be repaired.
 //!
 //! `<lock>.queue/` holds one ticket per waiting command, named by its arrival time. Only the oldest
 //! ticket may try the lock. A waiter refreshes its ticket; one left alone for 10 s is cleared.
@@ -17,7 +17,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::system::{self, Supervisor};
 use crate::{End, say};
 
-const SLOTS: usize = 2;
 const TICKET_EXPIRES_AFTER: Duration = Duration::from_secs(10);
 const RETRY_EVERY: Duration = Duration::from_millis(200);
 const UNKNOWN: &str = "unknown";
@@ -56,8 +55,10 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
+/// The slots, without an end. They are taken from the first on, so the first file that is not there
+/// is behind the last one that was ever used.
 fn slots(lock: &Path) -> impl Iterator<Item = PathBuf> {
-    (1..=SLOTS).map(move |number| beside(lock, &format!(".slot{number}")))
+    (1..).map(move |number: usize| beside(lock, &format!(".slot{number}")))
 }
 
 fn queue_directory(lock: &Path) -> PathBuf {
@@ -204,7 +205,7 @@ pub fn holders(lock: &Path) -> io::Result<Vec<Entry>> {
         return Ok(vec![entry(Kind::Exclusive, lock)]);
     }
     let mut shared = Vec::new();
-    for slot in slots(lock) {
+    for slot in slots(lock).take_while(|slot| slot.exists()) {
         if is_held(&slot)? {
             shared.push(entry(Kind::Shared, &slot));
         }
@@ -389,7 +390,7 @@ impl Held {
 }
 
 /// One attempt, which never blocks.
-fn attempt(lock: &Path, kind: Kind, id: &str) -> io::Result<Option<Held>> {
+fn attempt(lock: &Path, kind: Kind, places: usize, id: &str) -> io::Result<Option<Held>> {
     let mut held = Held {
         lock: open_or_create(lock)?,
         slot: None,
@@ -400,7 +401,7 @@ fn attempt(lock: &Path, kind: Kind, id: &str) -> io::Result<Option<Held>> {
         return Ok(taken(held.lock.try_lock())?.then_some(held));
     }
     if taken(held.lock.try_lock_shared())? {
-        for path in slots(lock) {
+        for path in slots(lock).take(places) {
             let slot = open_or_create(&path)?;
             if taken(slot.try_lock())? {
                 held.slot = Some(slot);
@@ -413,7 +414,7 @@ fn attempt(lock: &Path, kind: Kind, id: &str) -> io::Result<Option<Held>> {
 }
 
 /// Who holds the lock, and how many commands are in front.
-fn describe_wait(lock: &Path, ahead: &[String]) -> String {
+fn describe_wait(lock: &Path, places: usize, ahead: &[String]) -> String {
     let holders = holders(lock).unwrap_or_default();
     let names: Vec<_> = holders
         .iter()
@@ -422,7 +423,7 @@ fn describe_wait(lock: &Path, ahead: &[String]) -> String {
     let holders = match holders.first().map(|holder| holder.kind) {
         None => "no holder at this moment".to_owned(),
         Some(Kind::Exclusive) => format!("exclusive: {}", names[0]),
-        Some(Kind::Shared) => format!("shared, {} of {SLOTS}: {}", names.len(), names.join("; ")),
+        Some(Kind::Shared) => format!("shared, {} of {places}: {}", names.len(), names.join("; ")),
     };
     let mut text = format!("{} is busy ({holders})", lock.display());
     if !ahead.is_empty() {
@@ -435,10 +436,12 @@ fn describe_wait(lock: &Path, ahead: &[String]) -> String {
     text
 }
 
-/// Waits until this command is first in the queue and the lock is free for its kind.
+/// Waits until this command is first in the queue and the lock is free for its kind. `places` is the
+/// number of shared holders at a time.
 pub fn acquire(
     lock: &Path,
     kind: Kind,
+    places: usize,
     limit: Option<Duration>,
     who: &str,
     supervisor: &Supervisor,
@@ -467,13 +470,13 @@ pub fn acquire(
             if let Some(limit) = limit
                 && since.elapsed() >= limit
             {
-                let state = describe_wait(lock, &ahead);
+                let state = describe_wait(lock, places, &ahead);
                 let text = format!("gave up after {limit:?}: {state}; this command: {who}");
                 return Err(End::Failed(124, text));
             }
         }
         if ahead.is_empty()
-            && let Some(held) = attempt(lock, kind, &ticket.name).map_err(cannot("lock"))?
+            && let Some(held) = attempt(lock, kind, places, &ticket.name).map_err(cannot("lock"))?
         {
             held.describe(lock, who).map_err(cannot("write to"))?;
             if waiting_since.is_some() {
@@ -482,7 +485,10 @@ pub fn acquire(
             return Ok(held);
         }
         if waiting_since.is_none() {
-            say(&format!("{}; waiting ...", describe_wait(lock, &ahead)));
+            say(&format!(
+                "{}; waiting ...",
+                describe_wait(lock, places, &ahead)
+            ));
             waiting_since = Some(Instant::now());
         }
         thread::sleep(RETRY_EVERY);
