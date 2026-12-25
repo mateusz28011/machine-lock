@@ -360,9 +360,9 @@ impl Job {
         // If this fails the job may be shown as waiting until its end, which is written with more care.
         let _ = self.own.save();
         let started = Instant::now();
-        let conditions = Watcher::start(std::env::current_dir().unwrap_or_default());
         let (sender, ended) = channel();
         thread::spawn(move || sender.send(child.wait()));
+        let conditions = Watcher::start(std::env::current_dir().unwrap_or_default());
         let result = loop {
             let ran = started.elapsed();
             let left = self.run_limit.map(|(limit, _)| limit.saturating_sub(ran));

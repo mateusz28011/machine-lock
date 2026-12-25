@@ -118,7 +118,7 @@ fn json_is_one_object_with_fields_that_stay() {
     let refused: Value = serde_json::from_str(&refused.text).unwrap();
     assert_eq!(
         (&refused["id"], &refused["state"]),
-        (&8.into(), &"refused".into())
+        (&8.into(), &"unknown".into())
     );
 }
 

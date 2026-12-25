@@ -65,7 +65,7 @@ impl Watcher {
             stop,
             is_done,
         };
-        thread::spawn(move || {
+        let watch = move || {
             let _done = done;
             let mut is_last = false;
             loop {
@@ -79,7 +79,9 @@ impl Watcher {
                 let each = Duration::from_secs(1);
                 is_last = is_stopped.recv_timeout(each) != Err(RecvTimeoutError::Timeout);
             }
-        });
+        };
+        // Without a thread to spare nobody learns what the machine was like, and the command goes on.
+        let _ = thread::Builder::new().spawn(watch);
         watcher
     }
 

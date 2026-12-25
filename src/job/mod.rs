@@ -287,7 +287,7 @@ pub fn wait(args: &[OsString]) -> Result<End, String> {
     });
     let (pool, limit) = match opened {
         Err(reason) if json => {
-            print(&json!({ "id": id, "state": "refused", "reason": reason }).to_string());
+            print(&json!({ "id": id, "state": "unknown", "reason": reason }).to_string());
             return Ok(End::Exit(2));
         }
         opened => opened?,
@@ -603,9 +603,12 @@ pub fn cancel(args: &[OsString]) -> Result<End, String> {
         let mut watch = Watch::new(id, &pool, None);
         let record = watch.jobs.look(id);
         let is_live = record.as_ref().is_some_and(|record| !record.is_over());
-        // The command of a supervisor that was killed runs on.
-        let may_run = is_live || !pool.has_ended(id);
-        let of_others = record.filter(|_| may_run && !force);
+        // The command of a supervisor that was killed runs on, with its place or without.
+        let runs_on = |record: &Record| {
+            let group = record.process.and_then(system::Group::left_by_a_supervisor);
+            !pool.has_ended(id) || record.state() == State::Interrupted && group.is_some()
+        };
+        let of_others = record.filter(|record| !force && (is_live || runs_on(record)));
         let of_others = of_others.and_then(|job| whose_job(&job, own.as_ref(), &watch.jobs));
         let asked = match of_others {
             Some(problem) => Err(problem),
