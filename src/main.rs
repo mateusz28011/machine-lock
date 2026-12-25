@@ -1,57 +1,81 @@
-//! `machine-lock`: put it in front of a heavy command, and the machine runs heavy commands in a fair
-//! order, whichever project, terminal or script started them.
+//! `machine-lock`: put it in front of a heavy command, and as many of them run at once on the
+//! machine as its owner allows, whichever project, terminal or agent started them.
 
-mod lock;
+mod duration;
+mod files;
+mod ledger;
+mod options;
+mod pool;
+mod project;
+mod record;
+mod report;
+mod request;
 #[cfg(unix)]
 mod run_unix;
 #[cfg(windows)]
 mod run_windows;
+mod schedule;
+mod settings;
 
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::PathBuf;
 use std::process::{Command, exit};
-use std::time::{Duration, SystemTime};
+use std::time::Instant;
 
 #[cfg(unix)]
 use run_unix as system;
 #[cfg(windows)]
 use run_windows as system;
 
-use lock::{Entry, Kind};
+use options::Options;
+use pool::{Held, Outcome, Pool, PriorityError};
+use request::Request;
 use system::Supervisor;
 
 const USAGE: &str = "\
-usage: machine-lock [--shared|--exclusive] [--timeout MINUTES] [--] <command> [args...]
-       machine-lock status
+usage: machine-lock [options] [--] <command> [args...]
+       machine-lock explain [options] [--] <command> [args...]
+       machine-lock status [--json]
+       machine-lock settings [--json]
+       machine-lock set NAME VALUE
+       machine-lock priority ID N
        machine-lock --help | --version";
 
 const HELP: &str = "
-Runs <command> when no other command that was started this way is in its way.
-Commands run in the order in which they arrived.
+Runs <command> as soon as there is room for it. All commands that are started this way share the
+machine's slots, cores, memory and whatever else its owner lists in the settings.
 
-  --exclusive        alone on the machine (the default)
-  --shared           beside other --shared commands, up to MACHINE_LOCK_SHARED_LIMIT at once
-  --timeout MINUTES  give up with status 124 after waiting this long; 0 or none: never
-  --                 the command follows; `machine-lock -- status` runs a program named status
+  --use NAME[=N],...   ask for this much of these resources, such as cores=4,memory=8
+  --all NAME           ask for all of one resource
+  --exclusive          run alone
+                       (without any of these: what the project's .machine-lock.toml or the settings
+                       say about the command, else one slot)
+  --priority N         go before waiting commands with a lower number; 0 if not given
+  --timeout DURATION   give up waiting after 90s, 5m, 1h; none: never
+  --try                do not wait: status 4 if there is no room now
+  --label TEXT         a text to show in status
+  --                   the command follows; `machine-lock -- status` runs a program named status
 
-  status             print who holds the lock and who waits for it
+  explain              say what the command would ask for and why, and what it would wait for
+  status               what runs, what waits, and why
+  settings             every setting, its value and where it comes from
+  set                  change a setting for everybody: set slots 4, set resources.gpu 2
+  priority             change the priority of a waiting command
 
 Environment:
-  MACHINE_LOCK_FILE             absolute path of the lock file
-  MACHINE_LOCK=off              run the command without the lock
-  MACHINE_LOCK_SHARED_LIMIT     how many --shared commands run at once; 2 if not set
-  MACHINE_LOCK_TIMEOUT_MINUTES  as --timeout; without either it is 45 when CI is set
-  MACHINE_LOCK_REQUESTER        process id; stop waiting when that process ends
+  MACHINE_LOCK_DIR        absolute path of the pool's directory
+  MACHINE_LOCK=off        run the command at once and without a place
+  MACHINE_LOCK_REQUESTER  process id; stop waiting when that process ends
 
 The command gets:
-  MACHINE_LOCK_KIND             shared or exclusive
-  MACHINE_LOCK_JOBS             a number of parallel jobs that suits the machine
-  MACHINE_LOCK_HELD             lets a machine-lock inside the command run at once
+  MACHINE_LOCK_JOBS       how many parallel jobs a build should start; also in the variables that
+                          the setting jobs.variables lists, unless they are set already
+  MACHINE_LOCK_HELD       lets a machine-lock inside the command run at once
 
-Exit status: that of the command, or 2 wrong usage or unusable lock, 124 timeout,
-126 command cannot be run, 127 command not found, 129 the process that asked is gone.";
+Exit status: that of the command, or 2 wrong usage or an unusable pool, 3 no such command (priority),
+4 no room now (--try), 124 gave up waiting, 126 command cannot be run, 127 command not found,
+129 the process that asked is gone.";
 
 /// Prints a message. A closed stderr is no reason to stop, so failures are ignored.
 fn say(message: &str) {
@@ -84,131 +108,69 @@ fn variable(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-enum Action {
-    Print(String),
-    Status,
-    Run {
-        kind: Kind,
-        timeout: Option<String>,
-        command: Vec<OsString>,
-    },
+fn print(text: &str) -> End {
+    // A reader such as `head` may be gone already.
+    let _ = writeln!(io::stdout(), "{text}");
+    End::Exit(0)
 }
 
-fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Action, String> {
-    let mut kind = Kind::Exclusive;
-    let mut timeout = None;
-    let mut command = Vec::new();
-    let mut first = true;
+fn wrong_usage(message: &str) -> String {
+    format!("{message}\n{USAGE}")
+}
+
+/// Splits the arguments into options and the words of the command.
+fn parse(mut args: impl Iterator<Item = OsString>) -> Result<(Options, Vec<OsString>), String> {
+    let mut options = Options::default();
+    let mut words = Vec::new();
     while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--help" | "-h") => return Ok(Action::Print(format!("{USAGE}\n{HELP}"))),
-            Some("--version" | "-V") => {
-                let version = env!("CARGO_PKG_VERSION");
-                return Ok(Action::Print(format!("machine-lock {version}")));
-            }
-            // Only as the very first word; after an option or `--` it is a command.
-            Some("status") if first => {
-                return match args.next() {
-                    None => Ok(Action::Status),
-                    Some(_) => Err("status takes no arguments; to run a program named status, \
-                                    use `machine-lock -- status`"
-                        .to_owned()),
-                };
-            }
-            Some("--shared") => kind = Kind::Shared,
-            Some("--exclusive") => kind = Kind::Exclusive,
-            Some("--timeout") => {
-                let minutes = args.next().ok_or("--timeout needs a number of minutes")?;
-                timeout = Some(minutes.to_string_lossy().into_owned());
-            }
-            Some("--") => break,
-            Some(option) if option.starts_with('-') => {
-                return Err(format!("unknown option {option}"));
-            }
-            _ => {
-                command.push(arg);
-                break;
-            }
+        let text = arg.to_string_lossy();
+        if text == "--" {
+            break;
         }
-        first = false;
-    }
-    command.extend(args);
-    if command.is_empty() {
-        return Err("no command given".to_owned());
-    }
-    Ok(Action::Run {
-        kind,
-        timeout,
-        command,
-    })
-}
-
-/// How long to wait at most. `option` is the command line's word on it.
-fn wait_limit(option: Option<String>) -> Result<Option<Duration>, String> {
-    let (source, minutes) = match (option, variable("MACHINE_LOCK_TIMEOUT_MINUTES")) {
-        (Some(minutes), _) => ("--timeout", minutes),
-        (None, Some(minutes)) => ("MACHINE_LOCK_TIMEOUT_MINUTES", minutes),
-        (None, None) => {
-            let ci = variable("CI").unwrap_or_default().to_lowercase();
-            let bounded = !matches!(ci.as_str(), "" | "0" | "false");
-            return Ok(bounded.then_some(Duration::from_secs(45 * 60)));
+        if !text.starts_with('-') {
+            words.push(arg);
+            break;
         }
-    };
-    if minutes == "none" {
-        return Ok(None);
-    }
-    // Digits and a point only: parsing alone would accept "inf" and "1e3".
-    let plain = minutes.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-    let limit = minutes
-        .parse::<f64>()
-        .ok()
-        .filter(|_| plain)
-        .and_then(|minutes| Duration::try_from_secs_f64(minutes * 60.0).ok())
-        .ok_or(format!(
-            "{source} must be a number of minutes, 0 or none, not '{minutes}'"
-        ))?;
-    Ok(Some(limit).filter(|limit| !limit.is_zero()))
-}
-
-/// The lock file, and the directory to create for it when it is the default one.
-fn lock_file() -> Result<(PathBuf, Option<PathBuf>), String> {
-    if let Some(path) = env::var_os("MACHINE_LOCK_FILE").filter(|path| !path.is_empty()) {
-        let path = PathBuf::from(path);
-        // A relative path would be another lock in every directory.
-        if !path.is_absolute() {
-            return Err(format!(
-                "MACHINE_LOCK_FILE must be an absolute path, not '{}'",
-                path.display()
-            ));
+        let mut value = || {
+            args.next()
+                .map(|value| value.to_string_lossy().into_owned())
+        };
+        if !options.take(&text, &mut value)? {
+            return Err(format!("unknown option {text}"));
         }
-        return Ok((path, None));
     }
-    let directory = system::default_directory()
-        .ok_or("this user has no home directory for the lock; set MACHINE_LOCK_FILE")?;
-    Ok((directory.join("machine.lock"), Some(directory)))
-}
-
-/// How many shared commands run at once.
-fn shared_limit() -> Result<usize, String> {
-    let Some(text) = variable("MACHINE_LOCK_SHARED_LIMIT") else {
-        return Ok(2);
-    };
-    match text.parse() {
-        Ok(limit) if limit > 0 => Ok(limit),
-        _ => Err(format!(
-            "MACHINE_LOCK_SHARED_LIMIT must be a whole number from 1 up, not '{text}'"
-        )),
+    words.extend(args);
+    match words.is_empty() {
+        true => Err("no command given".to_owned()),
+        false => Ok((options, words)),
     }
 }
 
-/// Every core, or one job per 2 GB of memory where that is fewer.
-fn jobs() -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, |cores| cores.get());
-    let by_memory = system::memory().map_or(cores, |bytes| (bytes / 2_000_000_000) as usize);
-    cores.min(by_memory).max(1)
+/// The words of the command as the rules and the records have them.
+fn texts(words: &[OsString]) -> Vec<String> {
+    let texts = words.iter().map(|word| word.to_string_lossy());
+    texts.map(|word| word.into_owned()).collect()
 }
 
-fn run(kind: Kind, timeout: Option<String>, words: Vec<OsString>) -> Result<End, String> {
+fn resolve(options: &Options, words: &[OsString]) -> Result<(Pool, Request), String> {
+    let pool = Pool::open()?;
+    let folder = env::current_dir().unwrap_or_default();
+    let request = pool.resolve(options, &texts(words), &folder)?;
+    Ok((pool, request))
+}
+
+/// The number of jobs for a command that runs without the pool, also if the pool is unusable.
+fn jobs(options: &Options, words: &[OsString]) -> u64 {
+    match resolve(options, words) {
+        Ok((pool, request)) => pool.settings.jobs(&request.need),
+        Err(_) => {
+            let settings = ledger::built_in_settings();
+            settings.jobs(&settings.need)
+        }
+    }
+}
+
+fn run(options: &Options, words: &[OsString]) -> Result<End, String> {
     let requester = variable("MACHINE_LOCK_REQUESTER")
         .map(|text| match text.parse::<i32>() {
             Ok(pid) if pid > 0 => Ok(pid),
@@ -217,117 +179,183 @@ fn run(kind: Kind, timeout: Option<String>, words: Vec<OsString>) -> Result<End,
             )),
         })
         .transpose()?;
-    let limit = wait_limit(timeout)?;
-    let places = shared_limit()?;
     let mut command = Command::new(system::program(&words[0]));
     command
         .args(&words[1..])
-        .env_remove("MACHINE_LOCK_REQUESTER")
-        .env("MACHINE_LOCK_JOBS", jobs().to_string());
-
+        .env_remove("MACHINE_LOCK_REQUESTER");
     match variable("MACHINE_LOCK").as_deref() {
         None => {}
-        Some("off") => return Ok(system::run_without_lock(command)),
+        Some("off") => {
+            command.env("MACHINE_LOCK_JOBS", jobs(options, words).to_string());
+            return Ok(system::run_without_lock(command));
+        }
         Some(value) => {
             return Err(format!(
-                "MACHINE_LOCK can only be 'off', not '{value}'; MACHINE_LOCK_FILE sets the lock file"
+                "MACHINE_LOCK can only be 'off', not '{value}'; MACHINE_LOCK_DIR sets the pool"
             ));
         }
     }
-
-    let (lock, new_directory) = lock_file()?;
-    let outer = variable("MACHINE_LOCK_HELD").and_then(|held| lock::held_by(&held, &lock));
-    match outer {
-        Some(Kind::Shared) if kind == Kind::Exclusive => {
-            return Err(format!(
-                "an exclusive call (no option or --exclusive) inside a shared hold of {} would run \
-                 beside another shared holder; take the exclusive lock outside the shared one",
-                lock.display()
-            ));
-        }
-        Some(_) => return Ok(system::run_without_lock(command)),
-        None => {}
+    let (pool, request) = resolve(options, words)?;
+    if pool.outer(&request)?.is_some() {
+        return Ok(system::run_without_lock(command));
     }
 
     let supervisor = Supervisor::new(requester)?;
-    if let Some(directory) = new_directory {
-        system::create_private_directory(&directory)
-            .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
+    if !request.only_now {
+        return wait_and_run(&pool, &request, supervisor, command);
     }
-    let who = lock::describe(&words);
-    let held = match lock::acquire(&lock, kind, places, limit, &who, &supervisor) {
-        Ok(held) => held,
-        Err(end) => return Ok(end),
-    };
-    let (id, name) = (&held.id, kind.name());
-    command
-        .env(
-            "MACHINE_LOCK_HELD",
-            format!("{id}:{name}:{}", lock.display()),
-        )
-        .env("MACHINE_LOCK_KIND", name);
-    Ok(supervisor.run(command, held))
+    Ok(match pool.try_now(&request)? {
+        Ok(held) => start(supervisor, command, held),
+        Err(waiting) => End::Failed(4, format!("no room now · {}", report::why(&waiting))),
+    })
 }
 
-fn since(time: Option<SystemTime>) -> String {
-    let seconds = time
-        .and_then(|time| time.elapsed().ok())
-        .unwrap_or_default()
-        .as_secs();
-    match seconds {
-        0..60 => format!("{seconds} s"),
-        60..3600 => format!("{} min", seconds / 60),
-        _ => format!("{} h {} min", seconds / 3600, seconds % 3600 / 60),
+fn start(supervisor: Supervisor, mut command: Command, held: Held) -> End {
+    command.envs(held.env());
+    supervisor.run(command, held)
+}
+
+fn wait_and_run(
+    pool: &Pool,
+    request: &Request,
+    supervisor: Supervisor,
+    command: Command,
+) -> Result<End, String> {
+    let arrived = Instant::now();
+    let place = pool.enqueue(request)?;
+    let id = place.id();
+    let had_to_wait = place.waiting().is_some();
+    if let Some(waiting) = place.waiting() {
+        say(&format!("{id} waiting · {}", report::why(waiting)));
+    }
+    let mut go_on = || system::pending_signal().is_none() && !supervisor.requester_is_gone();
+    let outcome = place.wait(request.timeout, &mut go_on)?;
+    let waited = duration::show(arrived.elapsed());
+    Ok(match outcome {
+        Outcome::Granted(held) => {
+            if had_to_wait {
+                say(&format!("{id} running · waited {waited}"));
+            }
+            start(supervisor, command, held)
+        }
+        Outcome::GaveUp(waiting) => {
+            let why = report::why(&waiting);
+            End::Failed(124, format!("{id} gave up · waited {waited} · {why}"))
+        }
+        Outcome::Refused(reason) => {
+            End::Failed(2, format!("{id} can never start any more: {reason}"))
+        }
+        Outcome::Stopped => match system::pending_signal() {
+            Some(signal) => End::Signal(signal),
+            None => {
+                let text = format!("{id} left the queue: the process that asked for it is gone");
+                End::Failed(129, text)
+            }
+        },
+    })
+}
+
+fn explain(options: &Options, words: &[OsString]) -> Result<End, String> {
+    let (pool, request) = resolve(options, words)?;
+    let now = match pool.outer(&request)? {
+        Some(outer) => format!("it would run at once, inside command {}", outer.id),
+        None => match pool.would_wait(&request)? {
+            Some(waiting) => format!("it would wait · {}", report::why(&waiting)),
+            None => "it would start at once".to_owned(),
+        },
+    };
+    Ok(print(&report::explain(&pool, &request, &now)))
+}
+
+/// Whether `status` or `settings` is asked for JSON.
+fn wants_json(words: &[String]) -> Result<bool, String> {
+    match words {
+        [_] => Ok(false),
+        [_, option] if option == "--json" => Ok(true),
+        _ => Err(wrong_usage(&format!(
+            "{0} takes only --json; to run a program named {0}, use `machine-lock -- {0}`",
+            words[0]
+        ))),
     }
 }
 
-fn print(text: &str) -> End {
-    // A reader such as `head` may be gone already.
-    let _ = writeln!(io::stdout(), "{text}");
-    End::Exit(0)
+fn status(words: &[String]) -> Result<End, String> {
+    let json = wants_json(words)?;
+    let pool = Pool::open()?;
+    let snapshot = pool.snapshot()?;
+    Ok(print(&match json {
+        true => report::status_json(&pool, &snapshot).to_string(),
+        false => report::status(&pool, &snapshot),
+    }))
 }
 
-fn status() -> Result<End, String> {
-    let (lock, _) = lock_file()?;
-    let line = |entry: &Entry, who: &str| {
-        let kind = entry.kind.name();
-        format!("{kind:9}  for {:>7}  {who}\n", since(entry.since))
+fn settings(words: &[String]) -> Result<End, String> {
+    let json = wants_json(words)?;
+    let pool = Pool::open()?;
+    Ok(print(&match json {
+        true => report::settings_json(&pool).to_string(),
+        false => report::settings(&pool),
+    }))
+}
+
+fn set(words: &[String]) -> Result<End, String> {
+    let [_, name, value] = words else {
+        return Err(wrong_usage("set needs the name of a setting and a value"));
     };
-    let cannot = |error| format!("cannot read {}: {error}", lock.display());
-    let holders = lock::holders(&lock).map_err(cannot)?;
-    let waiting = lock::waiting(&lock).map_err(cannot)?;
-    let mut text = format!("lock: {}\nheld by", lock.display());
-    text += if holders.is_empty() {
-        " nobody\n"
-    } else {
-        ":\n"
+    let name = Pool::open()?.set(name, value)?;
+    let pool = Pool::open()?;
+    let rows = pool.settings.rows();
+    let row = rows.iter().find(|row| row.name == name);
+    let value = row.map(|row| row.value.to_string()).unwrap_or_default();
+    Ok(print(&format!("{name} = {value}")))
+}
+
+fn priority(words: &[String]) -> Result<End, String> {
+    let wrong = || wrong_usage("priority needs the number of a waiting command and a priority");
+    let [_, id, number] = words else {
+        return Err(wrong());
     };
-    for holder in &holders {
-        let who = system::with_liveness(&holder.who, &lock);
-        text += &format!("  {}", line(holder, &who));
+    let id = id.parse().map_err(|_| wrong())?;
+    let number = options::parse_priority(number)?;
+    match Pool::open()?.set_priority(id, number) {
+        Ok(()) => Ok(print(&format!("{id} has priority {number}"))),
+        Err(PriorityError::Unknown) => {
+            let text = format!("no command {id} waits; `machine-lock status` lists those that do");
+            Ok(End::Failed(3, text))
+        }
+        Err(PriorityError::Other(text)) => Err(text),
     }
-    text += match waiting.len() {
-        0 => "nobody waits",
-        _ => "waiting, first to last:\n",
-    };
-    for (index, entry) in waiting.iter().enumerate() {
-        text += &format!("  {}. {}", index + 1, line(entry, &entry.who));
+}
+
+/// The first word decides. After an option or `--` it is always a command.
+fn dispatch(words: Vec<OsString>) -> Result<End, String> {
+    let texts = texts(&words);
+    match texts.first().map_or("", String::as_str) {
+        "--help" | "-h" => Ok(print(&format!("{USAGE}\n{HELP}"))),
+        "--version" | "-V" => Ok(print(concat!("machine-lock ", env!("CARGO_PKG_VERSION")))),
+        "status" => status(&texts),
+        "settings" => settings(&texts),
+        "set" => set(&texts),
+        "priority" => priority(&texts),
+        "explain" => {
+            let (options, words) =
+                parse(words.into_iter().skip(1)).map_err(|error| wrong_usage(&error))?;
+            explain(&options, &words)
+        }
+        word @ ("run" | "wait" | "log" | "cancel") => Err(format!(
+            "this version has no `{word}` yet; `machine-lock <command>` runs a command, and \
+             `machine-lock -- {word}` a program of that name"
+        )),
+        _ => {
+            let (options, words) = parse(words.into_iter()).map_err(|error| wrong_usage(&error))?;
+            run(&options, &words)
+        }
     }
-    Ok(print(text.trim_end()))
 }
 
 fn main() {
-    let result = match parse(env::args_os().skip(1)) {
-        Err(message) => Err(format!("{message}\n{USAGE}")),
-        Ok(Action::Print(text)) => Ok(print(&text)),
-        Ok(Action::Status) => status(),
-        Ok(Action::Run {
-            kind,
-            timeout,
-            command,
-        }) => run(kind, timeout, command),
-    };
-    match result.unwrap_or_else(|message| End::Failed(2, message)) {
+    let words = env::args_os().skip(1).collect();
+    match dispatch(words).unwrap_or_else(|message| End::Failed(2, message)) {
         End::Exit(status) => exit(status),
         End::Signal(signal) => system::die_by(signal),
         End::Failed(status, message) => {

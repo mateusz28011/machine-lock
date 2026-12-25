@@ -1,21 +1,25 @@
-//! Runs the real program, each test on a lock file in its own temporary directory.
+//! Runs the real program, each test in a pool in its own temporary directory.
 //!
-//! Order is never proven by sleeping. A test waits for a file that a command writes, for the busy
-//! line, or for a waiter to refresh its ticket, and every wait gives up after `support::HANG`.
+//! Order is never proven by sleeping. A test waits for a file that a command writes or for the
+//! report that a command waits, and it reads the records of the pool. Every wait gives up after
+//! `support::HANG`.
 
 mod command_line;
-mod kinds;
+mod crash;
+mod inside;
 mod processes;
 mod queue;
+mod resources;
+mod rules;
+mod settings;
 #[cfg(unix)]
 mod signals;
 mod status;
 mod support;
-mod timeout;
 #[cfg(windows)]
 mod windows;
 
-/// Not a test: the program that the other tests run under the lock. See `support::helper`.
+/// Not a test: the program that the other tests run in the pool. See `support::helper`.
 #[test]
 fn helper() {
     support::helper();

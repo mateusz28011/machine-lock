@@ -11,11 +11,12 @@ use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
 
 use crate::support::{Job, Place, wait_until};
 
-/// The command and what it started end with the tool. They may take a moment longer than the lock.
+/// The command and what it started end with the tool. They may take a moment longer than
+/// the place.
 /// This prints how long that was, as far as one sample every millisecond can tell.
 #[test]
 fn when_the_tool_is_killed_its_whole_tree_ends() {
-    let place = Place::new();
+    let place = Place::with("slots 1");
     let mut words = place.helper("launch", "parent");
     words.extend(place.helper("beat", "child"));
     let mut command = place.tool();
@@ -62,11 +63,11 @@ fn an_interrupt_reaches_the_command_and_the_tool_passes_on_its_status() {
     let control_c_exit = 0xC000_013A_u32 as i32;
     job.exit_with(control_c_exit);
     assert!(!place.has("first", "done"));
-    place.start(&[], "go", "after").succeed();
+    place.start(&["--exclusive"], "go", "after").succeed();
 }
 
 #[test]
-fn a_command_that_goes_on_after_an_interrupt_keeps_its_tool_and_the_lock() {
+fn a_command_that_goes_on_after_an_interrupt_keeps_its_tool_and_its_place() {
     let place = Place::new();
     if let Some(job) = interrupted(&place, "insist", "ready") {
         place.assert_goes_on("first", job, 7);

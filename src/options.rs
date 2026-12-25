@@ -1,0 +1,262 @@
+//! What a command may ask for. The words are the same on the command line, in a project's rules and
+//! in the settings.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(into = "Value", try_from = "Value")]
+pub enum Amount {
+    Units(u64),
+    /// Whatever there is of it, also when the settings change.
+    All,
+}
+
+impl From<Amount> for Value {
+    fn from(amount: Amount) -> Value {
+        match amount {
+            Amount::Units(units) => units.into(),
+            Amount::All => "all".into(),
+        }
+    }
+}
+
+impl TryFrom<Value> for Amount {
+    type Error = String;
+
+    fn try_from(value: Value) -> Result<Self, String> {
+        match (value.as_u64(), value.as_str()) {
+            (Some(units), _) if units > 0 => Ok(Amount::Units(units)),
+            (_, Some("all")) => Ok(Amount::All),
+            _ => Err(format!("{value} is no amount of a resource")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Need {
+    /// Alone in the pool. Not the same as all of every resource: one may be added later.
+    Exclusive,
+    Use(BTreeMap<String, Amount>),
+}
+
+impl fmt::Display for Need {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let Need::Use(amounts) = self else {
+            return f.write_str("exclusive");
+        };
+        for (index, (name, amount)) in amounts.iter().enumerate() {
+            let comma = if index > 0 { "," } else { "" };
+            match amount {
+                Amount::Units(units) => write!(f, "{comma}{name}={units}")?,
+                Amount::All => write!(f, "{comma}{name}=all")?,
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn is_resource_name(name: &str) -> bool {
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    (1..=64).contains(&name.len()) && name.bytes().all(allowed)
+}
+
+/// `NAME[=N][,NAME[=N]...]`; N can be `all`.
+fn parse_amounts(text: &str) -> Result<BTreeMap<String, Amount>, String> {
+    let mut amounts = BTreeMap::new();
+    for part in text.split(',') {
+        let (name, amount) = part.split_once('=').unwrap_or((part, "1"));
+        if !is_resource_name(name) {
+            return Err(format!(
+                "'{part}' is no request; write it like cores=4 or cores=4,memory=8"
+            ));
+        }
+        let amount = match amount.parse() {
+            Ok(units) if units > 0 => Amount::Units(units),
+            _ if amount == "all" => Amount::All,
+            _ => {
+                return Err(format!(
+                    "'{part}' must ask for a whole number from 1 up, or all"
+                ));
+            }
+        };
+        if amounts.insert(name.to_owned(), amount).is_some() {
+            return Err(format!("{name} is asked for twice"));
+        }
+    }
+    Ok(amounts)
+}
+
+/// `exclusive`, or amounts as after `--use`.
+pub fn parse_need(text: &str) -> Result<Need, String> {
+    match text {
+        "exclusive" => Ok(Need::Exclusive),
+        _ => parse_amounts(text).map(Need::Use),
+    }
+}
+
+/// What one place, such as the command line or a rule, says. The rest is for the next place.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Options {
+    pub need: Option<Need>,
+    pub priority: Option<i64>,
+    /// `Some(None)` is an explicit "no limit".
+    pub timeout: Option<Option<Duration>>,
+    pub only_now: bool,
+    pub label: Option<String>,
+}
+
+impl Options {
+    /// Takes `word` if it is one of these options, and with `next` its value. False if it is not.
+    pub fn take(
+        &mut self,
+        word: &str,
+        next: &mut dyn FnMut() -> Option<String>,
+    ) -> Result<bool, String> {
+        let (name, mut given) = match word.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_owned())),
+            None => (word, None),
+        };
+        let mut value = |what: &str| {
+            let value = given.take().or_else(&mut *next);
+            value.ok_or(format!("{name} needs {what}"))
+        };
+        let wrong = |error: String| format!("{name}: {error}");
+        match name {
+            "--exclusive" => self.add(Need::Exclusive)?,
+            "--use" => {
+                let amounts = parse_amounts(&value("a resource, such as cores=4")?);
+                self.add(Need::Use(amounts.map_err(wrong)?))?;
+            }
+            "--all" => {
+                let resource = value("the name of a resource")?;
+                if !is_resource_name(&resource) {
+                    return Err(format!("--all: '{resource}' is no name of a resource"));
+                }
+                self.add(Need::Use([(resource, Amount::All)].into()))?;
+            }
+            "--priority" => {
+                let number = value("a number")?;
+                self.priority = Some(parse_priority(&number).map_err(wrong)?);
+            }
+            "--timeout" => {
+                let limit = value("a duration, such as 10m")?;
+                self.timeout = Some(duration::parse_limit(&limit).map_err(wrong)?);
+            }
+            "--try" => self.only_now = true,
+            "--label" => self.label = Some(value("a text")?),
+            _ => return Ok(false),
+        }
+        match given {
+            Some(_) => Err(format!("{name} takes no value")),
+            None => Ok(true),
+        }
+    }
+
+    fn add(&mut self, need: Need) -> Result<(), String> {
+        match (&mut self.need, need) {
+            (None, need) => self.need = Some(need),
+            (Some(Need::Exclusive), Need::Exclusive) => {}
+            (Some(Need::Use(all)), Need::Use(more)) => {
+                for (name, amount) in more {
+                    if all.insert(name.clone(), amount).is_some() {
+                        return Err(format!("{name} is asked for twice"));
+                    }
+                }
+            }
+            _ => {
+                return Err(
+                    "--exclusive already has everything; leave out --use and --all".to_owned(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The options of a rule, without a command.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut options = Options::default();
+        let mut words = text.split_whitespace().map(str::to_owned);
+        while let Some(word) = words.next() {
+            if !options.take(&word, &mut || words.next())? {
+                return Err(format!("unknown option {word}"));
+            }
+        }
+        Ok(options)
+    }
+}
+
+pub fn parse_priority(text: &str) -> Result<i64, String> {
+    text.parse()
+        .map_err(|_| format!("'{text}' is no whole number"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_read_and_shown() {
+        for (text, shown) in [
+            ("--exclusive", "exclusive"),
+            ("--use gpu", "gpu=1"),
+            ("--use=gpu", "gpu=1"),
+            ("--use cores=6,memory=8", "cores=6,memory=8"),
+            ("--use cores=6 --use memory=8", "cores=6,memory=8"),
+            ("--all gpu --use cores=2", "cores=2,gpu=all"),
+            ("--use port-5432", "port-5432=1"),
+        ] {
+            let need = Options::parse(text).unwrap().need.unwrap();
+            assert_eq!(need.to_string(), shown, "{text}");
+            assert_eq!(parse_need(shown), Ok(need.clone()));
+            let json = serde_json::to_string(&need).unwrap();
+            assert_eq!(serde_json::from_str::<Need>(&json).unwrap(), need, "{json}");
+        }
+    }
+
+    #[test]
+    fn the_other_options_are_read() {
+        let text = "--priority -3 --timeout=90s --label nightly --try";
+        let expected = Options {
+            need: None,
+            priority: Some(-3),
+            timeout: Some(Some(Duration::from_secs(90))),
+            only_now: true,
+            label: Some("nightly".to_owned()),
+        };
+        assert_eq!(Options::parse(text), Ok(expected));
+        let none = Options::parse("--timeout none").unwrap();
+        assert_eq!(none.timeout, Some(None));
+    }
+
+    #[test]
+    fn wrong_options_are_refused_with_the_reason() {
+        for (text, reason) in [
+            ("--use", "--use needs a resource"),
+            ("--use cores=0", "a whole number from 1 up"),
+            ("--use cores=-1", "a whole number from 1 up"),
+            ("--use cores=two", "a whole number from 1 up"),
+            ("--use cores=1,", "'' is no request"),
+            ("--use cores=1,cores=2", "cores is asked for twice"),
+            ("--use cores=1 --all cores", "cores is asked for twice"),
+            ("--use a/b", "'a/b' is no request"),
+            ("--exclusive --use cores=1", "--exclusive already has"),
+            ("--all gpu --exclusive", "--exclusive already has"),
+            ("--exclusive=yes", "--exclusive takes no value"),
+            ("--timeout 5", "--timeout: '5' needs a unit: 5s, 5m or 5h"),
+            ("--priority high", "--priority: 'high' is no whole number"),
+            ("--shared", "unknown option --shared"),
+            ("cargo", "unknown option cargo"),
+        ] {
+            let error = Options::parse(text).unwrap_err();
+            assert!(error.contains(reason), "{text}: {error}");
+        }
+    }
+}

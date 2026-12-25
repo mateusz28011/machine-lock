@@ -1,0 +1,608 @@
+//! `settings.toml`: what its owner decides for everybody in the pool.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use serde_json::{Value as Json, json};
+use toml_edit::{DocumentMut, Value, value};
+
+use crate::duration::{parse_limit, show_limit};
+use crate::options::{Amount, Need, is_resource_name, parse_need};
+use crate::project::Rule;
+use crate::schedule::{Order, Policy, SLOTS};
+
+/// The format that this program reads and writes, here and in the rest of the pool.
+pub const VERSION: i64 = 1;
+
+const CORES: &str = "cores";
+const MEMORY: &str = "memory";
+
+/// The settings with a fixed name. Resources and commands have the names that people give them.
+const KNOWN: [(&str, &str); 11] = [
+    ("queue", "order"),
+    ("queue", "backfill"),
+    ("queue", "max_passed"),
+    ("defaults", "use"),
+    ("defaults", "timeout"),
+    ("defaults", "answer_in"),
+    ("jobs", "overcommit"),
+    ("jobs", "variables"),
+    ("answer", "lines"),
+    ("answer", "keep_days"),
+    ("answer", "keep_mb"),
+];
+
+/// What the machine has, for the values that are `auto`.
+#[derive(Clone, Copy, Debug)]
+pub struct Machine {
+    pub cores: u64,
+    pub memory: u64,
+}
+
+impl Machine {
+    fn amount(&self, resource: &str) -> Option<u64> {
+        match resource {
+            SLOTS => Some((self.cores / 6).max(2)),
+            CORES => Some(self.cores),
+            // In GB as they are sold: a 64 GB machine shows a little less to its programs.
+            MEMORY => Some((self.memory + (1 << 29)) >> 30),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    machine: Machine,
+    pub policy: Policy,
+    pub need: Need,
+    pub timeout: Option<Duration>,
+    answer_in: Option<Duration>,
+    overcommit: f64,
+    /// Told to the command, besides `MACHINE_LOCK_JOBS`.
+    pub variables: Vec<String>,
+    lines: u64,
+    keep_days: u64,
+    keep_mb: u64,
+    pub commands: Vec<Rule>,
+    /// The resources whose capacity is the machine's.
+    auto: BTreeSet<String>,
+    /// The settings that the file gives, by their full names.
+    given: BTreeSet<String>,
+    /// Names in the file that say nothing to this version.
+    pub unknown: Vec<String>,
+}
+
+/// One line of `machine-lock settings`.
+pub struct Row {
+    pub name: String,
+    pub value: Json,
+    pub source: String,
+}
+
+impl Settings {
+    pub fn built_in(machine: Machine) -> Self {
+        let auto = [SLOTS, CORES, MEMORY];
+        let capacity = |name: &str| (name.to_owned(), machine.amount(name).unwrap_or(1));
+        Settings {
+            machine,
+            policy: Policy {
+                capacities: auto.iter().chain(&["gpu"]).map(|n| capacity(n)).collect(),
+                order: Order::Arrival,
+                backfill: false,
+                max_passed: Some(20),
+            },
+            need: Need::Use([(SLOTS.to_owned(), Amount::Units(1))].into()),
+            timeout: None,
+            answer_in: None,
+            overcommit: 2.0,
+            variables: ["CMAKE_BUILD_PARALLEL_LEVEL", "CARGO_BUILD_JOBS"]
+                .map(str::to_owned)
+                .to_vec(),
+            lines: 20,
+            keep_days: 7,
+            keep_mb: 500,
+            commands: Vec::new(),
+            auto: auto.map(str::to_owned).into(),
+            given: BTreeSet::new(),
+            unknown: Vec::new(),
+        }
+    }
+
+    /// Reads the text of a settings file. An empty one leaves everything as it is built in.
+    pub fn parse(text: &str, machine: Machine) -> Result<Self, String> {
+        let mut settings = Settings::built_in(machine);
+        let document: DocumentMut = text.parse().map_err(|error| format!("{error}"))?;
+        check_version(document.get("version").map(|item| item.as_integer()))?;
+        for (section, item) in document.iter().filter(|(name, _)| *name != "version") {
+            let Some(table) = item.as_table_like() else {
+                settings.unknown.push(section.to_owned());
+                continue;
+            };
+            for (key, item) in table.iter() {
+                let name = format!("{section}.{key}");
+                let known = match item.as_value() {
+                    Some(value) => settings
+                        .apply(section, key, value)
+                        .map_err(|error| format!("{name} {error}"))?,
+                    None => false,
+                };
+                if known {
+                    settings.given.insert(name);
+                } else {
+                    settings.unknown.push(name);
+                }
+            }
+        }
+        Ok(settings)
+    }
+
+    /// Takes one setting. False if there is none of that name.
+    fn apply(&mut self, section: &str, key: &str, value: &Value) -> Result<bool, String> {
+        match (section, key) {
+            ("resources", _) => self.set_resource(key, value)?,
+            ("commands", _) => {
+                let rule = value.as_str().ok_or("must be options in quotes")?;
+                self.commands.push(Rule::parse(key, rule)?);
+            }
+            ("queue", "order") => {
+                self.policy.order = match value.as_str() {
+                    Some("arrival") => Order::Arrival,
+                    Some("fair") => Order::Fair,
+                    _ => return Err("must be \"arrival\" or \"fair\"".to_owned()),
+                }
+            }
+            ("queue", "backfill") => {
+                self.policy.backfill = value.as_bool().ok_or("must be true or false")?;
+            }
+            ("queue", "max_passed") => {
+                self.policy.max_passed = match value.as_str() {
+                    Some("none") => None,
+                    _ => {
+                        let number = value.as_integer().and_then(|n| u32::try_from(n).ok());
+                        Some(number.ok_or("must be a whole number from 0 up, or \"none\"")?)
+                    }
+                }
+            }
+            ("defaults", "use") => {
+                let text = value
+                    .as_str()
+                    .ok_or("must be a text like \"slots=1\" or \"exclusive\"")?;
+                self.need = parse_need(text).map_err(|error| format!("is wrong: {error}"))?;
+            }
+            ("defaults", "timeout") => self.timeout = limit(value)?,
+            ("defaults", "answer_in") => self.answer_in = limit(value)?,
+            ("jobs", "overcommit") => {
+                let number = value
+                    .as_float()
+                    .or(value.as_integer().map(|number| number as f64));
+                self.overcommit = number
+                    .filter(|number| number.is_finite() && *number > 0.0)
+                    .ok_or("must be a number above 0")?;
+            }
+            ("jobs", "variables") => {
+                self.variables = names(value).ok_or("must be a list of names of variables")?;
+            }
+            ("answer", "lines") => self.lines = whole(value)?,
+            ("answer", "keep_days") => self.keep_days = whole(value)?,
+            ("answer", "keep_mb") => self.keep_mb = whole(value)?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn set_resource(&mut self, name: &str, value: &Value) -> Result<(), String> {
+        if !is_resource_name(name) {
+            return Err("is no name for a resource; use letters, digits, - and _".to_owned());
+        }
+        let own = self.machine.amount(name);
+        let capacity = match (value.as_str(), own) {
+            (Some("auto"), Some(own)) => {
+                self.auto.insert(name.to_owned());
+                own
+            }
+            (Some("auto"), None) => {
+                return Err(format!(
+                    "must be a number; only {SLOTS}, {CORES} and {MEMORY} can be \"auto\""
+                ));
+            }
+            _ => {
+                self.auto.remove(name);
+                whole(value)?
+            }
+        };
+        self.policy.capacities.insert(name.to_owned(), capacity);
+        Ok(())
+    }
+
+    /// Changes one setting in the text of a settings file and leaves the rest of it as it is.
+    /// Returns the new text and the full name of the setting.
+    pub fn change(&self, text: &str, name: &str, new: &str) -> Result<(String, String), String> {
+        let (section, key) = self.find(name)?;
+        let mut document: DocumentMut = text.parse().map_err(|error| format!("{error}"))?;
+        let table = document
+            .entry(section)
+            .or_insert(toml_edit::table())
+            .as_table_like_mut()
+            .ok_or(format!("{section} is no section"))?;
+        // What is no number, true, false or list is a text.
+        let mut new = match new.parse::<Value>() {
+            Ok(value) if !value.is_datetime() && !value.is_inline_table() => value,
+            _ => new.into(),
+        };
+        if let Some(old) = table.get(key).and_then(|item| item.as_value()) {
+            // A comment behind the value stays.
+            *new.decor_mut() = old.decor().clone();
+        }
+        table.insert(key, value(new));
+        let text = document.to_string();
+        let full_name = format!("{section}.{key}");
+        let changed = Settings::parse(&text, self.machine)?;
+        if !changed.given.contains(&full_name) {
+            return Err(no_setting(name));
+        }
+        Ok((text, full_name))
+    }
+
+    /// The section and the key of a setting. The section can be left out where that is clear.
+    fn find<'a>(&self, name: &'a str) -> Result<(&'a str, &'a str), String> {
+        if let Some((section, key)) = name.split_once('.')
+            && !key.is_empty()
+        {
+            return Ok((section, key));
+        }
+        if let Some((section, key)) = KNOWN.iter().find(|(_, key)| *key == name) {
+            return Ok((section, key));
+        }
+        if self.policy.capacities.contains_key(name) {
+            return Ok(("resources", name));
+        }
+        Err(no_setting(name))
+    }
+
+    /// How many jobs a build with this need should start.
+    pub fn jobs(&self, need: &Need) -> u64 {
+        let capacity = |name: &str| self.policy.capacities.get(name).copied().unwrap_or(0);
+        // The owner may have left some cores out, or paused them.
+        let cores = match capacity(CORES) {
+            0 => self.machine.cores,
+            cores => cores,
+        };
+        let asked = |name: &str| match need {
+            Need::Use(amounts) => amounts.get(name).copied(),
+            Need::Exclusive => Some(Amount::All),
+        };
+        let share = match (asked(CORES), asked(SLOTS)) {
+            (Some(Amount::Units(units)), _) => return units,
+            (Some(Amount::All), _) | (_, Some(Amount::All)) => cores,
+            (None, slots) => {
+                let slots = match slots {
+                    Some(Amount::Units(units)) => units,
+                    _ => 1,
+                };
+                let share = cores as f64 * slots as f64 / capacity(SLOTS).max(1) as f64;
+                (self.overcommit * share) as u64
+            }
+        };
+        let by_memory = self.machine.memory / 2_000_000_000;
+        share.min(cores).min(by_memory).max(1)
+    }
+
+    /// Every setting in use.
+    pub fn rows(&self) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for (name, capacity) in &self.policy.capacities {
+            rows.push(self.row("resources", name, json!(capacity)));
+        }
+        let max_passed = match self.policy.max_passed {
+            Some(number) => json!(number),
+            None => json!("none"),
+        };
+        let order = match self.policy.order {
+            Order::Arrival => "arrival",
+            Order::Fair => "fair",
+        };
+        let values = [
+            json!(order),
+            json!(self.policy.backfill),
+            max_passed,
+            json!(self.need.to_string()),
+            json!(show_limit(self.timeout)),
+            json!(show_limit(self.answer_in)),
+            json!(self.overcommit),
+            json!(self.variables),
+            json!(self.lines),
+            json!(self.keep_days),
+            json!(self.keep_mb),
+        ];
+        for ((section, key), value) in KNOWN.into_iter().zip(values) {
+            rows.push(self.row(section, key, value));
+        }
+        for rule in &self.commands {
+            rows.push(self.row("commands", &rule.key, json!(rule.text)));
+        }
+        rows
+    }
+
+    fn row(&self, section: &str, key: &str, value: Json) -> Row {
+        let name = format!("{section}.{key}");
+        let mut source = match self.given.contains(&name) {
+            true => "settings.toml",
+            false => "built in",
+        }
+        .to_owned();
+        if section == "resources" && self.auto.contains(key) {
+            source += match key {
+                SLOTS => ", auto: one per 6 cores, at least 2",
+                _ => ", auto: what the machine has",
+            };
+        }
+        Row {
+            name,
+            value,
+            source,
+        }
+    }
+}
+
+fn no_setting(name: &str) -> String {
+    format!(
+        "there is no setting named {name}; `machine-lock settings` lists them, and \
+         `machine-lock set resources.NAME N` adds a resource"
+    )
+}
+
+/// `version` is `Some(None)` when it is there and no number.
+fn check_version(version: Option<Option<i64>>) -> Result<(), String> {
+    match version {
+        None => Ok(()),
+        Some(Some(version)) if (1..=VERSION).contains(&version) => Ok(()),
+        Some(Some(version)) if version > VERSION => Err(too_new(version)),
+        Some(_) => Err(format!("version must be {VERSION}")),
+    }
+}
+
+pub fn too_new(version: i64) -> String {
+    format!("it is of version {version}, and this machine-lock knows {VERSION}; update it")
+}
+
+fn limit(value: &Value) -> Result<Option<Duration>, String> {
+    let text = value
+        .as_str()
+        .ok_or("must be a duration in quotes, like \"10m\", or \"none\"")?;
+    parse_limit(text).map_err(|error| format!("is wrong: {error}"))
+}
+
+fn whole(value: &Value) -> Result<u64, String> {
+    let number = value.as_integer().and_then(|n| u64::try_from(n).ok());
+    number.ok_or("must be a whole number from 0 up".to_owned())
+}
+
+/// A list, or a text with commas, which is easier to give to `set`.
+fn names(value: &Value) -> Option<Vec<String>> {
+    let names: Vec<String> = match (value.as_array(), value.as_str()) {
+        (Some(array), _) => {
+            let names = array.iter().map(|name| name.as_str().map(str::to_owned));
+            names.collect::<Option<_>>()?
+        }
+        (_, Some("")) => Vec::new(),
+        (_, Some(text)) => text.split(',').map(str::to_owned).collect(),
+        _ => return None,
+    };
+    let is_name = |name: &String| {
+        let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        !name.is_empty() && name.bytes().all(allowed)
+    };
+    names.iter().all(is_name).then_some(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LAPTOP: Machine = Machine {
+        cores: 12,
+        memory: 64 << 30,
+    };
+
+    fn row(settings: &Settings, name: &str) -> (String, String) {
+        let rows = settings.rows();
+        let row = rows.iter().find(|row| row.name == name).expect(name);
+        (row.value.to_string(), row.source.clone())
+    }
+
+    #[test]
+    fn an_empty_file_leaves_the_defaults() {
+        let settings = Settings::parse("", LAPTOP).unwrap();
+        for (name, value) in [
+            ("resources.slots", "2"),
+            ("resources.cores", "12"),
+            ("resources.memory", "64"),
+            ("resources.gpu", "1"),
+            ("queue.order", "\"arrival\""),
+            ("queue.backfill", "false"),
+            ("queue.max_passed", "20"),
+            ("defaults.use", "\"slots=1\""),
+            ("defaults.timeout", "\"none\""),
+            ("defaults.answer_in", "\"none\""),
+            ("jobs.overcommit", "2.0"),
+            ("answer.lines", "20"),
+            ("answer.keep_days", "7"),
+            ("answer.keep_mb", "500"),
+        ] {
+            let (is, source) = row(&settings, name);
+            assert_eq!(is, value, "{name}");
+            assert!(source.starts_with("built in"), "{name}: {source}");
+        }
+        let server = Machine {
+            cores: 128,
+            memory: 1,
+        };
+        let settings = Settings::parse("", server).unwrap();
+        assert_eq!(settings.policy.capacities[SLOTS], 21);
+    }
+
+    #[test]
+    fn a_file_changes_what_it_names() {
+        let text = r#"
+            version = 1
+            [resources]
+            slots = 500
+            cores = "auto"
+            licenses = 3
+            [queue]
+            order = "fair"
+            max_passed = "none"
+            [defaults]
+            use = "exclusive"
+            timeout = "10m"
+            [jobs]
+            overcommit = 1
+            variables = ["MAKE_JOBS"]
+            [commands]
+            "cargo bench" = "--exclusive"
+            [later]
+            thing = 1
+            [answer]
+            colour = "red"
+        "#;
+        let settings = Settings::parse(text, LAPTOP).unwrap();
+        for (name, value, source) in [
+            ("resources.slots", "500", "settings.toml"),
+            (
+                "resources.cores",
+                "12",
+                "settings.toml, auto: what the machine has",
+            ),
+            ("resources.licenses", "3", "settings.toml"),
+            ("queue.order", "\"fair\"", "settings.toml"),
+            ("queue.backfill", "false", "built in"),
+            ("queue.max_passed", "\"none\"", "settings.toml"),
+            ("defaults.use", "\"exclusive\"", "settings.toml"),
+            ("defaults.timeout", "\"10m\"", "settings.toml"),
+            ("jobs.overcommit", "1.0", "settings.toml"),
+            ("jobs.variables", "[\"MAKE_JOBS\"]", "settings.toml"),
+            ("commands.cargo bench", "\"--exclusive\"", "settings.toml"),
+        ] {
+            let expected = (value.to_owned(), source.to_owned());
+            assert_eq!(row(&settings, name), expected, "{name}");
+        }
+        assert_eq!(settings.unknown, ["later.thing", "answer.colour"]);
+    }
+
+    #[test]
+    fn a_wrong_file_is_refused_with_the_place() {
+        for (text, reason) in [
+            ("resources.slots = -1", "resources.slots must be a whole"),
+            ("resources.slots = 1.5", "resources.slots must be a whole"),
+            ("resources.gpu = \"auto\"", "resources.gpu must be a number"),
+            ("resources.\"a b\" = 1", "resources.a b is no name"),
+            ("queue.order = \"random\"", "queue.order must be"),
+            ("queue.backfill = \"yes\"", "queue.backfill must be"),
+            ("queue.max_passed = -1", "queue.max_passed must be"),
+            ("defaults.use = 1", "defaults.use must be a text"),
+            (
+                "defaults.use = \"slots\\n\"",
+                "defaults.use is wrong: 'slots",
+            ),
+            ("defaults.timeout = 5", "defaults.timeout must be"),
+            ("defaults.timeout = \"5\"", "'5' needs a unit"),
+            ("jobs.overcommit = 0", "jobs.overcommit must be"),
+            ("jobs.variables = [\"A=B\"]", "jobs.variables must be"),
+            (
+                "commands.make = \"--fast\"",
+                "commands.make is wrong: unknown option",
+            ),
+            ("commands.make = 5", "commands.make must be options"),
+            ("version = 2", "it is of version 2"),
+            ("version = \"x\"", "version must be 1"),
+            ("[queue", "line 1"),
+        ] {
+            let error = Settings::parse(text, LAPTOP).unwrap_err();
+            assert!(error.contains(reason), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn one_setting_is_changed_and_the_rest_of_the_file_stays() {
+        let text = "# mine\n[resources]\nslots = 4 # two for me\n";
+        let settings = Settings::parse(text, LAPTOP).unwrap();
+        for (name, value, expected) in [
+            (
+                "slots",
+                "20",
+                "# mine\n[resources]\nslots = 20 # two for me\n",
+            ),
+            (
+                "resources.slots",
+                "auto",
+                "# mine\n[resources]\nslots = \"auto\" # two for me\n",
+            ),
+            (
+                "resources.tape",
+                "3",
+                "# mine\n[resources]\nslots = 4 # two for me\ntape = 3\n",
+            ),
+            (
+                "backfill",
+                "true",
+                "# mine\n[resources]\nslots = 4 # two for me\n\n[queue]\nbackfill = true\n",
+            ),
+            (
+                "commands.cargo bench",
+                "--exclusive",
+                "# mine\n[resources]\nslots = 4 # two for me\n\n[commands]\n\
+                 \"cargo bench\" = \"--exclusive\"\n",
+            ),
+        ] {
+            let (new, _) = settings.change(text, name, value).unwrap();
+            assert_eq!(new, expected, "{name}");
+        }
+        for (name, value, reason) in [
+            ("slot", "1", "there is no setting named slot;"),
+            ("queue.slots", "1", "there is no setting named queue.slots;"),
+            ("slots", "many", "resources.slots must be a whole number"),
+            ("timeout", "10", "defaults.timeout must be a duration"),
+            ("order", "first", "queue.order must be"),
+            ("version", "1", "there is no setting named version;"),
+        ] {
+            let error = settings.change(text, name, value).unwrap_err();
+            assert!(error.contains(reason), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_build_gets_its_share_of_the_jobs() {
+        let server = Machine {
+            cores: 128,
+            memory: 512 << 30,
+        };
+        let small = Machine {
+            cores: 12,
+            memory: 8 << 30,
+        };
+        for (machine, settings, need, jobs) in [
+            // Two at once: twice half of the cores is all of them.
+            (LAPTOP, "", "slots=1", 12),
+            (LAPTOP, "resources.slots = 6", "slots=1", 4),
+            (LAPTOP, "resources.slots = 6", "slots=3", 12),
+            (LAPTOP, "resources.slots = 6", "slots=all", 12),
+            (LAPTOP, "resources.slots = 6", "gpu=1", 4),
+            (LAPTOP, "resources.slots = 6", "exclusive", 12),
+            (LAPTOP, "resources.slots = 6", "slots=1,cores=5", 5),
+            (LAPTOP, "resources.slots = 6", "cores=all", 12),
+            (LAPTOP, "resources.slots = 500", "slots=1", 1),
+            (LAPTOP, "resources.slots = 0", "exclusive", 12),
+            (LAPTOP, "resources.cores = 10", "exclusive", 10),
+            (LAPTOP, "jobs.overcommit = 1", "slots=1", 6),
+            (server, "", "slots=1", 12),
+            (server, "", "exclusive", 128),
+            (small, "", "exclusive", 4),
+            (small, "", "cores=8", 8),
+        ] {
+            let settings = Settings::parse(settings, machine).unwrap();
+            let need = parse_need(need).unwrap();
+            assert_eq!(settings.jobs(&need), jobs, "{need}");
+        }
+    }
+}
