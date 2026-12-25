@@ -130,6 +130,7 @@ A file .machine-lock.toml in a repository says the same about the commands of th
   \"cargo bench\" = \"--exclusive\"
   \"./gradlew\" = \"--use cores=6,memory=8\"
 
+A rule that asks for more than there is takes all there is; on the command line that is an error.
 The command line goes before the project, and the project before the settings. `machine-lock explain
 <command>` says which of them counted.";
 
@@ -287,6 +288,9 @@ fn run(options: &Options, words: &[OsString]) -> Result<End, String> {
     let (pool, mut request) = resolve(options, words)?;
     if pool.outer(&request)?.is_some() {
         return Ok(system::run_without_lock(command));
+    }
+    if let Some(note) = &request.note {
+        say(note);
     }
     // Only shown, so it does not matter if the system refuses to tell.
     request.owner = owner::find(&pool.settings.wrappers).ok().flatten();

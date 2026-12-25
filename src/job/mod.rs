@@ -148,7 +148,7 @@ fn find_owner(options: &Options, settings: &Settings) -> Result<io::Result<Optio
 
 pub fn run(args: &[OsString]) -> Result<End, String> {
     let begun = Instant::now();
-    let (options, _) = parse(args)?;
+    let (options, words) = parse(args)?;
     // With `--json` there is an object on stdout whatever happens.
     let no_job = |status, state, reason: String| match options.json {
         true => {
@@ -186,6 +186,12 @@ pub fn run(args: &[OsString]) -> Result<End, String> {
     };
     let mut watch = Watch::new(id, &pool, limit.map(|limit| begun + limit));
     watch.json = options.json;
+    // The supervisor has found the same, and has no way to say it.
+    let folder = std::env::current_dir().unwrap_or_default();
+    let request = pool.resolve(&options.common, &crate::texts(&words), &folder);
+    if let Some(note) = request.ok().and_then(|request| request.note) {
+        watch.mention(&note);
+    }
     watch.announce_and_answer(why, is_refused)
 }
 

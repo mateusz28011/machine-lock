@@ -9,6 +9,7 @@ use crate::owner::Owner;
 use crate::project::{self, Project};
 use crate::record::{Origin, Record, State};
 use crate::rules::{Search, words_for_a_rule};
+use crate::schedule;
 use crate::settings::Settings;
 
 /// A pass reads the records of everybody, so a very long command line is cut in them.
@@ -30,6 +31,10 @@ pub struct Request {
     pub sources: [String; 4],
     /// Whether anybody asked for this need, or it is only the default.
     pub own_need: bool,
+    /// Whether the rule of a project asks for it, which can name things that nobody has set up here.
+    pub is_of_project: bool,
+    /// What the rule asks for that is not on this machine, and what becomes of that.
+    pub note: Option<String>,
     /// Who said what it needs, or could say it.
     pub origin: Origin,
     project: String,
@@ -83,6 +88,8 @@ impl Request {
             rule: rule.map(|(words, file)| (words, file.to_string_lossy().into_owned())),
             is_whole,
         };
+        let is_rule = options.need.is_none() && of_all;
+        let is_of_project = is_rule && found.as_ref().is_some_and(|found| found.is_of_project);
         let mut places = vec![("the command line".to_owned(), options.clone())];
         places.extend(found.into_iter().flat_map(|found| found.says));
 
@@ -90,6 +97,11 @@ impl Request {
         let need = first(&places, |options| options.need.clone());
         let own_need = need.is_some();
         let (need, need_from) = need.unwrap_or_else(|| (settings.need.clone(), default()));
+        let (need, note) = match is_rule {
+            true => schedule::fit(&need, is_of_project, &settings.policy),
+            false => (need, None),
+        };
+        let note = note.map(|note| format!("{need_from} asks for {note}"));
         let priority = first(&places, |options| options.priority);
         let (priority, priority_from) = priority.unwrap_or_else(|| (0, default()));
         let timeout = first(&places, |options| options.timeout);
@@ -107,6 +119,8 @@ impl Request {
             label: label.map(|(label, _)| label.chars().take(LONGEST_LABEL).collect()),
             sources: [need_from, priority_from, timeout_from, run_limit_from],
             own_need,
+            is_of_project,
+            note,
             origin,
             project: project.root.to_string_lossy().into_owned(),
             folder: folder.to_string_lossy().into_owned(),

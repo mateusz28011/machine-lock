@@ -314,15 +314,18 @@ pub fn explain(pool: &Pool, request: &Request, is_inside: bool, now: &str) -> St
         true => "not set, so that what it starts gets its own".to_owned(),
         false => pool.settings.jobs(&request.need).to_string(),
     };
+    let note = request.note.as_ref();
+    let note = note.map(|note| format!("\nnote        {note}"));
     format!(
         "asks for    {}  ({need})\n\
          priority    {}  ({priority})\n\
          timeout     {}  ({timeout})\n\
          build jobs  {jobs}\n\
-         now         {now}",
+         now         {now}{}",
         request.need,
         request.priority,
         show_limit(request.timeout),
+        note.unwrap_or_default()
     )
 }
 

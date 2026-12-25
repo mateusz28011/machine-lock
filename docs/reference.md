@@ -290,8 +290,9 @@ interpreters = ["sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3"]
 - With less room than before, whoever runs goes on, and nobody new starts until there is room.
 - `machine-lock set slots 0` pauses the queue: what runs goes on, what waits stays. Another resource
   set to 0 pauses only the commands that ask for it by name.
-- A command that asks for more than there is of something is refused. If it already waits when the
-  number is lowered, it ends with status 2 and the reason.
+- A command line that asks for more than there is of something, or for a resource that is not in the settings,
+  is refused. If a command already waits when the number is lowered below what it asks for, it ends with
+  status 2 and the reason. With a rule [it is different](#rules-for-commands).
 
 ### Who goes first
 
@@ -344,6 +345,10 @@ says the same for all projects:
   would be too short for all of them, and its `--use none`, because the others do not queue for themselves.
 - `machine-lock explain <command>` names the rules that count. They are the same for `run` and for
   [the hook](#the-hook).
+- A repository can come to a machine that has less than its rules ask for. A rule for `cores=12` then takes all
+  the cores there are, and `run` says so in a line; the same goes for every resource, and for the rules in the
+  settings. A resource that only the file of the project names, such as `simulator=1`, counts as 1 until
+  somebody says how many there are: `machine-lock set resources.simulator 2`.
 - The value is options as on the command line. Put a text with spaces in quotes:
   `"make" = "--exclusive --label 'timing suite'"`.
 - The file is looked for from the current folder up to the root of the repository. The nearest one with

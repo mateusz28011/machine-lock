@@ -272,3 +272,53 @@ fn a_command_in_a_folder_that_is_gone_still_runs() {
     Job::new(command).succeed();
     assert!(place.has("homeless", "done"));
 }
+
+#[test]
+fn a_rule_that_asks_for_more_than_this_machine_has_takes_all_of_it() {
+    let place = Place::with("resources.cores 8\nresources.memory 64");
+    let program = place.helper("go", "ruled").remove(0);
+    let rule = |need: &str| {
+        let rule = format!("[commands]\n'{}' = '--use {need}'\n", program.display());
+        fs::write(place.root.join(".machine-lock.toml"), rule).unwrap();
+    };
+    rule("cores=12");
+    let mut wrapped = place.start(&[], "hold", "ruled");
+    place.wait_for("ruled", "started");
+    // It has all of them, and is told that number.
+    assert_eq!(place.told("ruled", "MACHINE_LOCK_JOBS"), "8");
+    let (mut other, report) = place.queue_up(&["--use", "cores=1"], "go", "other");
+    assert!(report.contains("all of cores is taken"), "{report}");
+    place.release("ruled");
+    wrapped.succeed();
+    other.succeed();
+    let note = "asks for cores=12, and takes all 8 there are\n";
+    assert!(wrapped.messages.contains(note), "{}", wrapped.messages);
+    let answer = place.run(&[], "go", "job").output().unwrap();
+    let answer = String::from_utf8_lossy(&answer.stdout).into_owned();
+    assert!(
+        answer.contains(note) && answer.contains("passed"),
+        "{answer}"
+    );
+    // On the command line it is a mistake.
+    let mut never = place.start(&["--use", "cores=12"], "go", "never");
+    never.exit_with(2);
+
+    // What nobody has set up is there once, for those with a rule.
+    rule("simulator=1");
+    let first = place.hold(&[], "first");
+    let (mut second, report) = place.queue_up(&[], "go", "second");
+    assert!(
+        report.contains("needs simulator=1, 0 of 1 free"),
+        "{report}"
+    );
+    place.assert_waits("second");
+    place.let_go("first", first);
+    second.succeed();
+    let hint = "so that counts as 1; machine-lock set resources.simulator N";
+    assert!(second.messages.contains(hint), "{}", second.messages);
+    let mut never = place.start(&["--use", "simulator=1"], "go", "never");
+    never.exit_with(2);
+    let reason = "there is no resource named simulator";
+    assert!(never.messages.contains(reason), "{}", never.messages);
+    assert!(!place.has("never", "started"));
+}
