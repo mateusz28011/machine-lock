@@ -11,7 +11,8 @@ folder that has the packages and their `SHA256SUMS`:
 
     curl -fsSL https://github.com/mateusz28011/machine-lock/releases/latest/download/install.sh | MACHINE_LOCK_BIN=/opt/tools sh
 
-With Rust 1.89 or newer you can build it: `cargo install --locked --git https://github.com/mateusz28011/machine-lock`.
+With Rust 1.89 or newer you can build it:
+`cargo install --locked --git https://github.com/mateusz28011/machine-lock`.
 
 **The plugin.** `machine-lock setup` calls the plugin commands of `claude`, `codex` and `agy`, whichever are in
 the `PATH`; `machine-lock setup codex` only those of one. It can be called again at any time. A session that
@@ -58,12 +59,13 @@ each call, add it to the list in `rules.wrappers`, which `machine-lock settings`
 `MACHINE_LOCK_REQUESTER` names the process. With `--outlive-session` the
 job goes on by itself. A job inside another command ends with that command in any case.
 
-**Cancel.** `machine-lock cancel 6 7` stops jobs with the processes that they started. They are asked to end,
-and after 10 seconds (`jobs.stop_after`) they are killed. Then the jobs that were started inside of them end
-in the same way, and `cancel` answers when all have ended. If something does not end even so, `cancel` names
-it and ends with status 2. A job of another session that is still there goes on, unless you say
-`cancel --force`: somebody waits for its result. A process that has left the process group of the job lives on; on Windows none
-can. `cancel` works only for jobs. It says which process runs any other command, and leaves it alone.
+**Cancel.** `machine-lock cancel 6 7` stops jobs with the processes that they started. They are asked to
+end, and after 10 seconds (`jobs.stop_after`) they are killed. Then the jobs that were started inside of
+them end in the same way, and `cancel` answers when all have ended. If something does not end even so,
+`cancel` names it and ends with status 2. A job of another session that is still there goes on, unless you
+say `cancel --force`: somebody waits for its result. A process that has left the process group of the job
+lives on; on Windows none can. `cancel` works only for jobs. It says which process runs any other command,
+and leaves it alone.
 
 **Twice the same.** The same command in the same folder can run twice. `run` says so when another one is
 still there, and does not stop you.
@@ -74,8 +76,8 @@ without `machine-lock` if it does little.
 
 **The process that watches over a job is killed** with `kill -9`, or the system runs out of memory. The
 result is then unknown, and `wait` says so with status 125: look at `machine-lock status` and at what the
-command has left before you start it again. On macOS and Linux the command may run on
-and keep its place; `machine-lock cancel` stops it then too, and ends with status 2 if it cannot. On Windows it is ended.
+command has left before you start it again. On macOS and Linux the command may run on and keep its place;
+`machine-lock cancel` stops it then too, and ends with status 2 if it cannot. On Windows it is ended.
 
 **For programs.** With `--json`, `run` and `wait` print one object on stdout, and everything else on stderr:
 
@@ -140,22 +142,23 @@ before it: `machine-lock -- status`.
       6  cores=6              12s  npx vitest run  (/work/web, job of codex 4802)
          1 ahead · needs cores=6, 4 of 12 free · in the way: 3 (4m, silent for 2m), 4 (1m)
 
-The numbers are those of the commands. They only go up and are never used again. At the end is who
-started the command, and `job` if it was with `run`. A job that prints nothing for a minute or more is
-`silent`: it may hang, or just say little. The line `machine` counts everything on it, so a load far above
-what is in use comes from commands that were started without `machine-lock`. `--recent` adds the 20 jobs that ended last, with
-their results and how long each waited and ran. `--json` has the same for programs.
+The numbers are those of the commands. They only go up and are never used again. At the end is who started
+the command, and `job` if it was with `run`. A job that prints nothing for a minute or more is `silent`: it
+may hang, or just say little. The line `machine` counts everything on it, so a load far above what is in use
+comes from commands that were started without `machine-lock`. `--recent` adds the 20 jobs that ended last,
+with their results and how long each waited and ran. `--json` has the same for programs.
 
 A command without `run` tells the same on stderr when it has to wait, and says when it starts:
 
     machine-lock: 14 waiting · 1 ahead · needs cores=6, 4 of 12 free · in the way: 11 (3m), 12
     machine-lock: 14 running · waited 3m 18s
 
-`machine-lock priority 14 5` lets a waiting command go first. `machine-lock explain <command>` says what
-a command would ask for, who says so, and what it would wait for; `explain run <command>` also when
-`run` would answer and with whom the job would end. It runs nothing. Its first line has always this
-form, so that scripts can read it: `asks for`, spaces, what is asked for, such as `cores=6,slots=1`,
-`exclusive`, `exclusive,port=1` or `none`, two spaces, and in brackets who says so, which is `(the default)` if nobody does.
+`machine-lock priority 14 5` lets a waiting command go first. `machine-lock explain <command>` says what a
+command would ask for, who says so, and what it would wait for; `explain run <command>` also when `run`
+would answer and with whom the job would end. It runs nothing. Its first line has always this form, so that
+scripts can read it: `asks for`, spaces, what is asked for, such as `cores=6,slots=1`, `exclusive`,
+`exclusive,port=1` or `none`, two spaces, and in brackets who says so, which is `(the default)` if nobody
+does.
 
 ## The pool
 
@@ -251,11 +254,11 @@ count.
 
 ### How many build jobs
 
-The command finds in `MACHINE_LOCK_JOBS` how many parallel jobs it should start: the cores that it
-asked for, or else its share of the cores by slots, times `overcommit`. Builds seldom keep all their
-jobs busy, so twice the share is a good start. The share is never more than the cores there are, nor
-than one job per 2 GB of memory (`jobs.memory`). Who asks for a number of cores gets that number: `--use cores=8` means
-8 jobs, however little memory there is.
+The command finds in `MACHINE_LOCK_JOBS` how many parallel jobs it should start: the cores that it asked
+for, or else its share of the cores by slots, times `overcommit`. Builds seldom keep all their jobs busy, so
+twice the share is a good start. The share is never more than the cores there are, nor than one job per 2 GB
+of memory (`jobs.memory`). Who asks for a number of cores gets that number: `--use cores=8` means 8 jobs,
+however little memory there is.
 
 The same number is in the variables that `jobs.variables` lists. One that you have set yourself stays
 as it is, and if you have set `MACHINE_LOCK_JOBS`, the others get your number. Vitest 4 reads
