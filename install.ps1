@@ -39,7 +39,8 @@
         $unpacked = Join-Path $work "$package\machine-lock.exe"
         $new = & $unpacked --version
         if ($LASTEXITCODE -ne 0) { throw 'the new program does not run here; nothing was installed' }
-        $old = if (Test-Path -LiteralPath $program) { try { & $program --version } catch { 'a program that does not run' } }
+        $old = if (Test-Path -LiteralPath $program) { try { & $program --version } catch { } }
+        if (-not $old -and (Test-Path -LiteralPath $program)) { $old = 'a program that does not run' }
         if ($old -and (& $hash $program) -eq (& $hash $unpacked)) { "$new is the newest, in $folder" }
         else {
             # All that can take long or fail comes before the change itself, which is two names.
@@ -73,8 +74,8 @@
                 [Environment]::SetEnvironmentVariable('MACHINE_LOCK_INSTALLED', $null, 'User')
             }
             $env:Path += ";$folder"
-            "$folder is on your Path now; terminals and agents that run already have to be started again to see it"
+            "$folder is on your Path now. Terminals and agents that run already have to be started again to see it."
         }
     }
-    if (-not $old) { 'Then call `machine-lock setup`: it teaches Claude Code, Codex and Antigravity to use it.' }
+    if (-not $old) { 'Then call `machine-lock setup` in a new terminal: it teaches Claude Code, Codex and Antigravity to use it.' }
 }
