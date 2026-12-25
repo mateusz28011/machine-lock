@@ -35,8 +35,8 @@ a command asks for by default, so jobs with `cores=1` run side by side until the
 | A result is a time, or a test fails only beside others | `--exclusive` for that command alone |
 | Two commands fight over a port, a device or a licence | `machine-lock set resources.simulator 1`, then `--use slots=1,simulator=1` for both |
 
-While an exclusive job waits and runs, everybody else stands still. Split the few tests that need it from
-the rest of the suite.
+While an exclusive job runs, everybody else stands still, and usually already while it waits. Split the few
+tests that need it from the rest of the suite.
 
 ## 3. Then the machine
 
