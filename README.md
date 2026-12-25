@@ -133,11 +133,12 @@ priority.
 
 The command finds in `MACHINE_LOCK_JOBS` how many parallel jobs it should start: the cores that it
 asked for, or else its share of the cores by slots, times `overcommit`. Builds seldom keep all their
-jobs busy, so twice the share is a good start. It is never more than the cores there are, or, unless
-you asked for a number of cores, than one job per 2 GB of memory.
+jobs busy, so twice the share is a good start. The share is never more than the cores there are, nor
+than one job per 2 GB of memory. Who asks for a number of cores gets that number: `--use cores=8` means
+8 jobs, however little memory there is.
 
 The same number is in the variables that `jobs.variables` lists. One that you have set yourself stays
-as it is. For other tools: `machine-lock sh -c 'make -j"$MACHINE_LOCK_JOBS"'`
+as it is, and if you have set `MACHINE_LOCK_JOBS`, the others get your number. For other tools: `machine-lock sh -c 'make -j"$MACHINE_LOCK_JOBS"'`
 
 ## What a project says
 
@@ -153,7 +154,8 @@ there:
 
 - A name stands for the first words of a command, whole and as you type them. The longest one
   that fits counts. Words inside `sh -c '...'` are not looked at.
-- The value is options as on the command line.
+- The value is options as on the command line. Put a text with spaces in quotes:
+  `"make" = "--exclusive --label 'timing suite'"`.
 - The file is looked for from the current folder up to the root of the repository. The nearest one with
   a rule for the command counts, then the settings of the pool. The command line goes before both.
 
@@ -248,8 +250,10 @@ seconds and name the process, for you to continue or to end. Ctrl-Z cannot cause
 - The command line is written to the pool, so keep passwords out of arguments.
 - A waiting command looks four times a second whether it may start, and more often at first.
 - `gpu=1` says that a GPU is free, not which one.
-- Do not delete files in the pool while commands use it. A settings file that cannot be read lets
-  nobody start until it is put right.
+- Do not delete the pool's directory, or files in it, while commands use it. That ends all that is
+  promised here: the next command makes a new pool that knows nothing of those that still run, so it can
+  run beside an exclusive one, and the numbers start again from 1.
+- A settings file that cannot be read lets nobody start until it is put right.
 - The tests are run on macOS and Linux. For Windows the program is built and linted, but its tests have
   not been run there yet.
 

@@ -115,3 +115,31 @@ fn a_linked_file_is_read_and_not_replaced() {
     assert!(errors.contains("is a link"), "{errors}");
     assert_eq!(fs::read_to_string(&own).unwrap(), "resources.slots = 9");
 }
+
+#[test]
+fn a_file_that_is_too_large_is_refused_and_not_cut() {
+    let place = Place::with("slots 2");
+    let long = "#".repeat(1 << 20) + "\n[commands]\nmake = '--exclusive'\n";
+    let file = place.pool.join("settings.toml");
+    let text = "resources.slots = 2\n".to_owned() + &long;
+    fs::write(&file, &text).unwrap();
+    for args in [&["set", "slots", "3"][..], &["some-program"]] {
+        let errors = place.refused(args, 2);
+        assert!(
+            errors.contains("settings.toml: it is larger than 1 MB"),
+            "{errors}"
+        );
+    }
+    assert!(
+        fs::read_to_string(&file).unwrap() == text,
+        "the file was changed"
+    );
+
+    fs::write(&file, "").unwrap();
+    fs::write(place.root.join(".machine-lock.toml"), &long).unwrap();
+    let errors = place.refused(&["some-program"], 2);
+    assert!(
+        errors.contains(".machine-lock.toml: it is larger than 1 MB"),
+        "{errors}"
+    );
+}

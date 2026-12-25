@@ -186,7 +186,9 @@ fn run(options: &Options, words: &[OsString]) -> Result<End, String> {
     match variable("MACHINE_LOCK").as_deref() {
         None => {}
         Some("off") => {
-            command.env("MACHINE_LOCK_JOBS", jobs(options, words).to_string());
+            if variable("MACHINE_LOCK_JOBS").is_none() {
+                command.env("MACHINE_LOCK_JOBS", jobs(options, words).to_string());
+            }
             return Ok(system::run_without_lock(command));
         }
         Some(value) => {
@@ -211,6 +213,10 @@ fn run(options: &Options, words: &[OsString]) -> Result<End, String> {
 }
 
 fn start(supervisor: Supervisor, mut command: Command, held: Held) -> End {
+    if supervisor.requester_is_gone() {
+        let text = "the process that asked for the command is gone";
+        return End::Failed(129, text.to_owned());
+    }
     command.envs(held.env());
     supervisor.run(command, held)
 }
@@ -260,7 +266,13 @@ fn explain(options: &Options, words: &[OsString]) -> Result<End, String> {
     let now = match pool.outer(&request)? {
         Some(outer) => format!("it would run at once, inside command {}", outer.id),
         None => match pool.would_wait(&request)? {
-            Some(waiting) => format!("it would wait · {}", report::why(&waiting)),
+            Some(waiting) => {
+                let what = match request.only_now {
+                    true => "end at once with status 4",
+                    false => "wait",
+                };
+                format!("it would {what} · {}", report::why(&waiting))
+            }
             None => "it would start at once".to_owned(),
         },
     };

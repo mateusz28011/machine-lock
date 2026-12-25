@@ -152,3 +152,107 @@ fn the_number_of_another_pool_or_of_a_command_that_is_gone_does_not_count() {
     waiters.iter_mut().for_each(Job::succeed);
     place.assert_order("first", "waiter0");
 }
+
+#[test]
+fn an_inner_call_finds_the_pool_under_another_name() {
+    let place = Place::with("slots 1");
+    let first = place.hold(&[], "first");
+    let link = place.root.join("link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&place.pool, &link).unwrap();
+    // A link to a directory needs a special right on Windows.
+    let names = [place.pool.join("."), link];
+    let names = &names[..if cfg!(unix) { 2 } else { 1 }];
+    for (number, name) in names.iter().enumerate() {
+        let mut command = place.tool();
+        command.env(
+            "MACHINE_LOCK_HELD",
+            place.told("first", "MACHINE_LOCK_HELD"),
+        );
+        command.env("MACHINE_LOCK_DIR", name).arg("--try");
+        command.args(place.helper("go", &format!("inner{number}")));
+        Job::new(command).succeed();
+    }
+    place.let_go("first", first);
+}
+
+#[test]
+fn an_inner_call_is_refused_if_nobody_knows_what_the_outer_one_has() {
+    let place = Place::with("slots 1");
+    let first = place.hold(&[], "first");
+    let record = place.requests().join("1.json");
+    fs::write(&record, "half a rec").unwrap();
+    let mut command = place.tool();
+    command.env(
+        "MACHINE_LOCK_HELD",
+        place.told("first", "MACHINE_LOCK_HELD"),
+    );
+    command.arg("--try").args(place.helper("go", "inner"));
+    let mut inner = Job::new(command);
+    inner.exit_with(2);
+    let expected = format!(
+        "command 1 has not ended, but {} cannot be read",
+        record.display()
+    );
+    assert!(inner.messages.contains(&expected), "{}", inner.messages);
+    let errors = place.refused(&["priority", "1", "5"], 2);
+    assert!(errors.contains(&expected), "{errors}");
+    place.let_go("first", first);
+    assert!(!place.has("inner", "started"));
+    place.assert_empty();
+}
+
+#[test]
+fn to_have_all_of_something_is_to_have_as_much_as_there_is() {
+    let place = Place::with("resources.gpu 1");
+    let reason = "it asks for gpu=3, and there are only 1";
+    for outer in [&["--all", "gpu"][..], &["--exclusive"]] {
+        let mut inner = nested(&place, outer, &["--use", "gpu=3"], "never");
+        inner.exit_with(2);
+        assert!(inner.messages.contains(reason), "{}", inner.messages);
+        nested(&place, outer, &["--use", "gpu=1"], "fits").succeed();
+    }
+    assert!(!place.has("never", "started"));
+
+    // Who got a number of something keeps it, also inside, when there is less by now.
+    let options = ["--use", "gpu=1,cores=2"];
+    place.set("resources.cores", "2");
+    let first = place.hold(&options, "first");
+    place.set("resources.cores", "1");
+    let mut command = place.tool();
+    command.env(
+        "MACHINE_LOCK_HELD",
+        place.told("first", "MACHINE_LOCK_HELD"),
+    );
+    command.args(options).args(place.helper("go", "inner"));
+    Job::new(command).succeed();
+    place.let_go("first", first);
+}
+
+#[test]
+fn a_number_of_jobs_that_the_caller_set_stays() {
+    let place = Place::new();
+    for (name, switch) in [("in-a-place", ""), ("off", "off")] {
+        let mut command = place.tool();
+        command
+            .env("MACHINE_LOCK", switch)
+            .env("MACHINE_LOCK_JOBS", "77");
+        command
+            .args(["--use", "cores=1"])
+            .args(place.helper("go", name));
+        Job::new(command).succeed();
+        assert_eq!(place.told(name, "MACHINE_LOCK_JOBS"), "77", "{name}");
+    }
+    // The other variables say the same, and never something else.
+    assert_eq!(place.told("in-a-place", "CARGO_BUILD_JOBS"), "77");
+    // An inner command keeps what the outer one gave it.
+    place.set("resources.cores", "8");
+    nested(
+        &place,
+        &["--use", "cores=3"],
+        &["--use", "cores=1"],
+        "inner",
+    )
+    .succeed();
+    assert_eq!(place.told("inner", "MACHINE_LOCK_JOBS"), "3");
+}

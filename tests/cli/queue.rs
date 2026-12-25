@@ -282,3 +282,21 @@ fn a_very_long_command_waits_and_its_record_is_cut() {
     place.let_go("first", first);
     long.succeed();
 }
+
+#[test]
+fn a_command_whose_requester_is_gone_does_not_start_even_if_there_is_room() {
+    let place = Place::new();
+    let words = place.helper("go", "requester");
+    let mut command = place.neutral(&words[0]);
+    command.args(&words[1..]);
+    let mut requester = Job::new(command);
+    requester.succeed();
+    for options in [&[][..], &["--try"]] {
+        let mut command = place.tool();
+        command.env("MACHINE_LOCK_REQUESTER", requester.child.id().to_string());
+        command.args(options).args(place.helper("go", "unread"));
+        Job::new(command).exit_with(129);
+    }
+    assert!(!place.has("unread", "started"));
+    place.assert_empty();
+}

@@ -70,21 +70,28 @@ pub fn open_or_create(path: &Path) -> io::Result<File> {
 
 pub fn read(path: &Path) -> io::Result<String> {
     let (file, length) = open_with_length(File::options().read(true), path)?;
+    read_all(file, length)
+}
+
+fn read_all(file: File, length: u64) -> io::Result<String> {
     // Without this it is read in many small steps, and a pass reads the records of everybody.
-    let mut text = String::with_capacity(length.min(LONGEST) as usize + 1);
-    file.take(LONGEST).read_to_string(&mut text)?;
-    Ok(text)
+    let mut bytes = Vec::with_capacity(length.min(LONGEST) as usize + 1);
+    file.take(LONGEST + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LONGEST {
+        return Err(io::Error::other("it is larger than 1 MB"));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(ErrorKind::InvalidData, "it is no text in UTF-8"))
 }
 
 /// Reads a file that belongs to a person, who may well keep it somewhere else and link to it.
 pub fn read_settings(path: &Path) -> io::Result<String> {
-    let mut text = String::new();
     let file = patiently(|| File::open(path))?;
-    if !file.metadata()?.is_file() {
+    let data = file.metadata()?;
+    if !data.is_file() {
         return Err(io::Error::other("not a file"));
     }
-    file.take(LONGEST).read_to_string(&mut text)?;
-    Ok(text)
+    read_all(file, data.len())
 }
 
 /// The name under which `replace` prepares a file.

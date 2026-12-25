@@ -117,6 +117,9 @@ fn explain_says_what_a_command_would_wait_for_and_runs_nothing() {
         "now         it would wait · 0 ahead · needs slots=1, 0 of 1 free · in the way: 1\n";
     assert!(text.ends_with(expected), "{text}");
     assert_eq!(place.records().len(), 2);
+    let text = place.ask(&["explain", "--try", "x"]);
+    let expected = "now         it would end at once with status 4 · 1 ahead · ";
+    assert!(text.contains(expected), "{text}");
     let refused = place.refused(&["explain", "--use", "slots=2", "x"], 2);
     assert!(refused.contains("it asks for slots=2"), "{refused}");
 

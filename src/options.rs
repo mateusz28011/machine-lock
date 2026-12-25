@@ -183,13 +183,36 @@ impl Options {
     /// The options of a rule, without a command.
     pub fn parse(text: &str) -> Result<Self, String> {
         let mut options = Options::default();
-        let mut words = text.split_whitespace().map(str::to_owned);
+        let mut words = split(text)?.into_iter();
         while let Some(word) = words.next() {
             if !options.take(&word, &mut || words.next())? {
                 return Err(format!("unknown option {word}"));
             }
         }
         Ok(options)
+    }
+}
+
+/// The words of a rule. Spaces between quotes of either kind are a part of the word.
+fn split(text: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    for c in text.chars() {
+        match quote {
+            Some(end) if c == end => quote = None,
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            None if c.is_whitespace() => words.extend(word.take()),
+            _ => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    match quote {
+        Some(quote) => Err(format!("a quote is not closed: {quote}")),
+        None => Ok(words),
     }
 }
 
@@ -237,6 +260,21 @@ mod tests {
     }
 
     #[test]
+    fn a_value_with_spaces_is_in_quotes() {
+        for (text, label) in [
+            (r#"--exclusive --label "timing suite""#, "timing suite"),
+            ("--exclusive --label 'timing suite'", "timing suite"),
+            (r#"--label="a  b" --exclusive"#, "a  b"),
+            (r#"--exclusive --label 'say "go"'"#, r#"say "go""#),
+            (r#"--exclusive --label """#, ""),
+        ] {
+            let options = Options::parse(text).unwrap();
+            assert_eq!(options.label.as_deref(), Some(label), "{text}");
+            assert_eq!(options.need, Some(Need::Exclusive), "{text}");
+        }
+    }
+
+    #[test]
     fn wrong_options_are_refused_with_the_reason() {
         for (text, reason) in [
             ("--use", "--use needs a resource"),
@@ -254,6 +292,7 @@ mod tests {
             ("--priority high", "--priority: 'high' is no whole number"),
             ("--shared", "unknown option --shared"),
             ("cargo", "unknown option cargo"),
+            ("--label 'timing suite", "a quote is not closed"),
         ] {
             let error = Options::parse(text).unwrap_err();
             assert!(error.contains(reason), "{text}: {error}");

@@ -160,6 +160,20 @@ pub fn number(data: &Metadata) -> u64 {
     data.ino()
 }
 
+fn is_same(a: &Metadata, b: &Metadata) -> bool {
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+/// Whether two paths lead to one directory. A path that leads nowhere is no directory.
+pub fn is_same_directory(a: &Path, b: &Path) -> bool {
+    matches!((fs::metadata(a), fs::metadata(b)), (Ok(a), Ok(b)) if is_same(&a, &b))
+}
+
+/// Whether the open file is still the one with this path, and not deleted or replaced.
+pub fn is_still_at(file: &File, path: &Path) -> bool {
+    matches!((file.metadata(), fs::symlink_metadata(path)), (Ok(a), Ok(b)) if is_same(&a, &b))
+}
+
 /// Nothing that fails here gets better by itself.
 pub fn will_pass(_error: &io::Error) -> bool {
     false
