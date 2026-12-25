@@ -28,6 +28,8 @@ pub struct Found {
     /// The words and the file of the rule that says what the command needs, if that is a single one, and
     /// the command is all that would run.
     pub rule: Option<(String, PathBuf)>,
+    /// Whether what the command needs is said by a project, and not only by the settings.
+    pub is_of_project: bool,
     /// Whether the command has no more words than that rule.
     pub is_whole: bool,
     /// The word in front of which `machine-lock` belongs.
@@ -211,6 +213,7 @@ impl<'a> Search<'a> {
         let rule = needs.next();
         Ok(rules.first().map(|(first, _)| Found {
             keys: vec![first.key.clone()],
+            is_of_project: rule.is_some_and(|(_, file)| *file != self.settings_file),
             is_whole: rule
                 .is_some_and(|(rule, _)| rule.key.split_whitespace().count() == words.len()),
             rule: rule.map(|(rule, file)| (rule.key.clone(), file.to_path_buf())),
@@ -263,6 +266,7 @@ fn together(commands: Vec<Option<Found>>) -> Option<Found> {
     };
     let rule = found[0].rule.clone().filter(|_| is_alone);
     let is_whole = found[0].is_whole;
+    let is_of_project = found.iter().any(|found| found.is_of_project);
     let mut says = vec![(sources.join(" and "), need)];
     for (source, mut options) in found.into_iter().flat_map(|found| found.says) {
         options.need = None;
@@ -274,6 +278,7 @@ fn together(commands: Vec<Option<Found>>) -> Option<Found> {
         keys,
         says,
         rule,
+        is_of_project,
         is_whole,
         ..Found::default()
     })

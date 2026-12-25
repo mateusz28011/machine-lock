@@ -150,12 +150,12 @@ impl Pool {
         let mut around = request.around.iter().rev();
         let outer = around.find(|record| record.without_place.is_none());
         if let Some(outer) = outer.filter(|_| request.own_need) {
-            self.check_inside(&outer.need, &request.need)?;
+            self.check_inside(&outer.need, request)?;
         }
         let Some(outer) = outer else {
             return Ok(None);
         };
-        let has = self.settings.policy.with_share(&outer.need);
+        let has = self.settings.policy.holds(&outer.need);
         if request.fits_in(&has) {
             return Ok(Some(outer));
         }
@@ -184,13 +184,13 @@ impl Pool {
     }
 
     /// Nobody has more of a resource than there is, also who has all of it.
-    fn check_inside(&self, outer: &Need, need: &Need) -> Result<(), String> {
-        let mut need = need.clone();
+    fn check_inside(&self, outer: &Need, request: &Request) -> Result<(), String> {
+        let mut need = request.need.clone();
         if let (Need::Use(outer), Need::Use(amounts)) = (outer, &mut need) {
             // Who got a number of something keeps it, even if there is less by now.
             amounts.retain(|name, _| !matches!(outer.get(name), Some(Amount::Units(_))));
         }
-        self.check(&need)
+        self.check(&need, request)
     }
 
     /// Writes a command down that starts now and takes no room from anybody, because the caller has
@@ -281,14 +281,14 @@ impl Pool {
 
     /// Puts a command into the queue. It may have its place already when this returns.
     pub fn enqueue(&self, request: &Request) -> Result<Place, String> {
-        self.check(&request.need)?;
+        self.check(&request.need, request)?;
         let mutex = self.ledger.lock_or_create()?;
         self.submit(&mutex, request)
     }
 
     /// Takes a place if there is one now, and leaves nothing behind if there is none.
     pub fn try_now(&self, request: &Request) -> Result<Result<Held, Waiting>, String> {
-        self.check(&request.need)?;
+        self.check(&request.need, request)?;
         let mutex = self.ledger.lock_or_create()?;
         let mut place = self.submit(&mutex, request)?;
         match place.waiting.take() {
@@ -300,8 +300,10 @@ impl Pool {
         }
     }
 
-    fn check(&self, need: &Need) -> Result<(), String> {
-        match schedule::impossible(need, &self.settings.policy) {
+    fn check(&self, need: &Need, request: &Request) -> Result<(), String> {
+        let policy = &self.settings.policy;
+        let unknown = || schedule::unknown(need, policy).filter(|_| !request.is_of_project);
+        match unknown().or_else(|| schedule::impossible(need, policy)) {
             Some(reason) => Err(reason),
             None => Ok(()),
         }
@@ -353,7 +355,7 @@ impl Pool {
 
     /// What a command would wait for if it came now. Nothing if it would start.
     pub fn would_wait(&self, request: &Request) -> Result<Option<Waiting>, String> {
-        self.check(&request.need)?;
+        self.check(&request.need, request)?;
         let snapshot = self.snapshot()?;
         if let Some(problem) = snapshot.problem {
             return Ok(Some(blocked_by_problem(problem)));

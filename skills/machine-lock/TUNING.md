@@ -43,7 +43,8 @@ repository, and every agent there runs the plain command from then on:
 The words are the first ones of the command, as agents type it. Variables, `env`, `timeout 900`, `bash` or
 `sh -c` in front change nothing, and a script goes by its path in the repository. What you write
 **replaces** the slot that a command asks for by default. A slot counts as its share of the cores, such as six
-of twelve with two slots, so jobs with `cores=1` fit in where another slot does not.
+of twelve with two slots, so jobs with `cores=1` fit in where another slot does not. Write what the
+command can use, not what this machine has: on a smaller one it takes all there is.
 
 | What you see | What to write |
 |---|---|

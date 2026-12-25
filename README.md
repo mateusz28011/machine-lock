@@ -121,7 +121,8 @@ A file `.machine-lock.toml` in the repository says it once, for everybody who wo
 
 The words are the first ones of the command, as you type them. The rule also counts if something else only
 starts the command, as in `CI=true cargo bench`, `timeout 900 cargo bench` or `sh -c 'cd api && cargo bench'`.
-A script has its rule by its path in the repository, however you call it.
+A script has its rule by its path in the repository, however you call it. On a machine that has less than a
+rule asks for, the command takes all there is.
 [How rules are compared](docs/reference.md#rules-for-commands)
 
 A command that nobody says anything about asks for one slot, and with it takes that share of the cores: one of

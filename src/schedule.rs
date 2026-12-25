@@ -103,8 +103,9 @@ struct Take<'a> {
 }
 
 impl Policy {
+    /// Of a thing that only the rule of a project names there is one.
     fn capacity(&self, name: &str) -> u64 {
-        self.capacities.get(name).copied().unwrap_or(0)
+        self.capacities.get(name).copied().unwrap_or(1)
     }
 
     /// Cores are counted in parts that make the share of a slot a whole number.
@@ -144,9 +145,9 @@ impl Policy {
             || self.takes(a).any(|own| is_wanted(own.name))
     }
 
-    /// The need with its share of the cores by name, as far as those are whole cores: what a command
-    /// inside of it can ask for.
-    pub fn with_share(&self, need: &Need) -> Need {
+    /// What a command inside of one with this need can ask for: also its share of the cores, as far as
+    /// those are whole, and all of something if it has as much as there is.
+    pub fn holds(&self, need: &Need) -> Need {
         let mut need = need.clone();
         let share = share_of_cores(&need, &self.capacities).map(|share| {
             let cores = share.parts / share.per_unit;
@@ -159,6 +160,14 @@ impl Policy {
             && share != Amount::Units(0)
         {
             amounts.insert(CORES.to_owned(), share);
+        }
+        if let Need::Use(amounts) = &mut need {
+            for (name, amount) in amounts {
+                let has_all = |units| (1..=units).contains(&self.capacity(name));
+                if matches!(amount, Amount::Units(units) if has_all(*units)) {
+                    *amount = Amount::All;
+                }
+            }
         }
         need
     }
@@ -235,17 +244,56 @@ pub fn in_use<'a>(records: &[Record], policy: &'a Policy) -> BTreeMap<&'a str, (
     policy.capacities.iter().map(used).collect()
 }
 
+/// Why nobody can ask for this: it names something that the settings do not.
+pub fn unknown(need: &Need, policy: &Policy) -> Option<String> {
+    let known: Vec<_> = policy.capacities.keys().map(String::as_str).collect();
+    let mut names = need.parts().map(|(name, _)| name);
+    let name = names.find(|name| !policy.capacities.contains_key(*name))?;
+    Some(format!(
+        "there is no resource named {name}, only {}; `machine-lock set resources.{name} N` adds it",
+        known.join(", ")
+    ))
+}
+
+/// What a rule asks for on this machine, which may be smaller than the one for which it was written:
+/// all there is, if that is less. Also what there is to say about it. A rule `of_project` can name things
+/// that nobody has set up here.
+pub fn fit(need: &Need, of_project: bool, policy: &Policy) -> (Need, Option<String>) {
+    let mut fitting = need.clone();
+    let mut notes = Vec::new();
+    for (name, amount) in need.parts() {
+        let known = policy.capacities.get(name);
+        if known.is_none() && of_project {
+            notes.push(format!(
+                "{name}, and nobody has said how much of it there is here, so that counts as 1; \
+                 machine-lock set resources.{name} N changes that"
+            ));
+        }
+        let capacity = match known {
+            None if !of_project => continue,
+            // It waits until there is something of it again.
+            Some(0) => continue,
+            _ => policy.capacity(name),
+        };
+        if let (Amount::Units(units), Need::Use(amounts)) = (amount, &mut fitting)
+            && *units > capacity
+        {
+            amounts.insert(name.clone(), Amount::All);
+            if known.is_some() {
+                notes.push(format!(
+                    "{name}={units}, and takes all {capacity} there are"
+                ));
+            }
+        }
+    }
+    let notes = (!notes.is_empty()).then(|| notes.join("; "));
+    (fitting, notes)
+}
+
 /// Why a command with this need could never start, however long it waits.
 pub fn impossible(need: &Need, policy: &Policy) -> Option<String> {
     need.parts().find_map(|(name, amount)| {
-        let Some(&capacity) = policy.capacities.get(name) else {
-            let known: Vec<_> = policy.capacities.keys().map(String::as_str).collect();
-            return Some(format!(
-                "there is no resource named {name}, only {}; \
-                 `machine-lock set resources.{name} N` adds it",
-                known.join(", ")
-            ));
-        };
+        let capacity = policy.capacity(name);
         match amount {
             Amount::Units(units) if *units > capacity && capacity > 0 => Some(format!(
                 "it asks for {name}={units}, and there are only {capacity}"
@@ -839,6 +887,8 @@ mod tests {
                 "1 waits cores=1\n 2 waits slots=1\n 3 waits slots=1\n 4 waits cores=1,slots=1", &[2, 3], ""),
             ("fewer slots than run: the share is more than there is", "cores=12,slots=2", "",
                 "1 runs slots=3\n 2 waits cores=1", &[], ""),
+            ("of what nobody has set up there is one", "slots=4", "",
+                "1 waits port=1,slots=1\n 2 waits port=1,slots=1\n 3 waits slots=1", &[1], ""),
         ];
         for (what, resources, settings, commands, starts, passed) in cases {
             let expected = (starts.to_vec(), passed.to_string());
@@ -849,7 +899,7 @@ mod tests {
     #[test]
     fn what_can_never_start_is_refused_with_the_reason() {
         let commands = records(
-            "1 runs cores=12\n 2 waits cores=9\n 3 waits cores=8\n 4 waits tape=1\n 5 waits gpu=9",
+            "1 runs cores=12\n 2 waits cores=9\n 3 waits cores=8\n 4 waits tape=2\n 5 waits gpu=9",
         );
         let plan = plan(&commands, &policy("cores=8,gpu=all", ""));
         assert!(plan.grants.is_empty());
@@ -859,9 +909,50 @@ mod tests {
             plan.refused[&2],
             "it asks for cores=9, and there are only 8"
         );
-        let expected = "there is no resource named tape, only cores, gpu; \
-                        `machine-lock set resources.tape N` adds it";
-        assert_eq!(plan.refused[&4], expected);
+        // Nobody has said how many there are.
+        assert_eq!(plan.refused[&4], "it asks for tape=2, and there are only 1");
+    }
+
+    #[test]
+    fn a_rule_takes_what_there_is() {
+        let policy = policy("cores=8,gpu=all,memory=16,slots=2", "");
+        for (asked, of_project, expected, note) in [
+            ("cores=8,memory=4", true, "cores=8,memory=4", None),
+            ("exclusive", true, "exclusive", None),
+            (
+                "cores=12",
+                true,
+                "cores=all",
+                Some("cores=12, and takes all 8 there are"),
+            ),
+            (
+                "cores=12",
+                false,
+                "cores=all",
+                Some("cores=12, and takes all 8 there are"),
+            ),
+            (
+                "cores=12,memory=32",
+                true,
+                "cores=all,memory=all",
+                Some("cores=12, and takes all 8 there are; memory=32, and takes all 16 there are"),
+            ),
+            ("gpu=4", true, "gpu=4", None),
+            ("port=1", false, "port=1", None),
+        ] {
+            let (need, found) = fit(&parse_need(asked).unwrap(), of_project, &policy);
+            assert_eq!(
+                (need.to_string().as_str(), found.as_deref()),
+                (expected, note),
+                "{asked}"
+            );
+        }
+        for (asked, expected) in [("port=1", "port=1"), ("port=3", "port=all")] {
+            let (need, note) = fit(&parse_need(asked).unwrap(), true, &policy);
+            assert_eq!(need.to_string(), expected);
+            let hint = "so that counts as 1; machine-lock set resources.port N changes that";
+            assert!(note.unwrap().ends_with(hint));
+        }
     }
 
     #[test]
@@ -1059,9 +1150,11 @@ mod tests {
             ("cores=12,slots=2", "cores=2,slots=1", "slots=1", true),
             ("cores=12,slots=2", "cores=6", "slots=1", false),
             ("cores=all,slots=2", "slots=1", "cores=1", false),
+            ("cores=8,slots=2", "cores=8", "cores=all", true),
+            ("cores=8,slots=2", "cores=7", "cores=all", false),
         ] {
             let (has, wants) = (parse_need(outer).unwrap(), parse_need(inner).unwrap());
-            let has = policy(resources, "").with_share(&has);
+            let has = policy(resources, "").holds(&has);
             assert_eq!(
                 has.covers(&wants),
                 enough,
