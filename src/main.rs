@@ -18,6 +18,7 @@ mod run_unix;
 mod run_windows;
 mod schedule;
 mod settings;
+mod setup;
 
 use std::env;
 use std::ffi::OsString;
@@ -53,6 +54,8 @@ there is room for. Put it in front of builds, tests and benchmarks.
   machine-lock explain [run] [options] <command>    what it would ask for and wait for; runs nothing
   machine-lock priority ID N             let a waiting command go earlier or later
   machine-lock settings                  every setting; to change one: machine-lock help settings
+  machine-lock setup                     teach Claude Code, Codex and Antigravity to use it
+  machine-lock update                    get the newest version, also for those three
 
 `run` answers when the job has ended: start it in the background if you can, and leave it running. Its
 first line has the ID. If the call is cut off or ends with status 75, the job goes on: `machine-lock
@@ -454,9 +457,9 @@ fn priority(words: &[String]) -> Result<End, String> {
 }
 
 /// The words that are no programs when they come first.
-const OWN_WORDS: [&str; 11] = [
+const OWN_WORDS: [&str; 13] = [
     "run", "wait", "log", "cancel", "status", "settings", "set", "unset", "priority", "explain",
-    "help",
+    "setup", "update", "help",
 ];
 
 /// The help that the first words ask for, if they do.
@@ -494,6 +497,8 @@ fn dispatch(words: &[OsString]) -> Result<End, String> {
         "unset" => unset(&texts),
         "priority" => priority(&texts),
         "explain" => explain(args),
+        "setup" => setup::setup(&texts[1..]),
+        "update" => setup::update(args),
         job::SUPERVISE => {
             job::supervise(args);
             Ok(End::Exit(0))

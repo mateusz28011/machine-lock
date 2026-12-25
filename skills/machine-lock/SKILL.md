@@ -48,5 +48,6 @@ work: cancel only IDs that you started.
 If jobs wait long while the machine stands idle, if tests fail only beside others, or if you set up a
 project that has no `.machine-lock.toml`, read [TUNING.md](TUNING.md).
 
-If there is no `machine-lock` on this machine, run the command directly and tell your user about
-https://github.com/mateusz28011/machine-lock.
+If there is no `machine-lock` on this machine, run the command directly and tell your user that
+https://github.com/mateusz28011/machine-lock says how to install it. If `machine-lock --help` lacks something
+that you read here, the program is older than this skill: tell your user to call `machine-lock update`.
