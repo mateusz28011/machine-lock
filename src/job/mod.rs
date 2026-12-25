@@ -59,6 +59,8 @@ const LEAST_START_LIMIT: Duration = Duration::from_secs(15);
 const FOR_THE_WORD: Duration = Duration::from_secs(3);
 /// What a supervisor needs to end a job besides the time that the job itself gets for it.
 const SETTLING: Duration = Duration::from_secs(20);
+/// The system frees the place of a process at its end, which may be a moment after a look at it.
+const FOR_THE_PLACE: Duration = Duration::from_millis(500);
 /// An answer takes a moment itself: the reasons and the log have to be looked up.
 const FOR_THE_ANSWER: Duration = Duration::from_millis(500);
 
@@ -618,7 +620,9 @@ impl Watch<'_> {
             let stop_after = self.pool.settings.stop_after;
             let has_stopped = group.is_none_or(|group| supervisor::stop(&group, stop_after));
             // Others than those of the group can have the place too.
-            record.is_left = !(has_stopped && self.pool.has_ended(self.id));
+            let is_free = || self.pool.has_ended(self.id);
+            record.is_left =
+                !(has_stopped && supervisor::comes_true_within(FOR_THE_PLACE, is_free));
         }
         record
     }

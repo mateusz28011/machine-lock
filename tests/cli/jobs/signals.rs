@@ -170,6 +170,10 @@ fn a_supervisor_killed_while_it_is_asked_to_cancel_leaves_nothing_behind() {
     let place = Place::for_jobs();
     let mut watcher = place.hold_job(&[], "job");
     let mut other = place.hold_job(&[], "other");
+    // Until then nobody but it knows the process of the command.
+    wait_until("the last word before the end", || {
+        place.job_record(1)["process"].is_object().then_some(())
+    });
     // It hears of the request and cannot follow it.
     let _paused = Paused::new(supervisor(&place, 1));
     let mut command = place.tool();
@@ -243,6 +247,20 @@ fn cancel_also_ends_a_command_that_does_not_listen_or_was_stopped() {
     for name in ["deaf", "asleep"] {
         assert!(is_gone(place.wait_for(name, "started").pid), "{name} lives");
     }
+}
+
+/// To Linux it looks like one that has ended.
+#[cfg(target_os = "linux")]
+#[test]
+fn cancel_also_ends_a_command_whose_first_thread_has_ended() {
+    let place = Place::for_jobs();
+    let mut watcher = Watcher::new(place.run(&[], "headless", "job"));
+    place.wait_for("job", "ready");
+    place.answer(&["cancel", "1"]).expect(0, "job 1 cancelled");
+    watcher.finish().expect(130, "cancelled");
+    // It adds the time to its file for as long as it runs.
+    place.start(&["--exclusive"], "go", "next").succeed();
+    assert!(place.last_beat("job") < place.wait_for("next", "started").time);
 }
 
 #[test]

@@ -382,17 +382,18 @@ impl Job {
 /// Asks all processes of the command to end, and after `patience` ends those that still live. False
 /// if some are there even then.
 pub fn stop(group: &Group, patience: Duration) -> bool {
+    let has_ended = || !group.is_alive();
     group.ask_to_end();
-    if ends_within(group, patience) {
+    if comes_true_within(patience, has_ended) {
         return true;
     }
     group.kill();
-    ends_within(group, DYING)
+    comes_true_within(DYING, has_ended)
 }
 
-fn ends_within(group: &Group, limit: Duration) -> bool {
+pub fn comes_true_within(limit: Duration, is_true: impl Fn() -> bool) -> bool {
     let start = Instant::now();
-    while group.is_alive() {
+    while !is_true() {
         let waited = start.elapsed();
         if waited >= limit {
             return false;

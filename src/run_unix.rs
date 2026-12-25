@@ -399,7 +399,9 @@ fn from_stat(pid: u32, text: &str) -> Option<Relative> {
     let (front, rest) = text.rsplit_once(") ")?;
     let (_, name) = front.split_once(" (")?;
     let fields: Vec<&str> = rest.split_ascii_whitespace().collect();
-    if matches!(*fields.first()?, "Z" | "X") {
+    // The state is that of the first thread, and the others can go on without it.
+    let threads: u32 = fields.get(17)?.parse().ok()?;
+    if matches!(*fields.first()?, "Z" | "X") && threads <= 1 {
         return None;
     }
     Some(Relative {
@@ -426,6 +428,8 @@ mod tests {
         assert_eq!((found.process.pid, found.process.start), (42, 98765));
         assert_eq!((found.parent, found.names), (7, vec!["a) b (c".to_owned()]));
         assert!(from_stat(42, &text.replace(" S ", " Z ")).is_none());
+        let others_go_on = text.replace(" S ", " Z ").replace(" 20 0 1 ", " 20 0 2 ");
+        assert_eq!(from_stat(42, &others_go_on).unwrap().process.pid, 42);
         assert!(from_stat(42, "").is_none());
     }
 

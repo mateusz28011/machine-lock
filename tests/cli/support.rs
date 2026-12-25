@@ -426,6 +426,7 @@ pub fn without_times(text: &str) -> String {
 /// - `launch WORDS`: runs the words as a command of its own and waits for it
 /// - `stubborn`: `hold`, but it does not listen to TERM once it wrote `NAME.ready`, and it adds the
 ///   time to `NAME.beat` for as long as it runs
+/// - `headless`: `stubborn`, but its first thread has ended when it writes `NAME.ready`
 /// - `tree`: `hold` together with a child that holds as `NAME-child`
 /// - `serve`: `leave`, and what stays keeps the output open
 /// - `say CODE LINES`: writes the lines to its output and ends with that code
@@ -479,10 +480,15 @@ pub fn helper() {
     match mode.as_str() {
         "go" => {}
         "exit" => code = words.next().and_then(|word| word.parse().ok()).unwrap(),
-        "hold" | "insist" | "stubborn" | "tree" => {
+        "hold" | "insist" | "stubborn" | "headless" | "tree" => {
+            let is_stubborn = ["stubborn", "headless"].contains(&mode.as_str());
             #[cfg(unix)]
-            if mode == "stubborn" {
+            if is_stubborn {
                 unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+                #[cfg(target_os = "linux")]
+                if mode == "headless" {
+                    end_the_first_thread();
+                }
                 mark("ready");
             }
             if mode == "tree" {
@@ -493,7 +499,7 @@ pub fn helper() {
                 interrupts::catch();
                 mark("ready");
             }
-            let mut beats = (mode == "stubborn").then(beats);
+            let mut beats = is_stubborn.then(beats);
             while !place.has(&name, "release") {
                 if let Some(beats) = &mut beats {
                     let _ = writeln!(beats, "{}", now());
@@ -531,6 +537,24 @@ pub fn helper() {
     }
     mark("done");
     exit(code);
+}
+
+/// What a program does whose `main` calls `pthread_exit`. A test runs in a thread of its own.
+#[cfg(target_os = "linux")]
+fn end_the_first_thread() {
+    extern "C" fn end_this_thread(_: libc::c_int) {
+        unsafe { libc::syscall(libc::SYS_exit, 0) };
+    }
+    let process = std::process::id();
+    unsafe {
+        let handler = end_this_thread as extern "C" fn(libc::c_int);
+        libc::signal(libc::SIGUSR1, handler as libc::sighandler_t);
+        libc::syscall(libc::SYS_tgkill, process, process, libc::SIGUSR1);
+    }
+    wait_until("the end of the first thread", || {
+        let state = fs::read_to_string("/proc/self/stat").unwrap();
+        state.contains(") Z ").then_some(())
+    });
 }
 
 /// Windows gives a new process every handle that can be inherited, also when its own stderr is another
