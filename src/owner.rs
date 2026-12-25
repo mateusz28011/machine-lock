@@ -104,7 +104,9 @@ impl Relative {
             // A login shell has a dash in front.
             let name = name.trim_start_matches('-').to_lowercase();
             let name = name.strip_suffix(".exe").unwrap_or(&name);
-            programs.iter().any(|program| program.as_ref() == name)
+            programs
+                .iter()
+                .any(|program| program.as_ref().eq_ignore_ascii_case(name))
         })
     }
 }
@@ -142,10 +144,12 @@ fn descends_from(
 }
 
 /// The nearest ancestor that is more than a shell or a small wrapper: an agent, a terminal, or a tool
-/// such as make. `wrappers` are more names of small wrappers. An error says that the system refused to
+/// such as make. `wrappers` are more small wrappers, by their first words. An error says that the system refused to
 /// tell about a process on the way there.
 pub fn find(wrappers: &[String]) -> io::Result<Option<Owner>> {
-    let found = find_from(std::process::id(), wrappers, system::process)?;
+    let first = |wrapper: &String| wrapper.split_whitespace().next().map(str::to_owned);
+    let wrappers: Vec<_> = wrappers.iter().filter_map(first).collect();
+    let found = find_from(std::process::id(), &wrappers, system::process)?;
     Ok(found.map(Owner::from))
 }
 

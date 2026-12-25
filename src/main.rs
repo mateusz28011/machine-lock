@@ -59,9 +59,8 @@ there is room for. Put it in front of builds, tests and benchmarks.
   machine-lock explain [run] [options] <command>    what it would ask for and wait for; runs nothing
   machine-lock priority ID N             let a waiting command go earlier or later
   machine-lock settings                  every setting; to change one: machine-lock help settings
-  machine-lock setup                     teach Claude Code, Codex and Antigravity to use it
-  machine-lock update                    get the newest version, also for those three
-  machine-lock hook                      for the hooks of agents: refuses a heavy command beside the queue
+  machine-lock setup, machine-lock update    teach it to your agents, and get the newest version
+  machine-lock hook                      what the plugin of the agents calls before each command
 
 `run` answers when the job has ended: start it in the background if you can, and leave it running. Its
 first line has the ID. If the call is cut off or ends with status 75, the job goes on: `machine-lock
@@ -85,8 +84,7 @@ Options of `run`:
   --json                answer with one JSON object. Also for `wait`, `status` and `settings`
 
 Do not set job counts: builds find theirs in MACHINE_LOCK_JOBS and in the variables of common tools.
-`--` ends the options: `machine-lock -- status` runs a program named status.
-Variables may stand before the command: `machine-lock run CI=true yarn test`.
+Variables may stand before the command: `machine-lock run CI=true yarn test`. `--` ends the options.
 
 Exit status of `run` and `wait`: 0 passed, 1 failed, 2 wrong usage or an error of machine-lock, 3 no
 such job, 4 no room now (--try), 75 still waiting or running, 124 gave up waiting, 125 nobody knows,
