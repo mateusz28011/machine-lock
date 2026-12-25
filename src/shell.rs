@@ -14,12 +14,23 @@ const GRAMMAR: [&str; 10] = [
 const OPENING: [&str; 7] = ["{", "if", "while", "until", "for", "select", "case"];
 const CLOSING: [&str; 4] = ["}", "fi", "done", "esac"];
 
-/// The programs that only show or search what they get, those of PowerShell too.
+/// The programs that only show what they get, or a part of it, those of PowerShell too.
+const VIEWERS: [&str; 10] = [
+    "tail",
+    "head",
+    "less",
+    "more",
+    "most",
+    "bat",
+    "cat",
+    "nl",
+    "Select-Object",
+    "Out-Host",
+];
+/// Those that search it or save it for that, and miss what is not there.
 #[rustfmt::skip]
-const VIEWERS: [&str; 19] = [
-    "tail", "head", "less", "more", "most", "bat", "cat", "nl", "tee",
-    "grep", "egrep", "fgrep", "rg", "ag", "findstr",
-    "Select-Object", "Select-String", "Tee-Object", "Out-Host",
+const SEARCHERS: [&str; 9] = [
+    "grep", "egrep", "fgrep", "rg", "ag", "findstr", "tee", "Select-String", "Tee-Object",
 ];
 /// Where nothing comes from, and where nobody reads what goes there.
 const NOTHING: [&str; 2] = ["/dev/null", "$null"];
@@ -45,18 +56,16 @@ pub struct Call {
     pub has_input: Option<bool>,
     /// Whether a file or a program needs its output, and not only somebody who reads it.
     pub is_data: Option<bool>,
+    /// Whether that is a program that searches it.
+    pub is_searched: bool,
 }
 
 impl Call {
-    fn only_shows(&self) -> bool {
+    fn is_one_of(&self, programs: &[&str]) -> bool {
         let mut words = self.words.iter().map(|word| word.text.as_str());
         let program = words.find(|word| assignment(word).is_none());
         let name = program.and_then(|program| program.rsplit('/').next());
-        name.is_some_and(|name| {
-            VIEWERS
-                .iter()
-                .any(|viewer| viewer.eq_ignore_ascii_case(name))
-        })
+        name.is_some_and(|name| programs.iter().any(|own| own.eq_ignore_ascii_case(name)))
     }
 }
 
@@ -273,6 +282,7 @@ impl Reader {
                 is_captured: self.is_captured,
                 has_input: None,
                 is_data: None,
+                is_searched: false,
             }));
         }
     }
@@ -297,18 +307,20 @@ impl Reader {
     /// something inside say it themselves.
     fn end_pipeline(&mut self, draft: &mut Draft) {
         let mut end = self.steps.len();
-        let mut next = None;
+        let (mut next, mut is_searched) = (None, false);
         for part in draft.parts.drain(..).rev() {
             let is_data = part.is_data().or(next);
             // A block of PowerShell gets it as a variable.
             let is_block = part.is_group && self.language == Language::PowerShell;
             let has_input = part.has_input.filter(|_| !is_block);
             let steps = &mut self.steps[part.first..end];
-            let is_viewer = matches!(steps.last(), Some(Step::Command(call)) if call.only_shows());
+            let last_is = |programs| matches!(steps.last(), Some(Step::Command(call)) if call.is_one_of(programs));
+            let (is_viewer, is_searcher) = (last_is(&VIEWERS), last_is(&SEARCHERS));
             for step in steps {
                 if let Step::Command(call) = step {
                     call.has_input = call.has_input.or(has_input);
                     call.is_data = call.is_data.or(is_data);
+                    call.is_searched |= is_searched;
                 }
             }
             // What such a program gets goes on to where its own output goes.
@@ -316,6 +328,7 @@ impl Reader {
                 true => is_data,
                 false => Some(true),
             };
+            is_searched = is_searcher || (is_viewer && is_searched);
             end = part.first;
         }
         draft.parts.push(Part::from(self.steps.len()));
@@ -949,13 +962,18 @@ mod tests {
             ("a 2>&1 > f; b > f 2> g; c 2> f; d 2>&1", "ab"),
             ("a > /dev/null; b >&2; c 3> f", ""),
             (
-                "a | b; c | tail -5; d 2>&1 | /usr/bin/grep x | head; e || f",
+                "a | b; c | tail -5; d 2>&1 | /usr/bin/less | head; e || f",
                 "a",
             ),
             // What a viewer gets goes where its own output goes.
             (
-                "a | grep x | b; c | grep x > f; d | tee f | A=1 cat",
-                "agrepcgrep",
+                "a | cat x | b; c | cat x > f; d | tail f | A=1 cat",
+                "acatccat",
+            ),
+            // Who searches needs all of it, and what it finds is shown.
+            (
+                "a | grep x; b 2>&1 | tail | /usr/bin/rg x | head; c | tee f",
+                "abtailc",
             ),
             ("a 2>&1 | b; c |& tail", "a"),
             // What is around a command counts if it says nothing itself.
@@ -979,7 +997,7 @@ mod tests {
                 |step: &Step| matches!(step, Step::Command(call) if call.is_data == Some(true));
             is_data(&steps[0])
         };
-        for text in ["a > f", "a | b", "a | % { b }", "a | select-string x | b"] {
+        for text in ["a > f", "a | b", "a | % { b }", "a | select-string x"] {
             assert!(is_data(text), "{text}");
         }
         for text in [
