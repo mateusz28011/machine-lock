@@ -12,17 +12,25 @@ const FRESH: Duration = Duration::from_secs(10 * 60);
 /// Removes jobs that ended more than `keep_days` ago, and then the logs beyond `keep_mb` of those that
 /// ended first. The result of a job whose log had to go can still be asked for.
 pub fn tidy(jobs: &Jobs, settings: &Settings) {
+    tidy_listed(jobs, settings, jobs.by_last_word());
+}
+
+/// The times in the list are only for the order: since it was made, a job may have ended.
+fn tidy_listed(jobs: &Jobs, settings: &Settings, listed: Vec<(SystemTime, u64)>) {
     let days = Duration::from_secs(settings.keep_days.saturating_mul(24 * 60 * 60));
     let mut room = settings.keep_mb.saturating_mul(1_000_000);
     let size = |id| fs::symlink_metadata(jobs.log(id)).map_or(0, |data| data.len());
     let mut ended = Vec::new();
-    for (last_word, id) in jobs.by_last_word() {
-        let age = SystemTime::now().duration_since(last_word);
-        let age = age.unwrap_or_default();
+    for (_, id) in listed {
         // What cannot be removed now has another chance after the next job.
         if jobs.may_be_live(id) {
             room = room.saturating_sub(size(id));
-        } else if age > days.max(FRESH) {
+            continue;
+        }
+        let last_word = jobs.last_word(id).unwrap_or_else(|_| SystemTime::now());
+        let age = SystemTime::now().duration_since(last_word);
+        let age = age.unwrap_or_default();
+        if age > days.max(FRESH) {
             let _ = fs::remove_dir_all(jobs.folder(id));
         } else {
             ended.push((id, age));
@@ -99,6 +107,18 @@ mod tests {
         (limits.keep_days, limits.keep_mb) = (0, 0);
         tidy(&jobs, &limits);
         assert_eq!((jobs.numbers(), logs(&jobs)), (vec![1], vec![1]));
+        fs::remove_dir_all(pool).unwrap();
+    }
+
+    #[test]
+    fn nobody_loses_the_end_of_a_job_that_ended_during_the_tidying() {
+        let (pool, jobs, mut owns) = pool("machine-lock-keep-during", &[(1, 11)]);
+        let mut limits = built_in_settings();
+        limits.keep_days = 0;
+        let listed = jobs.by_last_word();
+        owns.remove(0).save_end(|| {});
+        tidy_listed(&jobs, &limits, listed);
+        assert_eq!(jobs.numbers(), [1]);
         fs::remove_dir_all(pool).unwrap();
     }
 
