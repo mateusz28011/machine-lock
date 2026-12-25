@@ -158,7 +158,7 @@ fn a_job_inside_a_wrapped_command_runs_in_its_place() {
 
     let mut outer = place.tool();
     outer.args(place.helper("launch", "outer"));
-    let inner = place.run(&["--use", "cores=1"], "go", "refused");
+    let inner = place.run(&["--use", "gpu"], "go", "refused");
     let mut outer = Job::new(around(outer, &inner));
     outer.exit_with(2);
     let reason = "it runs inside command 3, which has only slots=1";

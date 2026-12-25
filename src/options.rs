@@ -28,6 +28,15 @@ impl From<Amount> for Value {
     }
 }
 
+impl fmt::Display for Amount {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Amount::Units(units) => write!(f, "{units}"),
+            Amount::All => f.write_str("all"),
+        }
+    }
+}
+
 impl TryFrom<Value> for Amount {
     type Error = String;
 
@@ -42,10 +51,11 @@ impl TryFrom<Value> for Amount {
 
 /// With 0 of these the whole queue is paused.
 pub const SLOTS: &str = "slots";
+pub const CORES: &str = "cores";
 /// The resources that say how much a command loads the machine. All others are things that few can use
 /// at a time, such as a port or a device, and who only holds one of those disturbs no measurement. Who
 /// asks for all of all four asks for the machine alone.
-const LOAD: [&str; 4] = [SLOTS, "cores", "memory", "gpu"];
+const LOAD: [&str; 4] = [SLOTS, CORES, "memory", "gpu"];
 /// The word for a need without any resource.
 const NOTHING: &str = "none";
 const EXCLUSIVE: &str = "exclusive";
@@ -88,6 +98,16 @@ impl Need {
         let is_exclusive = self.is_exclusive();
         self.amounts()
             .filter(move |(name, _)| !(is_exclusive && is_load(name)))
+    }
+
+    pub fn amount(&self, resource: &str) -> Option<Amount> {
+        let mut amounts = self.amounts();
+        let found = amounts.find(|(name, _)| *name == resource);
+        found.map(|(_, amount)| *amount)
+    }
+
+    pub fn has_all(&self, resource: &str) -> bool {
+        self.amount(resource) == Some(Amount::All)
     }
 
     pub fn is_load(&self) -> bool {
@@ -147,10 +167,7 @@ impl fmt::Display for Need {
             comma = ",";
         }
         for (name, amount) in self.parts() {
-            match amount {
-                Amount::Units(units) => write!(f, "{comma}{name}={units}")?,
-                Amount::All => write!(f, "{comma}{name}=all")?,
-            }
+            write!(f, "{comma}{name}={amount}")?;
             comma = ",";
         }
         Ok(())

@@ -42,8 +42,8 @@ repository, and every agent there runs the plain command from then on:
 
 The words are the first ones of the command, as agents type it. Variables, `env`, `timeout 900`, `bash` or
 `sh -c` in front change nothing, and a script goes by its path in the repository. What you write
-**replaces** the slot that a command asks for by default, so jobs with `cores=1` run side by side until the
-cores are used up.
+**replaces** the slot that a command asks for by default. A slot counts as its share of the cores, such as six
+of twelve with two slots, so jobs with `cores=1` fit in where another slot does not.
 
 | What you see | What to write |
 |---|---|

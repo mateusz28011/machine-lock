@@ -158,7 +158,8 @@ Only with `run`:
 | `--json` | answer with one JSON object. Also for `wait` |
 
 Without `--use`, `--all` or `--exclusive` a command asks for what [its project](#rules-for-commands)
-or the settings say about it, and otherwise for one slot.
+or the settings say about it, and otherwise for one slot. With slots and without `cores` it also takes
+[its share of the cores](#the-pool).
 
 The command is not run by a shell. (Windows itself runs `.cmd` and `.bat` files, which `npx` and
 `gradlew` are there, through its command interpreter, so arguments with special characters may be
@@ -209,8 +210,12 @@ does.
 
 ## The pool
 
-All commands with the same pool share what there is. A command counts only against the resources that it
-names, and an exclusive one against all that name `slots`, `cores`, `memory` or `gpu`. Every other name is
+All commands with the same pool share what there is. A command that asks for slots and does not name `cores`
+takes its share of those too: one of two slots on twelve cores is six cores, one of twenty is 0.6. So an
+ordinary build and one with `cores=8` are not counted as if each had the machine for itself. With both named,
+as in `cores=6,slots=1`, it is what it says. While `slots` or `cores` is set to 0 there are no shares.
+
+Otherwise a command counts only against the resources that it names, and an exclusive one against all that name `slots`, `cores`, `memory` or `gpu`. Every other name is
 a thing that only so many can use at a time: a port, a device, a licence. Who holds nothing but such a thing
 does not disturb a benchmark, and may hold it for hours. So for a command that also works hard ask for both,
 such as `--use simulator=1,cores=4`.
@@ -284,7 +289,7 @@ interpreters = ["sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3"]
 - `machine-lock unset NAME` takes a setting, a resource or a rule out of the file again.
 - With less room than before, whoever runs goes on, and nobody new starts until there is room.
 - `machine-lock set slots 0` pauses the queue: what runs goes on, what waits stays. Another resource
-  set to 0 pauses only the commands that ask for it.
+  set to 0 pauses only the commands that ask for it by name.
 - A command that asks for more than there is of something is refused. If it already waits when the
   number is lowered, it ends with status 2 and the reason.
 
@@ -379,9 +384,9 @@ stdin, and refuses a command that has a rule and does not go through the queue. 
 
 A script that uses `machine-lock` can itself be started with `machine-lock`. The inner command runs at
 once, in the place of the outer one. If it asks for something itself, or a rule does so for it, the
-outer one must have that, or the inner one is refused with status 2. It never waits, because the outer
-one would wait for it forever. The place stays taken until the jobs inside have ended too. This is the same
-with and without `run`.
+outer one must have that (with slots also [their share of the cores](#the-pool)), or the inner one is refused
+with status 2. It never waits, because the outer one would wait for it forever. The place stays taken until
+the jobs inside have ended too. This is the same with and without `run`.
 
 If the parts of a script need different things, start it with `--use none`. Then each part queues for
 itself, and nothing is held in between. `cancel` ends the parts as well.
