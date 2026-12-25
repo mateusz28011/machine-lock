@@ -89,9 +89,9 @@ fn a_job_keeps_what_git_bash_prints() {
         "-c",
         "echo one && cmd.exe //c echo two && echo three && echo four >&2",
     ]);
-    let output = command.output().unwrap();
-    let answer = String::from_utf8_lossy(&output.stdout);
-    let printed: Vec<_> = answer.lines().map(str::trim_end).skip(2).take(4).collect();
-    assert_eq!(printed, ["one", "two", "three", "four"], "{answer}");
-    assert_eq!(output.status.code(), Some(0));
+    let status = command.status().unwrap();
+    let log = place.ask(&["log", "1"]);
+    let printed: Vec<_> = log.lines().map(str::trim_end).collect();
+    assert_eq!(printed, ["one", "two", "three", "four"]);
+    assert!(status.success());
 }
