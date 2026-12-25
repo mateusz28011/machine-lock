@@ -42,7 +42,7 @@ refused.) For more than one command, start a shell yourself:
   benchmarks and for anything that needs all the memory.
 - `--shared`: such commands run beside each other, but never beside an exclusive one. Use it for
   builds and for tests that do not care about time. Two run at once, or as many as
-  `MACHINE_LOCK_SHARED_LIMIT` says; `1` makes every command run alone.
+  `MACHINE_LOCK_SHARED_LIMIT` says. If it is `1` for everybody, every command runs alone.
 
 Commands get the lock in the order in which they arrived. While an exclusive command waits, shared
 commands that came later wait behind it, even if there is room for one.

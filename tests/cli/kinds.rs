@@ -45,6 +45,12 @@ fn the_number_of_shared_holders_can_be_set() {
     fourth.succeed();
     place.assert_order("a", "fourth");
     place.let_go("b", b);
+    // Only the third one is left, and it still keeps an exclusive command out.
+    let mut command = place.tool();
+    command
+        .args(["--timeout", "0.01"])
+        .args(place.helper("go", "never"));
+    Job::new(command).exit_with(124);
     assert!(!place.has("alone", "started"));
     place.let_go("c", c);
     alone.succeed();
