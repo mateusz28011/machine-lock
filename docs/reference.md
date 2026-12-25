@@ -122,7 +122,7 @@ A command without `run` tells the same on stderr when it has to wait, and says w
 a command would ask for, who says so, and what it would wait for; `explain run <command>` also when
 `run` would answer and with whom the job would end. It runs nothing. Its first line has always this
 form, so that scripts can read it: `asks for`, spaces, what is asked for, such as `cores=6,slots=1`,
-`exclusive` or `none`, two spaces, and in brackets who says so.
+`exclusive` or `none`, two spaces, and in brackets who says so, which is `(the default)` if nobody does.
 
 ## The pool
 
