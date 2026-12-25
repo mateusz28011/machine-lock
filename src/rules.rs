@@ -1,0 +1,390 @@
+//! Which rule a command has. `run`, `explain` and the hook for agents all ask here, so that they find the
+//! same one.
+
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use crate::options::{Amount, Need, Options};
+use crate::project::{Candidate, Project, best};
+use crate::settings::Settings;
+use crate::shell::{self, Step, Word};
+
+/// So deep is `sh -c` looked into.
+const DEEPEST: usize = 5;
+/// The way past the queue for somebody who knows better, in front of the command.
+const OFF: &str = "MACHINE_LOCK=off";
+
+/// The rules that a command has.
+#[derive(Debug)]
+pub struct Found {
+    /// Their words.
+    pub keys: Vec<String>,
+    /// What they say, the most important first, and where each of them is.
+    pub says: Vec<(String, Options)>,
+    /// The first word of the command that they are about, behind those that only start it.
+    pub place: usize,
+}
+
+impl Found {
+    pub fn need(&self) -> Option<(&String, &Need)> {
+        let mut needs = self.says.iter();
+        needs.find_map(|(source, options)| Some((source, options.need.as_ref()?)))
+    }
+}
+
+/// The commands of a text, with their rules and their words.
+pub type Commands = Vec<(Option<Found>, Vec<Word>)>;
+
+pub struct Search<'a> {
+    settings: &'a Settings,
+    settings_file: PathBuf,
+    /// Where the next command runs, if that is known.
+    folder: Option<PathBuf>,
+    /// The project of the folder for which it was asked last.
+    project: Option<(PathBuf, Rc<Project>)>,
+    /// Whether an earlier command has switched the queue off.
+    is_off: bool,
+    depth: usize,
+}
+
+impl<'a> Search<'a> {
+    pub fn new(settings: &'a Settings, settings_file: PathBuf, folder: Option<PathBuf>) -> Self {
+        Search {
+            settings,
+            settings_file,
+            folder,
+            project: None,
+            is_off: false,
+            depth: 0,
+        }
+    }
+
+    /// The project of the current folder.
+    pub fn project(&mut self) -> Option<Rc<Project>> {
+        let folder = self.folder.as_ref()?;
+        if !self.project.as_ref().is_some_and(|(of, _)| of == folder) {
+            self.project = Some((folder.clone(), Rc::new(Project::of(folder))));
+        }
+        self.project.as_ref().map(|(_, project)| project.clone())
+    }
+
+    /// The commands that a shell would start for this text, each with its rules if it has any. Nothing
+    /// if the text is not understood. It is an error if rules cannot be read.
+    pub fn text(&mut self, text: &str) -> Result<Commands, String> {
+        let mut commands = Vec::new();
+        // Those of the shells around the current one.
+        let mut folders = Vec::new();
+        for step in shell::read(text).unwrap_or_default() {
+            match step {
+                Step::Open => folders.push(self.folder.clone()),
+                Step::Close => self.folder = folders.pop().flatten(),
+                Step::Command(words) => {
+                    let texts: Vec<_> = words.iter().map(|word| word.text.clone()).collect();
+                    if !self.follow(&texts) {
+                        commands.push((self.command(&texts)?, words));
+                    }
+                }
+            }
+        }
+        Ok(commands)
+    }
+
+    /// Takes note of a command that changes the shell itself. False if it is another one.
+    fn follow(&mut self, words: &[String]) -> bool {
+        match words {
+            [export, variables @ ..] if export == "export" => {
+                self.is_off = self.is_off || variables.iter().any(|word| word == OFF);
+            }
+            [cd, folder] if cd == "cd" || cd == "Set-Location" => {
+                // A folder that cannot be known leaves the last one.
+                let current = self.folder.clone().unwrap_or_default();
+                let next = shell::path(&current, folder).filter(|path| path.is_absolute());
+                self.folder = next.or(self.folder.take());
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The rules of one command. The words as they are typed go first. Then it is what the command only
+    /// starts: the program behind `env` or `timeout 600`, the script behind `bash`, the text of `sh -c`.
+    pub fn command(&mut self, words: &[String]) -> Result<Option<Found>, String> {
+        let is_assignment = |word: &&String| shell::assignment(word).is_some();
+        let start = words.iter().take_while(is_assignment).count();
+        for place in places(words, start, &self.settings.wrappers) {
+            let is_off = self.is_off || words[..place].iter().any(|word| word == OFF);
+            let program = name(&words[place]);
+            if is_off || program == "machine-lock" {
+                break;
+            }
+            let is_path = words[place].contains(std::path::is_separator);
+            if let Some(found) = self.look(&words[place..], is_path, place)? {
+                return Ok(Some(found));
+            }
+            if self
+                .settings
+                .interpreters
+                .iter()
+                .any(|name| name == program)
+            {
+                return match interpreted(&words[place..]) {
+                    Interpreted::Script(script) => self.look(script, true, place),
+                    Interpreted::Text(text) => self.inner_text(text, place),
+                    Interpreted::Other => Ok(None),
+                };
+            }
+        }
+        Ok(None)
+    }
+
+    /// The rules that begin with the first of these words, which can be a file.
+    fn look(
+        &mut self,
+        words: &[String],
+        is_file: bool,
+        place: usize,
+    ) -> Result<Option<Found>, String> {
+        let project = self.project();
+        let folder = self.folder.clone().unwrap_or_default();
+        let candidate = Candidate {
+            words,
+            file: shell::path(&folder, &words[0]).filter(|_| is_file),
+        };
+        let of_project = match &project {
+            Some(project) => project.rule(&candidate)?,
+            None => None,
+        };
+        let root = project.as_ref().map_or(Path::new(""), |found| &found.root);
+        let of_pool = best(&self.settings.commands, &candidate, root);
+        let of_pool = of_pool.map(|rule| (rule, self.settings_file.as_path()));
+        let rules: Vec<_> = of_project.into_iter().chain(of_pool).collect();
+        let says = rules.iter().map(|(rule, file)| {
+            let source = format!("\"{}\" in {}", rule.key, file.display());
+            (source, rule.options.clone())
+        });
+        Ok(rules.first().map(|(first, _)| Found {
+            keys: vec![first.key.clone()],
+            says: says.collect(),
+            place,
+        }))
+    }
+
+    fn inner_text(&mut self, text: &str, place: usize) -> Result<Option<Found>, String> {
+        if self.depth == DEEPEST {
+            return Ok(None);
+        }
+        let around = (self.folder.clone(), self.is_off);
+        self.depth += 1;
+        let commands = self.text(text);
+        self.depth -= 1;
+        (self.folder, self.is_off) = around;
+        let commands = commands?.into_iter().map(|(found, _)| found).collect();
+        Ok(together(commands, place))
+    }
+}
+
+/// The rules of a text with these commands, which run one after the other. It needs the most of each
+/// resource that one of them needs.
+fn together(commands: Vec<Option<Found>>, place: usize) -> Option<Found> {
+    let count = commands.len();
+    let found: Vec<Found> = commands.into_iter().flatten().collect();
+    if found.is_empty() {
+        return None;
+    }
+    let has_others = found.len() < count;
+    let is_alone = count == 1;
+    let (mut keys, mut sources) = (Vec::new(), Vec::new());
+    let mut most = None;
+    for found in &found {
+        add_new(&mut keys, &found.keys);
+        if let Some((source, need)) = found.need() {
+            add_new(&mut sources, std::slice::from_ref(source));
+            most = Some(match most {
+                Some(most) => more(most, need.clone()),
+                None => need.clone(),
+            });
+        }
+    }
+    // That one command asks for nothing says nothing about the others.
+    let need = most.filter(|need| !(has_others && need.is_nothing()));
+    let need = Options {
+        need,
+        ..Options::default()
+    };
+    let mut says = vec![(sources.join(" and "), need)];
+    for (source, mut options) in found.into_iter().flat_map(|found| found.says) {
+        options.need = None;
+        // The time that one command may run is too short for all of them.
+        options.run_limit = options.run_limit.filter(|_| is_alone);
+        says.push((source, options));
+    }
+    Some(Found { keys, says, place })
+}
+
+fn add_new(all: &mut Vec<String>, more: &[String]) {
+    for text in more {
+        if !all.contains(text) {
+            all.push(text.clone());
+        }
+    }
+}
+
+fn more(one: Need, other: Need) -> Need {
+    let (Need::Use(mut all), Need::Use(others)) = (one, other) else {
+        return Need::Exclusive;
+    };
+    for (name, amount) in others {
+        let is_more = match (all.get(&name), amount) {
+            (None, _) | (_, Amount::All) => true,
+            (Some(Amount::All), _) => false,
+            (Some(Amount::Units(has)), Amount::Units(wants)) => wants > *has,
+        };
+        if is_more {
+            all.insert(name, amount);
+        }
+    }
+    Need::Use(all)
+}
+
+/// The places among the words of a command where a program can begin: the first one, and after a program
+/// that only starts another, that one. Nobody knows here which options have a value, so after an option
+/// both the next word and the one behind it can be the program.
+fn places(words: &[String], start: usize, wrappers: &[String]) -> Vec<usize> {
+    let is_wrapper = |word: &str| wrappers.iter().any(|wrapper| wrapper == name(word));
+    let mut places = Vec::new();
+    let (mut is_program_next, mut can_be_a_value) = (true, false);
+    for (place, word) in words.iter().enumerate().skip(start) {
+        if !is_program_next {
+            break;
+        }
+        // A number belongs to `timeout 600`, or to an option.
+        let is_number = word.starts_with(|c: char| c.is_ascii_digit());
+        let is_assignment = shell::assignment(word).is_some();
+        if !places.is_empty() && (word.starts_with('-') || is_number || is_assignment) {
+            // `command -v cargo` only looks for it.
+            if matches!(word.as_str(), "-v" | "-V") && words[place - 1] == "command" {
+                break;
+            }
+            can_be_a_value = word.starts_with('-') && word != "--" && !word.contains('=');
+            continue;
+        }
+        places.push(place);
+        is_program_next = can_be_a_value || is_wrapper(word);
+        can_be_a_value = false;
+    }
+    places
+}
+
+/// The name of a program without its folder.
+fn name(program: &str) -> &str {
+    let name = program.rsplit(std::path::is_separator).next();
+    let name = name.unwrap_or(program);
+    name.strip_suffix(".exe").unwrap_or(name)
+}
+
+/// What an interpreter gets to run.
+enum Interpreted<'a> {
+    /// A file, and the words behind it.
+    Script(&'a [String]),
+    /// The commands of `sh -c TEXT`.
+    Text(&'a str),
+    Other,
+}
+
+fn interpreted(words: &[String]) -> Interpreted<'_> {
+    let is_shell = name(&words[0]).ends_with("sh");
+    let mut is_value = false;
+    for (place, word) in words.iter().enumerate().skip(1) {
+        let Some(option) = word.strip_prefix(['-', '+']) else {
+            if std::mem::take(&mut is_value) {
+                continue;
+            }
+            return Interpreted::Script(&words[place..]);
+        };
+        if option.starts_with('-') {
+            continue;
+        }
+        if is_shell && option.contains('c') {
+            let text = words.get(place + 1);
+            return text.map_or(Interpreted::Other, |text| Interpreted::Text(text));
+        }
+        // A shell that only checks a script or reads stdin, and Python with a text or a module.
+        let runs_no_file = if is_shell { ['n', 's'] } else { ['c', 'm'] };
+        if option.is_empty() || option.contains(runs_no_file) {
+            return Interpreted::Other;
+        }
+        // `bash -o pipefail` and `python -W error`.
+        is_value = option.ends_with(if is_shell { ['o', 'O'] } else { ['W', 'X'] });
+    }
+    Interpreted::Other
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::built_in_settings;
+    use crate::project::Rule;
+
+    /// What the rules say about a command: their words, the need, and the limit of the run.
+    fn rules_for(words: &[&str]) -> Option<(String, Option<String>, bool)> {
+        let mut settings = built_in_settings();
+        for (key, options) in [
+            ("yarn test", "--use cores=4,memory=2 --run-limit 10m"),
+            ("yarn e2e", "--use cores=1,simulator=1"),
+            ("cargo bench", "--exclusive"),
+            ("env", "--use slots=2"),
+            ("scripts/verify", "--use none"),
+            ("make", "--label build"),
+        ] {
+            settings.commands.push(Rule::parse(key, options).unwrap());
+        }
+        let words: Vec<_> = words.iter().map(|word| (*word).to_owned()).collect();
+        let mut search = Search::new(&settings, PathBuf::from("s"), None);
+        let found = search.command(&words).unwrap()?;
+        let need = found
+            .need()
+            .map(|(source, need)| format!("{need} ({source})"));
+        let has_limit = found.says.iter().any(|(_, says)| says.run_limit.is_some());
+        Some((found.keys.join(","), need, has_limit))
+    }
+
+    #[test]
+    fn a_text_for_a_shell_needs_the_most_of_what_its_commands_need() {
+        let test = "cores=4,memory=2 (\"yarn test\" in s)";
+        let both = "cores=4,memory=2,simulator=1 (\"yarn test\" in s and \"yarn e2e\" in s)";
+        let bench = "exclusive (\"yarn test\" in s and \"cargo bench\" in s)";
+        #[rustfmt::skip]
+        let cases = [
+            ("yarn test", "yarn test", Some(test), true),
+            ("cd app && CI=1 yarn test --watch=false", "yarn test", Some(test), true),
+            // The limit is for the test alone, and not for what else is in the text.
+            ("yarn install && yarn test", "yarn test", Some(test), false),
+            ("yarn test a; yarn test b", "yarn test", Some(test), false),
+            ("yarn test && yarn e2e", "yarn test,yarn e2e", Some(both), false),
+            ("yarn test && cargo bench", "yarn test,cargo bench", Some(bench), false),
+            ("cd app && scripts/verify", "scripts/verify", Some("none (\"scripts/verify\" in s)"), false),
+            // What is beside the script does not queue for itself.
+            ("scripts/verify && yarn build", "scripts/verify", None, false),
+            ("make", "make", None, false),
+        ];
+        for (text, keys, need, has_limit) in cases {
+            let expected = (keys.to_owned(), need.map(str::to_owned), has_limit);
+            assert_eq!(rules_for(&["sh", "-c", text]), Some(expected), "{text}");
+        }
+        for text in [
+            "yarn build",
+            "echo yarn test",
+            "yarn test 'a",
+            "machine-lock run yarn test",
+        ] {
+            assert_eq!(rules_for(&["sh", "-c", text]), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_words_as_they_are_typed_go_first() {
+        let (keys, need, _) = rules_for(&["env", "CI=1", "yarn", "test"]).unwrap();
+        assert_eq!(keys, "env");
+        assert_eq!(need.as_deref(), Some("slots=2 (\"env\" in s)"));
+    }
+}

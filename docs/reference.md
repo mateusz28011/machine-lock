@@ -118,8 +118,11 @@ refused.) For more than one command, start a shell yourself:
 
     machine-lock run sh -c 'cmake --build build --parallel && ctest --test-dir build'
 
-To run a program that is named like one of the words of `machine-lock`, put `--` before it:
-`machine-lock -- status`.
+Variables may stand before the command, as in a shell: `machine-lock run CI=true yarn test`. They count as if
+they stood before `machine-lock` itself.
+
+To run a program that is named like one of the words of `machine-lock`, or has a `=` in its name, put `--`
+before it: `machine-lock -- status`.
 
 ## See what goes on
 
@@ -213,11 +216,12 @@ lines = 20           # lines of output in the answer about a job that failed
 keep_days = 7        # how long jobs that ended are kept, with their logs
 keep_mb = 500        # how much their logs may take together; the oldest go first
 
-[rules]              # the programs that only start another one; see "The hook"
-wrappers = [
+[rules]              # see "Rules for commands"
+wrappers = [         # the programs that only start another one
   "env", "time", "timeout", "gtimeout", "nohup", "nice", "ionice", "stdbuf", "setsid", "caffeinate",
   "exec", "command", "sudo", "doas", "xargs", "rtk",
 ]
+interpreters = ["sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3"]   # those that run a script
 
 [commands]           # like the file of a project, for all of them
 ```
@@ -271,7 +275,18 @@ says the same for all projects:
 ```
 
 - A name stands for the first words of a command, whole and as you type them. The longest one
-  that fits counts. Words inside `sh -c '...'` are not looked at.
+  that fits counts.
+- If there is no rule for the words as you type them, it is looked for behind what only starts the command:
+  variables, and programs such as `env`, `nice -n 5` and `timeout 900` (`rules.wrappers`).
+- A script is the same file however you write it: with or without `./`, from another folder, with its whole
+  path, or behind `bash` or `python3` (`rules.interpreters`). In a rule its path starts at the folder of the
+  file with the rule, and for a rule in the settings at the root of the repository.
+- `sh -c '...'` has the rules of the commands in its text, also after a `cd` in it. If there are several, the
+  job asks for the most of each resource that one of them asks for, and runs alone if one of them has to. Two
+  things of a rule count only if there is no other command in the text besides `cd`: its `--run-limit`, which
+  would be too short for all of them, and its `--use none`, because the others do not queue for themselves.
+- `machine-lock explain <command>` names the rules that count. They are the same for `run` and for
+  [the hook](#the-hook).
 - The value is options as on the command line. Put a text with spaces in quotes:
   `"make" = "--exclusive --label 'timing suite'"`.
 - The file is looked for from the current folder up to the root of the repository. The nearest one with
@@ -285,9 +300,8 @@ stdin, and refuses a command that has a rule and does not go through the queue. 
 
     `cargo test` goes through the queue that all agents on this machine share. Call `machine-lock run cargo test --all` instead, in the background if you can: it answers with a short result when the job has ended, so leave out `| tail` and `> file`.
 
-- **Refused** is a command that begins with the words of a rule, wherever a shell would start it: after
-  `&&` or `|`, in `$(...)`, in `if` and loops, in the text of `sh -c '...'`, and behind a program that only
-  starts another one, such as `env` or `timeout 600` (`rules.wrappers`).
+- **Refused** is a command that [has a rule](#rules-for-commands), wherever a shell would start it: after `&&`
+  or `|`, in `$(...)`, in `if` and in loops.
 - **What passes:** everything without a rule, a rule that asks for nothing (`--use none`), and words that
   are only text, such as `git commit -m "cargo test"` or the lines of a heredoc.
 - **To run one beside the queue** all the same, put `MACHINE_LOCK=off` in front of it.

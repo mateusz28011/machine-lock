@@ -3,6 +3,9 @@
 use std::fs;
 use std::path::Path;
 
+use serde_json::Value;
+
+use crate::hook::event;
 use crate::support::{Job, Place};
 
 fn write_rules(folder: &Path, rules: &str) {
@@ -71,6 +74,99 @@ fn the_nearest_place_that_says_something_wins() {
         text.ends_with("now         it would start at once\n"),
         "{text}"
     );
+}
+
+#[test]
+fn a_command_has_the_same_rule_however_it_is_started() {
+    let place = Place::with("resources.cores 8");
+    let repository = place.root.join("repository");
+    let package = repository.join("package");
+    fs::create_dir_all(repository.join(".git")).unwrap();
+    fs::create_dir_all(&package).unwrap();
+    write_rules(
+        &repository,
+        "'yarn test' = '--use cores=2'\n'scripts/test.sh' = '--use cores=3'",
+    );
+    let script = repository.join("scripts").join("test.sh");
+    let script = script.to_str().unwrap();
+    let file = repository.join(".machine-lock.toml");
+    let (test, own_script) = ("yarn test", "scripts/test.sh");
+    #[rustfmt::skip]
+    let cases: &[(&Path, &[&str], &str)] = &[
+        (&repository, &["yarn", "test", "--all"], test),
+        (&repository, &["CI=true", "yarn", "test"], test),
+        (&repository, &["env", "CI=true", "yarn", "test"], test),
+        (&repository, &["timeout", "900", "yarn", "test"], test),
+        (&repository, &["caffeinate", "-i", "yarn", "test"], test),
+        (&repository, &["nice", "-n", "5", "yarn", "test"], test),
+        (&repository, &["sh", "-c", "cd package && yarn test"], test),
+        (&repository, &["scripts/test.sh"], own_script),
+        (&repository, &["./scripts/test.sh", "--all"], own_script),
+        (&repository, &[script], own_script),
+        (&repository, &["bash", "scripts/test.sh"], own_script),
+        (&repository, &["bash", "-x", script], own_script),
+        (&repository, &["python3", "./scripts/test.sh"], own_script),
+        (&repository, &["env", "CI=true", "bash", "scripts/test.sh"], own_script),
+        (&package, &["../scripts/test.sh"], own_script),
+        (&package, &["sh", "-c", "cd .. && time ./scripts/test.sh"], own_script),
+        (&package, &["./scripts/test.sh"], ""),
+        (&repository, &["bash", "-n", "scripts/test.sh"], ""),
+        (&repository, &["cat", "scripts/test.sh"], ""),
+        (&repository, &["yarn", "build"], ""),
+    ];
+    for (folder, words, key) in cases {
+        let need = match *key {
+            "" => "slots=1  (the default)".to_owned(),
+            key => {
+                let cores = if key == test { 2 } else { 3 };
+                format!("cores={cores}  (\"{key}\" in {})", file.display())
+            }
+        };
+        let explained = explain_in(&place, folder, words);
+        let first = explained.lines().next().unwrap();
+        assert_eq!(first, format!("asks for    {need}"), "{words:?}");
+        // The hook hears the same as a text.
+        let quoted = words.iter().map(|word| match word.contains(' ') {
+            true => format!("'{word}'"),
+            false => (*word).to_owned(),
+        });
+        let text = quoted.collect::<Vec<_>>().join(" ");
+        let answer = place.hook(&event(&text, folder));
+        match *key {
+            "" => assert_eq!(answer, "", "{text}"),
+            key => assert!(
+                answer.contains(&format!("`{key}` goes")),
+                "{text}: {answer}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn variables_in_front_are_for_the_command() {
+    let place = Place::with("slots 2");
+    let program = place.helper("go", "x").remove(0);
+    let rule = format!("'{}' = '--use slots=2'", program.display());
+    write_rules(&place.root, &rule);
+    for (name, options) in [
+        ("wrapped", &["--label", "a"][..]),
+        ("job", &["run", "--label", "a"]),
+    ] {
+        let mut command = place.tool();
+        command.args(options).args(["OTHER=", "OWN_JOBS=a=b c"]);
+        command.args(place.helper("go", name));
+        Job::new(command).succeed();
+        assert_eq!(place.told(name, "OWN_JOBS"), "a=b c", "{name}");
+    }
+    let jobs: Value = serde_json::from_str(&place.ask(&["status", "--recent", "--json"])).unwrap();
+    let job = &jobs["ended"][0];
+    assert_eq!(job["need"]["use"]["slots"], 2, "{jobs}");
+
+    // `--` in front keeps a program with such a name.
+    let errors = place.refused(&["--", "OWN_JOBS=1", "x"], 127);
+    assert!(errors.contains("OWN_JOBS=1"), "{errors}");
+    let errors = place.refused(&["run", "OWN_JOBS=1"], 2);
+    assert!(errors.contains("no command given"), "{errors}");
 }
 
 #[test]

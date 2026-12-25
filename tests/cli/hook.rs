@@ -14,7 +14,7 @@ const REASON: &str = "`cargo test` goes through the queue that all agents on thi
     result when the job has ended, so leave out `| tail` and `> file`.";
 
 /// What Claude Code tells before a command. Codex tells the same and more.
-fn event(command: &str, folder: &Path) -> Value {
+pub fn event(command: &str, folder: &Path) -> Value {
     json!({
         "session_id": "1",
         "hook_event_name": "PreToolUse",
@@ -74,7 +74,7 @@ impl Place {
         self.tool().get_program().into()
     }
 
-    fn hook(&self, event: &Value) -> String {
+    pub fn hook(&self, event: &Value) -> String {
         self.hook_with(&event.to_string(), &[])
     }
 

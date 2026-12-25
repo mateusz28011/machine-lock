@@ -131,8 +131,12 @@ A file `.machine-lock.toml` in the repository says it once, for everybody who wo
 "./gradlew" = "--use cores=6,memory=8"
 ```
 
-The words are the first ones of the command, as you type them. A command that nobody says anything about
-asks for one slot. One that asks for `cores=6` takes six cores and no slot; for both, write
+The words are the first ones of the command, as you type them. The rule also counts if something else only
+starts the command, as in `CI=true cargo bench`, `timeout 900 cargo bench` or `sh -c 'cd api && cargo bench'`.
+A script has its rule by its path in the repository, however you call it.
+[How rules are compared](docs/reference.md#rules-for-commands)
+
+A command that nobody says anything about asks for one slot. One that asks for `cores=6` takes six cores and no slot; for both, write
 `--use cores=6,slots=1`. A script that puts `machine-lock` in front of its own parts asks for nothing itself:
 `"scripts/verify" = "--use none"`.
 
