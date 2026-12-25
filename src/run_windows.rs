@@ -17,12 +17,15 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING, ERROR_INVALID_PARAMETER, ERROR_SHARING_VIOLATION,
-    FILETIME, HANDLE, WAIT_OBJECT_0,
+    FILETIME, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
 };
-use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler};
+use windows_sys::Win32::System::Console::{
+    CTRL_BREAK_EVENT, CTRL_C_EVENT, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+    STD_OUTPUT_HANDLE, SetConsoleCtrlHandler,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -196,6 +199,7 @@ impl Supervisor {
     }
 
     fn run_child(&self, command: &mut Command) -> End {
+        keep_streams_to_this_process();
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => return cannot_run(command, &error),
@@ -222,9 +226,20 @@ impl Supervisor {
     }
 }
 
+/// The command gets copies of the standard streams, and besides them every handle that can be
+/// inherited: with the originals among those, a server that it leaves behind would keep the caller's
+/// pipes open without knowing it, and whoever reads them would wait for the end of the server.
+fn keep_streams_to_this_process() {
+    for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // Fails where there is no such stream, and then there is nothing to keep.
+        unsafe { SetHandleInformation(GetStdHandle(stream), HANDLE_FLAG_INHERIT, 0) };
+    }
+}
+
 pub fn run_without_lock(mut command: Command) -> End {
     // As in a place, Ctrl-C is the command's to handle. Without this the tool would end first.
     unsafe { SetConsoleCtrlHandler(Some(on_console_event), 1) };
+    keep_streams_to_this_process();
     match command.status() {
         Ok(status) => End::Exit(status.code().unwrap_or(1)),
         Err(error) => cannot_run(&command, &error),
