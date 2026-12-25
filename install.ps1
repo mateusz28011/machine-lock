@@ -10,6 +10,8 @@
     $ProgressPreference = 'SilentlyContinue'   # the bar makes a download many times slower
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072   # TLS 1.2
 
+    $hash = { [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes($args[0]))) -replace '-' }
+
     $from = $env:MACHINE_LOCK_RELEASE
     if (-not $from) { $from = 'https://github.com/mateusz28011/machine-lock/releases/latest/download' }
     $package = 'machine-lock-x86_64-pc-windows-msvc'
@@ -27,15 +29,17 @@
             if (Test-Path -LiteralPath $from) { Copy-Item (Join-Path $from $name) $to }
             else { Invoke-WebRequest -UseBasicParsing "$from/$name" -OutFile $to }
         }
-        $sum = (Get-FileHash -Algorithm SHA256 (Join-Path $work "$package.zip")).Hash
+        # Not with Get-FileHash and Expand-Archive: Windows PowerShell lacks both when PowerShell 7 started it.
+        $sum = & $hash (Join-Path $work "$package.zip")
         $said = Get-Content (Join-Path $work 'SHA256SUMS') | Where-Object { $_ -match "[ *]$([Regex]::Escape($package)).zip$" }
         if (-not $said -or ($said -split ' ')[0] -ne $sum) { throw 'the package is not what the release says it is; nothing was installed' }
-        Expand-Archive (Join-Path $work "$package.zip") $work
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $work "$package.zip"), $work)
 
         $unpacked = Join-Path $work "$package\machine-lock.exe"
         $new = & $unpacked --version
         $old = if (Test-Path -LiteralPath $program) { & $program --version }
-        if ($old -and (Get-FileHash $program).Hash -eq (Get-FileHash $unpacked).Hash) { "$new is the newest, in $folder" }
+        if ($old -and (& $hash $program) -eq (& $hash $unpacked)) { "$new is the newest, in $folder" }
         else {
             # A program that runs can be renamed, but not replaced. Those that have ended go now.
             Remove-Item (Join-Path $folder 'machine-lock.old-*.exe') -ErrorAction SilentlyContinue
