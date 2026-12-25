@@ -43,10 +43,9 @@ impl TryFrom<Value> for Amount {
 /// With 0 of these the whole queue is paused.
 pub const SLOTS: &str = "slots";
 /// The resources that say how much a command loads the machine. All others are things that few can use
-/// at a time, such as a port or a device, and who only holds one of those disturbs no measurement.
+/// at a time, such as a port or a device, and who only holds one of those disturbs no measurement. Who
+/// asks for all of all four asks for the machine alone.
 const LOAD: [&str; 4] = [SLOTS, "cores", "memory", "gpu"];
-/// Who asks for all of these asks for the machine alone.
-const WHOLE: [&str; 3] = [SLOTS, "cores", "memory"];
 /// The word for a need without any resource.
 const NOTHING: &str = "none";
 const EXCLUSIVE: &str = "exclusive";
@@ -58,7 +57,7 @@ pub fn is_load(resource: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Need {
-    /// The machine alone, and nothing else. With something else it is a `Use` with all of `WHOLE`,
+    /// The machine alone, and nothing else. With something else it is a `Use` with all of `LOAD`,
     /// which other versions of this program can read too.
     Exclusive,
     Use(BTreeMap<String, Amount>),
@@ -79,7 +78,7 @@ impl Need {
             Need::Exclusive => true,
             Need::Use(amounts) => {
                 let has_all = |name: &&str| amounts.get(*name) == Some(&Amount::All);
-                WHOLE.iter().all(has_all)
+                LOAD.iter().all(has_all)
             }
         }
     }
@@ -169,13 +168,15 @@ fn exclusive_with(amounts: BTreeMap<String, Amount>) -> Result<Need, String> {
 }
 
 fn with_whole(mut amounts: BTreeMap<String, Amount>) -> Need {
-    amounts.extend(WHOLE.map(|name| (name.to_owned(), Amount::All)));
+    amounts.extend(LOAD.map(|name| (name.to_owned(), Amount::All)));
     Need::Use(amounts)
 }
 
 pub fn is_resource_name(name: &str) -> bool {
     let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
-    (1..=64).contains(&name.len()) && name.bytes().all(allowed) && name != NOTHING
+    (1..=64).contains(&name.len())
+        && name.bytes().all(allowed)
+        && ![NOTHING, EXCLUSIVE].contains(&name)
 }
 
 /// `NAME[=N][,NAME[=N]...]`, where N can be `all`, or `none`.
@@ -413,6 +414,11 @@ mod tests {
         for (text, shown) in [
             ("--exclusive", "exclusive"),
             ("--exclusive --use tape", "exclusive,tape=1"),
+            // Never the machine alone, because then nobody would see that there are not two.
+            (
+                "--use slots=all,cores=all,memory=all,gpu=2",
+                "cores=all,gpu=2,memory=all,slots=all",
+            ),
             ("--all tape --exclusive", "exclusive,tape=all"),
             ("--use gpu", "gpu=1"),
             ("--use=gpu", "gpu=1"),
@@ -484,6 +490,8 @@ mod tests {
             ),
             ("--use none --use cores=1", "--use none asks for nothing"),
             ("--exclusive --use none", "--use none asks for nothing"),
+            ("--exclusive --use tape --use gpu=2", "gpu"),
+            ("--use exclusive=1", "'exclusive=1' is no request"),
             ("--use none,cores=1", "'none' is no request"),
             ("--all none", "'none' is no name of a resource"),
             ("--run-limit 5", "--run-limit: '5' needs a unit"),

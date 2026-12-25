@@ -556,11 +556,14 @@ pub fn log(args: &[OsString]) -> Result<End, String> {
 
 /// Why this caller should not stop a job without `--force`: another session that is still there waits for
 /// its result. `own` is the caller's session.
-fn whose_job(record: &Record, own: Option<&Owner>) -> Option<String> {
-    let owner = record.request.owner.as_ref()?;
-    if owner.is_gone() || own.is_some_and(|own| owner::is_one_session(own, owner)) {
-        return None;
-    }
+fn whose_job(record: &Record, own: Option<&Owner>, jobs: &Jobs) -> Option<String> {
+    // What was started inside of a job belongs to who started that one too.
+    let around = record.request.around.iter().filter_map(|id| jobs.look(*id));
+    let all = around.map(|job| job.request.owner);
+    let all = all.chain([record.request.owner.clone()]).flatten();
+    let owners: Vec<_> = all.filter(|owner| !owner.is_gone()).collect();
+    let is_own = |owner: &Owner| own.is_some_and(|own| owner::is_one_session(own, owner));
+    let owner = owners.first().filter(|_| !owners.iter().any(is_own))?;
     let (id, folder) = (record.id(), &record.request.folder);
     Some(format!(
         "job {id} goes on: it belongs to another session, {} in {folder}, which waits for its result; \
@@ -583,17 +586,21 @@ pub fn cancel(args: &[OsString]) -> Result<End, String> {
     }
     let ids: Vec<u64> = words.iter().map(number).collect::<Result<_, _>>()?;
     let pool = open_for_control()?;
-    let own = find_owner(&Options::default(), &pool.settings)?;
-    let own = own.ok().flatten();
+    // If nobody can be found, all jobs are those of others.
+    let own = find_owner(&Options::default(), &pool.settings);
+    let own = own.ok().and_then(Result::ok).flatten();
     // All are asked first, so that they end side by side.
     let ask = |id| {
         let mut watch = Watch::new(id, &pool, None);
-        let live = watch.jobs.look(id).filter(|record| !record.is_over());
-        let asked = match live {
-            Some(record) => match whose_job(&record, own.as_ref()).filter(|_| !force) {
-                Some(problem) => Err(problem),
-                None => watch.ask_to_cancel(BY_CANCEL),
-            },
+        let record = watch.jobs.look(id);
+        let is_live = record.as_ref().is_some_and(|record| !record.is_over());
+        // The command of a supervisor that was killed runs on.
+        let may_run = is_live || !pool.has_ended(id);
+        let of_others = record.filter(|_| may_run && !force);
+        let of_others = of_others.and_then(|job| whose_job(&job, own.as_ref(), &watch.jobs));
+        let asked = match of_others {
+            Some(problem) => Err(problem),
+            None if is_live => watch.ask_to_cancel(BY_CANCEL),
             None => Ok(()),
         };
         asked.map(|()| watch)

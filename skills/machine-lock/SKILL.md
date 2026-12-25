@@ -52,7 +52,7 @@ Everything light you run directly. So does a server that stays up, which would k
 ## The others
 
 `machine-lock status` shows what runs and what waits, and why. The jobs of other agents are somebody's
-work, and `cancel` leaves them alone. If one of them has been `silent` for far longer than such a command
+work: `cancel` the IDs that you started, and no others. If one of theirs has been `silent` for far longer than such a command
 ever is, it may hang: tell your user, who can decide on `cancel --force`.
 
 If jobs wait long while the machine stands idle, if tests fail only beside others, or if you set up a
@@ -60,4 +60,5 @@ project that has no `.machine-lock.toml`, read [TUNING.md](TUNING.md).
 
 If there is no `machine-lock` on this machine, run the command directly and tell your user that
 https://github.com/mateusz28011/machine-lock says how to install it. If `machine-lock --help` lacks something
-that you read here, the program is older than this skill: tell your user to call `machine-lock update`.
+that you read here, the program is older than this skill: tell your user to call `machine-lock update`, or
+to install it once more if `--help` lacks that too.

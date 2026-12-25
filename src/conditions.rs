@@ -2,7 +2,11 @@
 //! taken for one that is broken.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +42,52 @@ impl Conditions {
             disk_free: either.min(),
             ..self
         }
+    }
+}
+
+/// Looks at the machine again and again, in a thread of its own: a disk whose server is gone may never
+/// answer, and nothing else has to wait for that.
+pub struct Watcher {
+    worst: Arc<Mutex<Option<Conditions>>>,
+    /// Closed when the time is over.
+    stop: Sender<()>,
+    /// Closed after the last look.
+    is_done: Receiver<()>,
+}
+
+impl Watcher {
+    pub fn start(folder: PathBuf) -> Self {
+        let (stop, is_stopped) = channel();
+        let (done, is_done) = channel::<()>();
+        let worst = Arc::new(Mutex::new(None));
+        let watcher = Watcher {
+            worst: worst.clone(),
+            stop,
+            is_done,
+        };
+        thread::spawn(move || {
+            let _done = done;
+            let mut is_last = false;
+            loop {
+                let now = Conditions::now(&folder);
+                let mut worst = worst.lock().expect("nobody fails with it");
+                *worst = Some(worst.map_or(now, |worst: Conditions| worst.or_worse(now)));
+                drop(worst);
+                if is_last {
+                    return;
+                }
+                let each = Duration::from_secs(1);
+                is_last = is_stopped.recv_timeout(each) != Err(RecvTimeoutError::Timeout);
+            }
+        });
+        watcher
+    }
+
+    /// The worst since the start, with a last look unless that takes too long.
+    pub fn stop(self) -> Option<Conditions> {
+        drop(self.stop);
+        let _ = self.is_done.recv_timeout(Duration::from_secs(1));
+        *self.worst.lock().expect("nobody fails with it")
     }
 }
 
@@ -89,5 +139,8 @@ mod tests {
         let now = Conditions::now(&std::env::temp_dir());
         assert_eq!(now.load.is_some(), cfg!(unix));
         assert!(now.disk_free.is_some_and(|bytes| bytes > 0), "{now:?}");
+        let worst = Watcher::start(std::env::temp_dir()).stop().expect("a look");
+        assert_eq!(worst.cores, now.cores);
+        assert!(worst.disk_free.is_some(), "{worst:?}");
     }
 }
