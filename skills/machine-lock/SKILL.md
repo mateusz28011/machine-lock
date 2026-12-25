@@ -32,6 +32,8 @@ Everything light you run directly. So does a server that stays up, which would k
   out `-j`. A tool that needs it as an argument gets it with
   `machine-lock run sh -c 'make -j"$MACHINE_LOCK_JOBS"'`.
 - **Several steps** that belong together are one job: `machine-lock run sh -c 'make && make test'`.
+- **A script that calls `machine-lock` for its own parts** asks for nothing itself:
+  `machine-lock run --use none scripts/verify`.
 - **A result that is a time**, such as a benchmark, needs the machine alone:
   `machine-lock run --exclusive cargo bench`.
 - **A command that asks questions** needs your terminal: `machine-lock npm init`, without `run`.

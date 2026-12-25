@@ -62,14 +62,15 @@ Options, with or without `run`:
   --use NAME[=N],...    what it needs, such as cores=4,memory=8. Each counts by itself: cores take no
                         slot
   --all NAME            all there is of one resource
-  --exclusive           the machine alone, for benchmarks. Without any of these three the project's
+  --use none            no room at all, for a script whose parts ask with machine-lock themselves
+  --exclusive           the machine alone, for benchmarks. Without any of these the project's
                         .machine-lock.toml or the settings decide; otherwise it is one slot
   --priority N          go before waiting commands with a lower number; 0 if not given
   --timeout DURATION    give up after 90s, 5m or 1h in the queue
   --try                 do not wait in the queue: status 4 if there is no room now
   --label TEXT          a name to show in `status`
 Options of `run`:
-  --run-limit DURATION  stop the command if it runs longer than this
+  --run-limit DURATION  end the job after this time; it counts as failed
   --answer-in DURATION  answer after this time at the latest; the job goes on. Also for `wait`
   --outlive-session     let the job go on when the session ends that started it
   --json                answer with one JSON object. Also for `wait`, `status` and `settings`
@@ -86,7 +87,8 @@ MACHINE_LOCK_ANSWER_IN as --answer-in, MACHINE_LOCK_REQUESTER process that the c
 
 const HELP_SETTINGS: &str = "\
 Settings hold for everybody in the pool. `machine-lock settings` lists them with their values, and
-`machine-lock set NAME VALUE` changes one at once, also for commands that wait already.
+`machine-lock set NAME VALUE` changes one at once: for those that wait too, if it is about how much there
+is or who goes first. What a command asks for is settled when it joins the queue.
 `machine-lock unset NAME` takes one out of the file, so that its default counts again.
 
   resources.NAME       how much there is: of slots, cores, memory (in GB), gpu, or any other name.

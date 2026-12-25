@@ -48,7 +48,7 @@ without `machine-lock` if it does little.
 **The process that watches over a job is killed** with `kill -9`, or the system runs out of memory. The
 result is then unknown, and `wait` says so with status 125: look at `machine-lock status` and at what the
 command has left before you start it again. On macOS and Linux the command may run on
-and keep its place; `machine-lock cancel` stops it then too. On Windows it is ended.
+and keep its place; `machine-lock cancel` stops it then too, and ends with status 2 if it cannot. On Windows it is ended.
 
 **For programs.** With `--json`, `run` and `wait` print one object on stdout, and everything else on stderr:
 
@@ -65,7 +65,8 @@ With or without `run`:
 |---|---|
 | `--use NAME[=N],...` | ask for this much of these resources, such as `cores=4,memory=8`; without a number, 1 |
 | `--all NAME` | ask for all of one resource |
-| `--exclusive` | run alone |
+| `--use none` | ask for nothing, for a script that puts `machine-lock` in front of its own parts. It starts at once, and its parts queue like any other command |
+| `--exclusive` | run alone. It does not wait for commands with `--use none` |
 | `--priority N` | go before waiting commands with a lower number; 0 if not given, and it can be negative |
 | `--timeout DURATION` | give up waiting after `90s`, `5m` or `1h`; `none`: never |
 | `--try` | do not wait: end with status 4 if there is no room now |
@@ -75,6 +76,7 @@ Only with `run`:
 
 | Option | Meaning |
 |---|---|
+| `--run-limit DURATION` | end the job when it has run for this time; it counts as failed. The time in the queue does not count |
 | `--answer-in DURATION` | answer after this time at the latest, while the job goes on; `0s`: at once. Also for `wait` |
 | `--outlive-session` | let the job go on when the session ends that started it |
 | `--json` | answer with one JSON object. Also for `wait` |
@@ -117,7 +119,9 @@ A command without `run` tells the same on stderr when it has to wait, and says w
 
 `machine-lock priority 14 5` lets a waiting command go first. `machine-lock explain <command>` says what
 a command would ask for, who says so, and what it would wait for; `explain run <command>` also when
-`run` would answer and with whom the job would end. It runs nothing.
+`run` would answer and with whom the job would end. It runs nothing. Its first line has always this
+form, so that scripts can read it: `asks for`, spaces, what is asked for, such as `cores=6,slots=1`,
+`exclusive` or `none`, two spaces, and in brackets who says so.
 
 ## The pool
 
@@ -161,10 +165,12 @@ max_passed = 20      # after being passed so often a command is passed no more; 
 use = "slots=1"      # what a command asks for if nobody says more; or "exclusive"
 timeout = "none"     # how long a command waits before it gives up
 answer_in = "none"   # how long `run` and `wait` take at most before they answer
+run_limit = "none"   # how long a job may run
 
 [jobs]
 overcommit = 2.0     # see "How many build jobs"
-variables = ["CMAKE_BUILD_PARALLEL_LEVEL", "CARGO_BUILD_JOBS"]
+memory = 2.0         # GB that one build job is thought to need
+variables = ["CMAKE_BUILD_PARALLEL_LEVEL", "CARGO_BUILD_JOBS", "PYTEST_XDIST_AUTO_NUM_WORKERS"]
 stop_after = "10s"   # how long a cancelled job has to end by itself before it is killed
 
 [answer]
@@ -178,7 +184,8 @@ keep_mb = 500        # how much their logs may take together; the oldest go firs
 - The numbers are what commands ask for, not what they use: nobody measures or limits a command.
 - A new capacity, order or `backfill` counts for those that wait already. What a command asks for, its
   priority and its timeout are settled when it joins the queue.
-- Logs are cleared away when a job ends. The log of a job that ended less than ten minutes ago stays.
+- Old jobs are cleared away when another one ends. One that ended less than ten minutes ago stays.
+- `machine-lock unset NAME` takes a setting, a resource or a rule out of the file again.
 - With less room than before, whoever runs goes on, and nobody new starts until there is room.
 - `machine-lock set slots 0` pauses the queue: what runs goes on, what waits stays. Another resource
   set to 0 pauses only the commands that ask for it.
@@ -202,7 +209,7 @@ priority.
 The command finds in `MACHINE_LOCK_JOBS` how many parallel jobs it should start: the cores that it
 asked for, or else its share of the cores by slots, times `overcommit`. Builds seldom keep all their
 jobs busy, so twice the share is a good start. The share is never more than the cores there are, nor
-than one job per 2 GB of memory. Who asks for a number of cores gets that number: `--use cores=8` means
+than one job per 2 GB of memory (`jobs.memory`). Who asks for a number of cores gets that number: `--use cores=8` means
 8 jobs, however little memory there is.
 
 The same number is in the variables that `jobs.variables` lists. One that you have set yourself stays
@@ -232,7 +239,11 @@ says the same for all projects:
 A script that uses `machine-lock` can itself be started with `machine-lock`. The inner command runs at
 once, in the place of the outer one. If it asks for something itself, or a rule does so for it, the
 outer one must have that, or the inner one is refused with status 2. It never waits, because the outer
-one would wait for it forever. This is the same with and without `run`.
+one would wait for it forever. The place stays taken until the jobs inside have ended too. This is the same
+with and without `run`.
+
+If the parts of a script need different things, start it with `--use none`. Then each part queues for
+itself, and nothing is held in between. `cancel` ends the parts as well.
 
 ## Exit status
 
@@ -241,13 +252,13 @@ Of `run` and `wait`, which say how the job is:
 | Status | Meaning |
 |---|---|
 | 0 | the job passed |
-| 1 | it failed; the answer has the exit status of the command |
+| 1 | it failed, or it ran longer than its run limit; the answer says which |
 | 2 | wrong usage, the pool cannot be used, or the command can never start |
 | 3 | no job has this number, also for `log` and `cancel` |
 | 4 | `--try`: there is no room now, and no job was started |
 | 75 | it still waits or runs; ask again with `wait` |
 | 124 | it gave up waiting after the timeout |
-| 125 | nobody knows: the process that watched over it was killed |
+| 125 | nobody knows its result: the process that watched over it was killed, or the result could not be saved |
 | 130 | it was cancelled |
 
 Without `run`:
@@ -330,5 +341,6 @@ seconds and name the process, for you to continue or to end. Ctrl-Z cannot cause
 - Do not delete the pool's directory, or files in it, while commands use it. That ends all that is
   promised here: the next command makes a new pool that knows nothing of those that still run, so it can
   run beside an exclusive one, and the numbers start again from 1.
-- A settings file that cannot be read lets nobody start until it is put right.
+- A settings file that cannot be read lets nobody start until it is put right. `status`, `wait`, `log` and
+  `cancel` still work, with the built-in settings.
 - The tests run on macOS, Linux and Windows. On Windows it is known from its tests only.

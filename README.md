@@ -83,11 +83,12 @@ From there on:
 A job ends with the session that started it, so that nothing runs on for nobody. `machine-lock explain
 run <command>` says which process that is, and `--outlive-session` lets the job go on without it.
 
-Two options sound alike:
+Three options sound alike:
 
 | Option | Meaning |
 |---|---|
 | `--timeout 5m` | gives up if the job has not started after 5 minutes: status 124 |
+| `--run-limit 5m` | ends the job when it has run for 5 minutes, so that one that hangs does not keep its place: status 1 |
 | `--answer-in 5m` | answers after 5 minutes at the latest, and the job goes on: status 75 |
 
 After status 75 a shell would skip what follows `&&`, so put commands that belong together into one job:
@@ -107,7 +108,8 @@ A file `.machine-lock.toml` in the repository says it once, for everybody who wo
 
 The words are the first ones of the command, as you type them. A command that nobody says anything about
 asks for one slot. One that asks for `cores=6` takes six cores and no slot; for both, write
-`--use cores=6,slots=1`.
+`--use cores=6,slots=1`. A script that puts `machine-lock` in front of its own parts asks for nothing itself:
+`"scripts/verify" = "--use none"`.
 
 These are budgets: `machine-lock` adds them up, and does not measure or limit what a command really takes.
 
