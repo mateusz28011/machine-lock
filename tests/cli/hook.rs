@@ -125,6 +125,10 @@ fn each_program_gets_an_answer_that_it_understands() {
         parse(&place.hook(&antigravity_event(heavy, &place.root))),
         json!({"decision": "deny", "reason": reason})
     );
+    // On Windows Codex starts PowerShell, although it says Bash.
+    let mut of_codex = event("Write-Host \"a`n\"; cargo test", &place.root);
+    of_codex["turn_id"] = json!("2");
+    assert_eq!(place.hook(&of_codex).is_empty(), !cfg!(windows));
     // No answer leaves the decision to the program. Only Antigravity wants one in any case.
     for light in [
         "cargo build",
