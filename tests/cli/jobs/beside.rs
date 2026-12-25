@@ -243,7 +243,7 @@ fn off_runs_a_job_without_a_place() {
 #[test]
 fn a_job_ends_with_the_process_that_the_caller_names() {
     let place = Place::for_jobs();
-    let mut session = place.start(&[], "hold", "session");
+    let mut session = place.hold(&[], "session");
     let pid = session.child.id().to_string();
     let mut command = place.run(&[], "hold", "job");
     command.env("MACHINE_LOCK_REQUESTER", &pid);
@@ -261,8 +261,11 @@ fn a_job_ends_with_the_process_that_the_caller_names() {
     let expected = format!("MACHINE_LOCK_REQUESTER names process {pid}, which is gone");
     assert!(errors.contains(&expected), "{errors}");
     assert_eq!(output.status.code(), Some(2));
-    // The helper of the session was not killed with its tool on every system.
+    // On Unix the command of the session was not killed with its tool.
     place.release("session");
+    if cfg!(unix) {
+        place.wait_for("session", "done");
+    }
 }
 
 #[test]
