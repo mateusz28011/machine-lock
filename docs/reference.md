@@ -54,7 +54,7 @@ together with a job object that nobody may leave ends the job as well.
 **A job ends with the session that started it.** The session is the nearest program behind the call that is
 neither a shell nor a wrapper: the agent, the terminal, or a tool such as make. This is a guess from the
 processes, so ask `machine-lock explain run <command>` which one it is. If it names a launcher that ends with
-each call, add that to the wrappers: `machine-lock set jobs.wrappers my-launcher`. For a single call,
+each call, add it to the list in `rules.wrappers`, which `machine-lock settings` shows. For a single call,
 `MACHINE_LOCK_REQUESTER` names the process. With `--outlive-session` the
 job goes on by itself. A job inside another command ends with that command in any case.
 
@@ -207,12 +207,17 @@ memory = 2.0         # GB that one build job is thought to need
 variables = ["CMAKE_BUILD_PARALLEL_LEVEL", "CARGO_BUILD_JOBS", "PYTEST_XDIST_AUTO_NUM_WORKERS"]
 stop_after = "10s"   # how long a cancelled job has to end by itself before it is killed
 keep_awake = true    # the machine does not fall asleep while a command runs
-wrappers = []        # more programs that only pass a call on, as "sh" and "env" do
 
 [answer]
 lines = 20           # lines of output in the answer about a job that failed
 keep_days = 7        # how long jobs that ended are kept, with their logs
 keep_mb = 500        # how much their logs may take together; the oldest go first
+
+[rules]              # the programs that only start another one; see "The hook"
+wrappers = [
+  "env", "time", "timeout", "gtimeout", "nohup", "nice", "ionice", "stdbuf", "setsid", "caffeinate",
+  "exec", "command", "sudo", "doas", "xargs", "rtk",
+]
 
 [commands]           # like the file of a project, for all of them
 ```
@@ -271,6 +276,27 @@ says the same for all projects:
   `"make" = "--exclusive --label 'timing suite'"`.
 - The file is looked for from the current folder up to the root of the repository. The nearest one with
   a rule for the command counts, then the settings of the pool. The command line goes before both.
+
+## The hook
+
+`machine-lock hook` is for the programs of agents: Claude Code, Codex and Antigravity call it before each
+shell command, once [the plugin](../README.md#tell-your-agents) is installed. It reads what they tell on
+stdin, and refuses a command that has a rule and does not go through the queue. The agent then reads:
+
+    `cargo test` goes through the queue that all agents on this machine share. Call `machine-lock run cargo test --all` instead, in the background if you can: it answers with a short result when the job has ended, so leave out `| tail` and `> file`.
+
+- **Refused** is a command that begins with the words of a rule, wherever a shell would start it: after
+  `&&` or `|`, in `$(...)`, in `if` and loops, in the text of `sh -c '...'`, and behind a program that only
+  starts another one, such as `env` or `timeout 600` (`rules.wrappers`).
+- **What passes:** everything without a rule, a rule that asks for nothing (`--use none`), and words that
+  are only text, such as `git commit -m "cargo test"` or the lines of a heredoc.
+- **To run one beside the queue** all the same, put `MACHINE_LOCK=off` in front of it.
+- The rules are those of the folder in which the command runs. It follows `cd web && ...`, but no `cd` to a
+  folder that only the shell knows, such as `cd "$DIR"`.
+- It is never in the way. If the event, a rule or the settings cannot be read, or the text is longer than
+  100 KB or has a quote or bracket that never closes, the command passes.
+- It only refuses. It never approves a command, so your own permissions stay as they are.
+- It does not look into scripts: a script that starts a heavy command needs a rule itself.
 
 ## One inside another
 

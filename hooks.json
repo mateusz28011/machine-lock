@@ -1,0 +1,16 @@
+{
+  "machine-lock": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "machine-lock hook || sh hooks/pre-tool-use.sh antigravity",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

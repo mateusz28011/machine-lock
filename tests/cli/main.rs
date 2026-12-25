@@ -7,6 +7,7 @@
 mod command_line;
 mod crash;
 mod documents;
+mod hook;
 mod inside;
 mod jobs;
 mod processes;

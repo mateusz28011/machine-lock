@@ -36,6 +36,10 @@ a command asks for by default, so jobs with `cores=1` run side by side until the
 | Two commands fight over a port, a device, a licence or a folder that both install into | `machine-lock set resources.simulator 1`, then `--use slots=1,simulator=1` for both |
 | Containers fill the memory of the machine that Docker runs in | `machine-lock set resources.docker 8` for the GB that it has, then `--use cores=2,docker=3` |
 
+A command that must never run beside the queue needs a rule in any case, if only `--use slots=1`: the hook
+of the machine-lock plugin refuses what has a rule and is started without `machine-lock`, and lets everything
+else pass. A script that queues for its own parts gets `--use none`, and passes too.
+
 While an exclusive job runs, all other heavy work stands still. Split the few tests that need it from the rest
 of the suite, and give a suite that takes one core `--use cores=1`, not `--exclusive`. Who holds only a named
 thing, such as an agent that keeps a simulator for an hour, does not hold up an exclusive job; so if that

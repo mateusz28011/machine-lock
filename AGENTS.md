@@ -37,7 +37,14 @@ supervisor, which is started apart from its caller, has the job's place, its com
 `requests/ID.lease` in the pool that is locked for as long as the command waits or runs, and a record
 `requests/ID.json`.
 
+`hook.rs` answers the programs of agents, and `shell.rs` reads the commands in a text for it. The repository
+is itself the plugin that calls it, in three forms: `.claude-plugin/` with `hooks/hooks.json` for Claude Code
+and Codex, and `.antigravity-plugin/` with `hooks.json` for Antigravity. All three take `skills/`. After a
+change to them run `claude plugin validate .` and `agy plugin validate .`; both warn about the files of the
+others. Codex asks all its users to trust the hook again when its line in `hooks/hooks.json` changes.
+
 ## Release
 
-Set the version in `Cargo.toml` (`cargo check` writes it to `Cargo.lock`), merge that, and push a tag of the
-same name, such as `v0.2.0`. `release.yml` tests, builds and publishes it.
+Set the version in `Cargo.toml` (`cargo check` writes it to `Cargo.lock`) and in the `plugin.json` of
+`.claude-plugin/` and `.antigravity-plugin/`, merge that, and push a tag of the same name, such as `v0.2.0`.
+`release.yml` tests, builds and publishes it.

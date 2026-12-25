@@ -1,0 +1,12 @@
+{
+  "name": "machine-lock",
+  "owner": { "name": "mateusz28011" },
+  "description": "The plugin of machine-lock, from its own repository",
+  "plugins": [
+    {
+      "name": "machine-lock",
+      "source": "./",
+      "description": "One queue for the heavy commands of all agents on a machine"
+    }
+  ]
+}
