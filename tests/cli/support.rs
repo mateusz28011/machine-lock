@@ -453,6 +453,8 @@ pub fn helper() {
             let mut command = Command::new(&words[0]);
             command.args(&words[1..]).stdin(Stdio::null());
             command.stdout(Stdio::null()).stderr(Stdio::null());
+            #[cfg(windows)]
+            keep_stderr_to_this_process();
             // Not waited for on purpose. The helper itself ends at once.
             #[expect(clippy::zombie_processes)]
             command.spawn().expect("a process to leave behind");
@@ -474,6 +476,19 @@ pub fn helper() {
     }
     mark("done");
     exit(code);
+}
+
+/// Windows gives a new process every handle that can be inherited, also when its own stderr is another
+/// one. What is left behind would keep the pipe open whose end the test waits for.
+#[cfg(windows)]
+fn keep_stderr_to_this_process() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    let stderr = std::io::stderr().as_raw_handle();
+    assert_ne!(
+        unsafe { SetHandleInformation(stderr, HANDLE_FLAG_INHERIT, 0) },
+        0
+    );
 }
 
 /// Notes Ctrl-C or, on Windows, Ctrl-Break instead of ending by it.
