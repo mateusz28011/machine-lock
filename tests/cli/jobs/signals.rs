@@ -6,7 +6,9 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use super::beside::around;
 use super::support::{Answer, OTHER_FILE, Watcher};
+use super::within::assert_nothing_goes_on;
 use crate::support::{Job, Place, wait_until};
 
 fn send(pid: i32, signal: i32) {
@@ -213,9 +215,49 @@ fn a_job_inside_keeps_the_place_of_a_command_that_has_ended() {
     assert!(status.contains("slots 2 of 2"), "{status}");
     drop(paused);
     next.succeed();
-    place
-        .wait(2)
-        .expect(130, "because command 1, in whose place");
+    place.wait(2).expect(130, "because command 1, around it");
+}
+
+/// Its command goes on without anybody who would end it.
+#[test]
+fn cancel_names_a_job_inside_whose_supervisor_was_killed() {
+    let place = Place::for_jobs();
+    let inner = place.run(&[], "hold", "inner");
+    let mut outer = Watcher::new(around(place.run(&[], "launch", "outer"), &inner));
+    place.wait_for("inner", "started");
+    wait_until("the last word before the end", || {
+        place.job_record(2)["process"].is_object().then_some(())
+    });
+    send(supervisor(&place, 2), libc::SIGKILL);
+    let (answer, errors) = cancel(&place, 1);
+    answer.expect(2, "some of its processes did not end");
+    let expected = "machine-lock: what was started inside job 1 still runs: job 2 (machine-lock \
+                    cancel 2)\n";
+    assert_eq!(errors, expected);
+    outer.finish();
+    assert_eq!(place.live(), [2]);
+    cancel(&place, 2).0.expect(0, "job 2 interrupted");
+    let command = place.wait_for("inner", "started").pid;
+    wait_until("the command to end", || is_gone(command).then_some(()));
+    let (_, errors) = cancel(&place, 1);
+    assert_eq!(errors, "");
+}
+
+#[test]
+fn cancel_of_a_job_whose_supervisor_was_killed_also_ends_what_is_inside() {
+    let place = Place::for_jobs();
+    let inner = place.run(&["--outlive-session"], "stubborn", "inner");
+    let mut outer = Watcher::new(around(place.run(&[], "launch", "outer"), &inner));
+    place.wait_for("inner", "ready");
+    wait_until("the last word before the end", || {
+        place.job_record(1)["process"].is_object().then_some(())
+    });
+    send(supervisor(&place, 1), libc::SIGKILL);
+    outer.finish().expect(125, "interrupted");
+    let (answer, errors) = cancel(&place, 1);
+    answer.expect(0, "job 1 interrupted");
+    assert_eq!(errors, "");
+    assert_nothing_goes_on(&place, "inner");
 }
 
 #[test]

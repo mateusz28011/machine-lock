@@ -25,7 +25,9 @@ use crate::schedule::{self, Policy, Waiting};
 use crate::settings::Settings;
 use crate::system;
 
-const HELD: &str = "MACHINE_LOCK_HELD";
+/// The numbers of the commands around a process, from the outermost, and the directory of their pool.
+/// What room they have is in their records.
+const INSIDE: &str = "MACHINE_LOCK_INSIDE";
 const JOBS: &str = "MACHINE_LOCK_JOBS";
 const FIRST_LOOK_AFTER: Duration = Duration::from_millis(50);
 
@@ -115,32 +117,39 @@ impl Pool {
         words: &[String],
         folder: &Path,
     ) -> Result<Request, String> {
-        Request::resolve(
+        let mut request = Request::resolve(
             &self.settings,
             &self.settings_file(),
             options,
             words,
             folder,
-        )
+        )?;
+        request.around = self.around()?;
+        Ok(request)
     }
 
-    /// The running command that `MACHINE_LOCK_HELD` names, so the one that this process runs inside.
-    pub fn around(&self) -> Result<Option<Record>, String> {
-        let held = env::var(HELD).unwrap_or_default();
-        // A server that outlived its build may carry the number of a command that is gone.
-        let outer = held
+    /// The running commands that this process is inside of, from the outermost.
+    pub fn around(&self) -> Result<Vec<Record>, String> {
+        let inside = env::var(INSIDE).unwrap_or_default();
+        let (ids, _) = inside
             .split_once(':')
             .filter(|(_, directory)| self.is_in(directory))
-            .and_then(|(id, _)| id.parse().ok())
-            .map_or(Ok(None), |id| self.ledger.live(id))?;
-        Ok(outer.filter(|record| record.state == State::Running))
+            .unwrap_or_default();
+        let mut around = Vec::new();
+        for id in ids.split(',').filter_map(|id| id.parse().ok()) {
+            // A server that outlived its build may carry the number of a command that is gone.
+            let live = self.ledger.live(id)?;
+            around.extend(live.filter(|record| record.state == State::Running));
+        }
+        Ok(around)
     }
 
-    /// The same, if a command may run inside it. One that asks for more than the outer command has
-    /// is refused: waiting for it could wait for ever.
-    pub fn outer(&self, request: &Request) -> Result<Option<Record>, String> {
-        let outer = self.around()?;
-        if let Some(outer) = outer.as_ref().filter(|_| request.own_need) {
+    /// The nearest one of them that has a place, for the command to run in. One that asks for more
+    /// than that has is refused: waiting for it could wait for ever.
+    pub fn outer<'a>(&self, request: &'a Request) -> Result<Option<&'a Record>, String> {
+        let mut around = request.around.iter().rev();
+        let outer = around.find(|record| record.without_place.is_none());
+        if let Some(outer) = outer.filter(|_| request.own_need) {
             self.check_inside(&outer.need, &request.need)?;
         }
         match outer {
@@ -178,8 +187,7 @@ impl Pool {
         self.write_down(&mutex, request, "MACHINE_LOCK=off", None)
     }
 
-    /// The same for one that asks for nothing. What it starts asks for itself, as if nothing was
-    /// around it.
+    /// The same for one that asks for nothing. What it starts asks for itself.
     pub fn enter_for_nothing(&self, request: &Request) -> Result<Held, String> {
         let mutex = self.ledger.lock_or_create()?;
         self.write_down(&mutex, request, &request.need.to_string(), None)
@@ -208,10 +216,8 @@ impl Pool {
         reason: &str,
         inside: Option<Outer>,
     ) -> Result<Held, String> {
-        let tells = match request.need.is_nothing() && inside.is_none() {
-            true => Tells::Nothing,
-            false => Tells::Jobs,
-        };
+        // What asks for nothing has no share, and what it starts gets its own.
+        let has_a_share = !request.need.is_nothing() || inside.is_some();
         let running = |id| Record {
             state: State::Running,
             granted_at: Some(now()),
@@ -224,12 +230,23 @@ impl Pool {
             entry: Entry {
                 ledger: self.ledger.clone(),
                 id,
+                around: request.numbers_around(),
                 lease: Some(lease),
             },
-            jobs: self.settings.jobs(&request.need),
+            jobs: has_a_share.then(|| self.settings.jobs(&request.need)),
             variables: Vec::new(),
-            tells,
         })
+    }
+
+    /// The commands that wait or run and were started inside of this one, at any depth. It is an
+    /// error if there may be some that nobody can read about.
+    pub fn inside(&self, id: u64) -> Result<Vec<Record>, String> {
+        let (mut records, unreadable) = self.ledger.records(None)?;
+        records.retain(|record| record.around.contains(&id));
+        match unreadable {
+            Some(problem) if records.is_empty() => Err(problem),
+            _ => Ok(records),
+        }
     }
 
     /// The command with this number, if it waits or runs. For the error see `Ledger::live`.
@@ -280,6 +297,7 @@ impl Pool {
         let mut entry = Entry {
             ledger: self.ledger.clone(),
             id,
+            around: request.numbers_around(),
             lease: Some(lease),
         };
         let decision = match self.ledger.pass(mutex) {
@@ -441,6 +459,7 @@ fn why(records: &[Record], policy: &Policy, id: u64) -> Option<Waiting> {
 struct Entry {
     ledger: Ledger,
     id: u64,
+    around: Vec<u64>,
     lease: Option<File>,
 }
 
@@ -623,10 +642,9 @@ impl Place {
         let settings = self.entry.ledger.settings();
         let settings = settings.unwrap_or_else(|_| built_in_settings());
         Held {
-            jobs: settings.jobs(&self.need),
+            jobs: Some(settings.jobs(&self.need)),
             variables: settings.variables,
             entry: self.entry,
-            tells: Tells::PlaceAndJobs,
         }
     }
 }
@@ -635,16 +653,9 @@ impl Place {
 /// and everybody who inherited the files are gone.
 pub struct Held {
     entry: Entry,
-    jobs: u64,
+    /// How many jobs the command should start, if it has a share of the machine.
+    jobs: Option<u64>,
     variables: Vec<String>,
-    tells: Tells,
-}
-
-/// What the command hears of its place. Others can only run inside it if it hears all of it.
-enum Tells {
-    PlaceAndJobs,
-    Jobs,
-    Nothing,
 }
 
 impl Held {
@@ -661,23 +672,18 @@ impl Held {
 
     /// Sets the variables of the command. What the caller set itself stays.
     pub fn tell(&self, command: &mut Command) {
+        let entry = &self.entry;
+        let numbers = entry.around.iter().chain([&entry.id]).map(u64::to_string);
+        let numbers = numbers.collect::<Vec<_>>().join(",");
+        let directory = entry.ledger.directory.display();
+        command.env(INSIDE, format!("{numbers}:{directory}"));
+
+        // Any number would be taken for the caller's own by everything inside.
+        let Some(share) = self.jobs else { return };
         let given = |name: &str| env::var_os(name).filter(|value| !value.is_empty());
-        match self.tells {
-            Tells::PlaceAndJobs => {
-                let directory = self.entry.ledger.directory.display();
-                command.env(HELD, format!("{}:{directory}", self.entry.id));
-            }
-            Tells::Jobs => {}
-            Tells::Nothing => {
-                // It can be there from a command that has ended. A number of jobs would be taken for
-                // the caller's own by everything inside.
-                command.env_remove(HELD);
-                return;
-            }
-        }
         // Whoever set this number means it for all of the variables.
         let jobs = given(JOBS).and_then(|jobs| jobs.to_str()?.parse::<u64>().ok());
-        let jobs = jobs.unwrap_or(self.jobs).to_string();
+        let jobs = jobs.unwrap_or(share).to_string();
         let names = self.variables.iter().map(String::as_str);
         for name in names.chain([JOBS]).filter(|name| given(name).is_none()) {
             command.env(name, &jobs);

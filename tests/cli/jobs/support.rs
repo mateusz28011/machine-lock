@@ -58,6 +58,17 @@ impl Place {
         serde_json::from_slice(&text).expect("a whole record")
     }
 
+    /// The numbers of the commands that wait or run, or of which something is left.
+    pub fn live(&self) -> Vec<u64> {
+        let is_held = |id: &u64| {
+            let lease = fs::File::open(self.requests().join(format!("{id}.lease")));
+            lease.is_ok_and(|lease| lease.try_lock_shared().is_err())
+        };
+        let records = self.records().into_iter();
+        let numbers = records.map(|record| record["id"].as_u64().unwrap());
+        numbers.filter(is_held).collect()
+    }
+
     pub fn jobs(&self) -> Vec<u64> {
         let items = fs::read_dir(self.pool.join("jobs")).into_iter().flatten();
         let mut numbers: Vec<u64> = items

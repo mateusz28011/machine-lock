@@ -10,7 +10,7 @@ use crate::support::{Job, Place};
 
 /// Writes the files of a command as if a machine-lock had. The lease is locked for as long as the
 /// returned file is open.
-fn plant(place: &Place, id: u64, record: Option<&str>) -> File {
+pub fn plant(place: &Place, id: u64, record: Option<&str>) -> File {
     fs::create_dir_all(place.requests()).unwrap();
     let lease = File::create(place.requests().join(format!("{id}.lease"))).unwrap();
     lease.lock().unwrap();
@@ -20,7 +20,7 @@ fn plant(place: &Place, id: u64, record: Option<&str>) -> File {
     lease
 }
 
-fn record(id: u64, state: &str, need: serde_json::Value) -> serde_json::Value {
+pub fn record(id: u64, state: &str, need: serde_json::Value) -> serde_json::Value {
     json!({
         "id": id, "state": state, "need": need, "priority": 0, "passed": 0, "project": "/p",
         "folder": "/p", "words": ["planted"], "pid": std::process::id(), "queued_at": 0,
@@ -47,7 +47,7 @@ fn what_a_killed_command_left_is_cleared_by_the_next_one() {
     let mut next = place.start(&["--exclusive"], "go", "next");
     next.succeed();
     assert_eq!(next.messages, "");
-    let held = place.told("next", "MACHINE_LOCK_HELD");
+    let held = place.told("next", "MACHINE_LOCK_INSIDE");
     assert!(held.starts_with("6:"), "a number was given again: {held}");
     place.assert_empty();
 }
@@ -91,7 +91,7 @@ fn a_number_that_may_have_been_given_already_is_not_given() {
     let _lease = plant(&place, 41, Some(&running));
     fs::write(&next, [0xff, 0xfe, 0]).unwrap();
     place.start(&[], "go", "second").succeed();
-    let held = place.told("second", "MACHINE_LOCK_HELD");
+    let held = place.told("second", "MACHINE_LOCK_INSIDE");
     assert!(held.starts_with("42:"), "{held}");
 }
 

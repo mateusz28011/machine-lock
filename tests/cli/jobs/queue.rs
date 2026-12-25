@@ -150,7 +150,7 @@ fn a_command_that_has_ended_does_not_keep_the_usual_limit_away() {
     place.start(&[], "go", "ended").succeed();
     let mut command = place.run(&[], "hold", "job");
     command
-        .env("MACHINE_LOCK_HELD", format!("1:{}", place.pool.display()))
+        .env("MACHINE_LOCK_INSIDE", format!("1:{}", place.pool.display()))
         .env("MACHINE_LOCK_ANSWER_IN", "0s");
     Watcher::new(command).finish().expect(75, "job 2 running");
     place.release("job");

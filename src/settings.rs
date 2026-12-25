@@ -571,8 +571,8 @@ mod tests {
             ("jobs.variables = [\"A=B\"]", "jobs.variables must be"),
             ("jobs.stop_after = \"none\"", "jobs.stop_after must be"),
             (
-                "jobs.variables = \"A,MACHINE_LOCK_HELD\"",
-                "jobs.variables cannot have MACHINE_LOCK_HELD",
+                "jobs.variables = \"A,MACHINE_LOCK_INSIDE\"",
+                "jobs.variables cannot have MACHINE_LOCK_INSIDE",
             ),
             (
                 "jobs.variables = [\"Machine_Lock\"]",

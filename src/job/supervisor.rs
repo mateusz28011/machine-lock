@@ -92,8 +92,8 @@ struct Job {
     /// And who set it.
     run_limit: Option<(Duration, &'static str)>,
     owner: Option<Owner>,
-    /// The command in whose place it runs.
-    outer: Option<u64>,
+    /// The commands around it, from the outermost.
+    around: Vec<u64>,
     submitted: Instant,
 }
 
@@ -163,7 +163,7 @@ fn submit(args: &[OsString]) -> Result<(Job, Turn), Word> {
         Some(outer) => pool.enter_inside(&request, outer)?,
         None => None,
     };
-    let outer = outer.filter(|_| inside.is_some()).map(|outer| outer.id);
+    let around = request.numbers_around();
     let turn = if is_off {
         Turn::Now(pool.enter_without_a_queue(&request)?)
     } else if let Some(held) = inside {
@@ -201,7 +201,7 @@ fn submit(args: &[OsString]) -> Result<(Job, Turn), Word> {
         timeout: request.timeout,
         run_limit,
         owner,
-        outer,
+        around,
         submitted: Instant::now(),
     };
     Ok((job, turn))
@@ -231,13 +231,10 @@ impl Job {
         if self.owner.as_ref().is_some_and(Owner::is_gone) {
             return Some(SESSION_ENDED.to_owned());
         }
-        if let Some(outer) = self.outer
-            // An error means that it has not ended.
-            && matches!(self.pool.command(outer), Ok(None))
-        {
-            return Some(format!(
-                "because command {outer}, in whose place it ran, ended"
-            ));
+        // An error means that it has not ended.
+        let has_ended = |id: &&u64| matches!(self.pool.command(**id), Ok(None));
+        if let Some(outer) = self.around.iter().rev().find(has_ended) {
+            return Some(format!("because command {outer}, around it, ended"));
         }
         crate::system::pending_signal().map(|_| TOLD_TO_END.to_owned())
     }

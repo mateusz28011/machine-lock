@@ -35,6 +35,8 @@ pub struct Request {
     pub words: Vec<String>,
     pub job: bool,
     pub owner: Option<Owner>,
+    /// The commands that it comes from the inside of, from the outermost.
+    pub around: Vec<Record>,
 }
 
 impl Request {
@@ -83,7 +85,12 @@ impl Request {
             words: words.to_vec(),
             job: false,
             owner: None,
+            around: Vec::new(),
         })
+    }
+
+    pub fn numbers_around(&self) -> Vec<u64> {
+        self.around.iter().map(|record| record.id).collect()
     }
 
     /// Its record as it comes into the queue.
@@ -103,6 +110,7 @@ impl Request {
             pid: std::process::id(),
             without_place: None,
             inside: None,
+            around: self.numbers_around(),
             queued_at: now(),
             granted_at: None,
             reason: None,

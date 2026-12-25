@@ -43,13 +43,17 @@ fn what_it_starts_asks_for_itself() {
     let mut outer = around(place.run(&NONE, "launch", "outer"), &inner);
     // From a command that has ended.
     let stale = format!("99:{}", place.pool.display());
-    outer.env("MACHINE_LOCK_HELD", stale);
+    outer.env("MACHINE_LOCK_INSIDE", stale);
     Watcher::new(outer).finish().expect(0, "job 1 passed");
-    for variable in ["MACHINE_LOCK_HELD", "MACHINE_LOCK_JOBS", "CARGO_BUILD_JOBS"] {
+    for variable in ["MACHINE_LOCK_JOBS", "CARGO_BUILD_JOBS"] {
         assert_eq!(place.told("outer", variable), "", "{variable}");
     }
-    let held = format!("2:{}", place.pool.display());
-    assert_eq!(place.told("inner", "MACHINE_LOCK_HELD"), held);
+    let is_inside = |name: &str, numbers: &str| {
+        let expected = format!("{numbers}:{}", place.pool.display());
+        assert_eq!(place.told(name, "MACHINE_LOCK_INSIDE"), expected, "{name}");
+    };
+    is_inside("outer", "1");
+    is_inside("inner", "1,2");
     let most = place.explain_jobs(&["--exclusive"]).to_string();
     assert_eq!(place.told("inner", "MACHINE_LOCK_JOBS"), most);
 
@@ -58,9 +62,8 @@ fn what_it_starts_asks_for_itself() {
     outer.args(NONE).args(place.helper("launch", "wrapped"));
     let inner = place.run(&["--use", "slots=1"], "go", "job");
     Job::new(around(outer, &inner)).succeed();
-    assert_eq!(place.told("wrapped", "MACHINE_LOCK_HELD"), "");
-    let held = format!("4:{}", place.pool.display());
-    assert_eq!(place.told("job", "MACHINE_LOCK_HELD"), held);
+    is_inside("wrapped", "3");
+    is_inside("job", "3,4");
 
     // Without a queue there is nothing to ask for, but the number is still not the script's own.
     for run in [&["run"][..], &[]] {
@@ -82,14 +85,14 @@ fn inside_another_command_it_is_like_any_other() {
     inner.args(NONE).args(place.helper("go", "inner"));
     Job::new(around(outer, &inner)).succeed();
     let held = format!("1:{}", place.pool.display());
-    assert_eq!(place.told("inner", "MACHINE_LOCK_HELD"), held);
+    assert_eq!(place.told("inner", "MACHINE_LOCK_INSIDE"), held);
 
     let mut outer = place.tool();
     outer.args(place.helper("launch", "outer"));
     let inner = place.run(&NONE, "go", "job");
     Job::new(around(outer, &inner)).succeed();
-    let held = format!("2:{}", place.pool.display());
-    assert_eq!(place.told("job", "MACHINE_LOCK_HELD"), held);
+    let inside = format!("2,3:{}", place.pool.display());
+    assert_eq!(place.told("job", "MACHINE_LOCK_INSIDE"), inside);
     assert_ne!(place.told("job", "MACHINE_LOCK_JOBS"), "");
 }
 
@@ -141,14 +144,8 @@ fn three_scripts(place: &Place, start: impl Fn(&Command) -> Watcher) -> Vec<Watc
 
 /// Waits until only so many are left of the scripts and of what they started.
 fn wait_for_the_end_of_all_but(place: &Place, count: usize) {
-    let is_held = |record: serde_json::Value| {
-        let lease = place.requests().join(format!("{}.lease", record["id"]));
-        let lease = fs::File::open(lease);
-        lease.is_ok_and(|lease| lease.try_lock_shared().is_err())
-    };
     wait_until("the end of the others", || {
-        let left = place.records().into_iter().map(is_held);
-        (left.filter(|is_held| *is_held).count() == count).then_some(())
+        (place.live().len() == count).then_some(())
     });
 }
 

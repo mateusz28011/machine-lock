@@ -34,9 +34,10 @@ processes, so ask `machine-lock explain run <command>` which one it is, and name
 job goes on by itself. A job inside another command ends with that command in any case.
 
 **Cancel.** `machine-lock cancel 6 7` stops jobs with the processes that they started. They are asked to end,
-and after 10 seconds (`jobs.stop_after`) they are killed. A process that has left the process group of the
-job lives on; on Windows none can. `cancel` works only for jobs. It says which process runs any other
-command, and leaves it alone.
+and after 10 seconds (`jobs.stop_after`) they are killed. Then the jobs that were started inside of them end
+in the same way, and `cancel` answers when all have ended. If something does not end even so, `cancel` names
+it and ends with status 2. A process that has left the process group of the job lives on; on Windows none
+can. `cancel` works only for jobs. It says which process runs any other command, and leaves it alone.
 
 **Twice the same.** The same command in the same folder can run twice. `run` says so when another one is
 still there, and does not stop you.
@@ -285,13 +286,13 @@ On Unix, a command killed by a signal ends `machine-lock` by the same signal.
 | `MACHINE_LOCK_REQUESTER` | The id of a process to watch as well as the parent. When either ends, the waiting command leaves the queue. With `run`: the process that the job ends with. |
 | `MACHINE_LOCK_ANSWER_IN` | As `--answer-in`, for every `run` and `wait` that is not inside another command |
 
-The command gets these, besides the variables for its build jobs. With `MACHINE_LOCK=off` it gets
-only the first.
+The command gets these, besides the variables for its build jobs. With `--use none` it gets only the
+second, and with `MACHINE_LOCK=off` and without `run` only the first.
 
 | Variable | Meaning |
 |---|---|
 | `MACHINE_LOCK_JOBS` | [How many build jobs](#how-many-build-jobs) it should start |
-| `MACHINE_LOCK_HELD` | Which place it runs in. An inner `machine-lock` compares it with the real ones. |
+| `MACHINE_LOCK_INSIDE` | The numbers of the commands around it, from the outermost to its own, and the pool. An inner `machine-lock` counts those that still run. |
 
 ## When a command without `run` ends early
 
