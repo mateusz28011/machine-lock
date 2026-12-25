@@ -37,12 +37,28 @@ build it yourself, see [the reference](docs/reference.md#install-update-and-remo
 
 ## Tell your agents
 
-The [skill](skills/machine-lock/SKILL.md) in this repository teaches an agent when to use the queue, how
-to get its answers, and how to tune it:
+This repository is also a plugin for them. Its [skill](skills/machine-lock/SKILL.md) teaches an agent when
+to use the queue, how to get its answers, and how to tune it. Its hook refuses a heavy command that the
+agent starts without `machine-lock`, and tells it what to call instead. Heavy is what has a
+[rule](#say-what-a-command-needs), and everything else passes. [More about the hook](docs/reference.md#the-hook)
+
+For Claude Code:
+
+    claude plugin marketplace add mateusz28011/machine-lock
+    claude plugin install machine-lock@machine-lock
+
+For Codex, which asks at its next start whether you trust the hook, and does not run it before that:
+
+    codex plugin marketplace add mateusz28011/machine-lock
+    codex plugin add machine-lock@machine-lock
+
+For Antigravity:
+
+    agy plugin install https://github.com/mateusz28011/machine-lock
+
+For other agents there is the skill alone:
 
     npx skills add mateusz28011/machine-lock --global
-
-`npx skills update --global` keeps it up to date.
 
 Without skills, put this into `AGENTS.md`, or whatever file your agents read:
 

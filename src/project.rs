@@ -76,16 +76,24 @@ impl Project {
     /// The rule for the command from the nearest file that has one, and that file.
     pub fn rule(&self, command: &[String]) -> Result<Option<(Rule, &Path)>, String> {
         for file in &self.files {
-            let rules = files::read_settings(file)
-                .map_err(|error| error.to_string())
-                .and_then(|text| parse(&text))
-                .map_err(|error| format!("cannot use {}: {error}", file.display()))?;
-            if let Some(rule) = best(&rules, command) {
+            if let Some(rule) = best(&read(file)?, command) {
                 return Ok(Some((rule.clone(), file)));
             }
         }
         Ok(None)
     }
+
+    /// All rules of each file, the nearest first.
+    pub fn rules(&self) -> Result<Vec<Vec<Rule>>, String> {
+        self.files.iter().map(|file| read(file)).collect()
+    }
+}
+
+fn read(file: &Path) -> Result<Vec<Rule>, String> {
+    files::read_settings(file)
+        .map_err(|error| error.to_string())
+        .and_then(|text| parse(&text))
+        .map_err(|error| format!("cannot use {}: {error}", file.display()))
 }
 
 fn parse(text: &str) -> Result<Vec<Rule>, String> {

@@ -31,10 +31,10 @@ const KNOWN: [(&str, &str); 16] = [
     ("jobs", "variables"),
     ("jobs", "stop_after"),
     ("jobs", "keep_awake"),
-    ("jobs", "wrappers"),
     ("answer", "lines"),
     ("answer", "keep_days"),
     ("answer", "keep_mb"),
+    ("rules", "wrappers"),
 ];
 
 /// What the machine has, for the values that are `auto`.
@@ -75,12 +75,12 @@ pub struct Settings {
     pub stop_after: Duration,
     /// Whether the machine must not fall asleep while a command runs.
     pub keep_awake: bool,
-    /// Programs that only pass a call on, in lower case, besides those that are known (see `owner`).
-    pub wrappers: Vec<String>,
     /// Lines of output in the answer about a job that failed.
     pub lines: usize,
     pub keep_days: u64,
     pub keep_mb: u64,
+    /// The programs that only start another one, so that a rule counts for that one too.
+    pub wrappers: Vec<String>,
     pub commands: Vec<Rule>,
     /// The resources whose capacity is the machine's.
     auto: BTreeSet<String>,
@@ -125,10 +125,29 @@ impl Settings {
             .to_vec(),
             stop_after: Duration::from_secs(10),
             keep_awake: true,
-            wrappers: Vec::new(),
             lines: 20,
             keep_days: 7,
             keep_mb: 500,
+            wrappers: [
+                "env",
+                "time",
+                "timeout",
+                "gtimeout",
+                "nohup",
+                "nice",
+                "ionice",
+                "stdbuf",
+                "setsid",
+                "caffeinate",
+                "exec",
+                "command",
+                "sudo",
+                "doas",
+                "xargs",
+                "rtk",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
             commands: Vec::new(),
             auto: auto.map(str::to_owned).into(),
             given: BTreeSet::new(),
@@ -203,7 +222,9 @@ impl Settings {
             ("jobs", "overcommit") => self.overcommit = above_zero(value)?,
             ("jobs", "memory") => self.memory_of_a_job = above_zero(value)?,
             ("jobs", "variables") => {
-                self.variables = names(value).ok_or("must be a list of names of variables")?;
+                let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_';
+                self.variables =
+                    names(value, allowed).ok_or("must be a list of names of variables")?;
                 if let Some(name) = self.variables.iter().find(|name| is_own_variable(name)) {
                     return Err(format!("cannot have {name}: machine-lock uses it itself"));
                 }
@@ -214,23 +235,14 @@ impl Settings {
             ("jobs", "keep_awake") => {
                 self.keep_awake = value.as_bool().ok_or("must be true or false")?;
             }
-            ("jobs", "wrappers") => {
-                let names = list(value).ok_or("must be a list of names of programs")?;
-                if names
-                    .iter()
-                    .any(|name| name.is_empty() || name.contains(['/', '\\']))
-                {
-                    return Err("must have names of programs, without a path".to_owned());
-                }
-                let bare = |name: String| {
-                    let name = name.to_lowercase();
-                    name.strip_suffix(".exe").unwrap_or(&name).to_owned()
-                };
-                self.wrappers = names.into_iter().map(bare).collect();
-            }
             ("answer", "lines") => self.lines = whole(value)? as usize,
             ("answer", "keep_days") => self.keep_days = whole(value)?,
             ("answer", "keep_mb") => self.keep_mb = whole(value)?,
+            ("rules", "wrappers") => {
+                let allowed = |c: char| !(c.is_whitespace() || c == '/' || c == '\\');
+                self.wrappers =
+                    names(value, allowed).ok_or("must be a list of names of programs")?;
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -379,10 +391,10 @@ impl Settings {
             json!(self.variables),
             json!(show_limit(Some(self.stop_after))),
             json!(self.keep_awake),
-            json!(self.wrappers),
             json!(self.lines),
             json!(self.keep_days),
             json!(self.keep_mb),
+            json!(self.wrappers),
         ];
         for ((section, key), value) in KNOWN.into_iter().zip(values) {
             rows.push(self.row(section, key, value));
@@ -468,13 +480,10 @@ fn list(value: &Value) -> Option<Vec<String>> {
     }
 }
 
-/// The same, of names that a variable can have.
-fn names(value: &Value) -> Option<Vec<String>> {
+/// The same, of names with nothing but these characters.
+fn names(value: &Value, allowed: impl Fn(char) -> bool) -> Option<Vec<String>> {
     let names = list(value)?;
-    let is_name = |name: &String| {
-        let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-        !name.is_empty() && name.bytes().all(allowed)
-    };
+    let is_name = |name: &String| !name.is_empty() && name.chars().all(&allowed);
     names.iter().all(is_name).then_some(names)
 }
 
@@ -550,6 +559,8 @@ mod tests {
             [jobs]
             overcommit = 1
             variables = ["MAKE_JOBS"]
+            [rules]
+            wrappers = ["env", "my-timer"]
             [commands]
             "cargo bench" = "--exclusive"
             [later]
@@ -573,6 +584,7 @@ mod tests {
             ("defaults.timeout", "\"10m\"", "settings.toml"),
             ("jobs.overcommit", "1.0", "settings.toml"),
             ("jobs.variables", "[\"MAKE_JOBS\"]", "settings.toml"),
+            ("rules.wrappers", "[\"env\",\"my-timer\"]", "settings.toml"),
             ("commands.cargo bench", "\"--exclusive\"", "settings.toml"),
         ] {
             let expected = (value.to_owned(), source.to_owned());
@@ -601,6 +613,11 @@ mod tests {
             ("jobs.overcommit = 0", "jobs.overcommit must be"),
             ("jobs.memory = \"much\"", "jobs.memory must be a number"),
             ("jobs.variables = [\"A=B\"]", "jobs.variables must be"),
+            ("rules.wrappers = [\"a b\"]", "rules.wrappers must be"),
+            (
+                "rules.wrappers = \"/usr/bin/env\"",
+                "rules.wrappers must be",
+            ),
             ("jobs.stop_after = \"none\"", "jobs.stop_after must be"),
             (
                 "jobs.variables = \"A,MACHINE_LOCK_INSIDE\"",

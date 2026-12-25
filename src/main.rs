@@ -4,6 +4,7 @@
 mod conditions;
 mod duration;
 mod files;
+mod hook;
 mod job;
 mod ledger;
 mod options;
@@ -20,10 +21,11 @@ mod run_windows;
 mod schedule;
 mod settings;
 mod setup;
+mod shell;
 
 use std::env;
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::process::{Command, exit};
 use std::time::Instant;
 
@@ -58,6 +60,7 @@ there is room for. Put it in front of builds, tests and benchmarks.
   machine-lock settings                  every setting; to change one: machine-lock help settings
   machine-lock setup                     teach Claude Code, Codex and Antigravity to use it
   machine-lock update                    get the newest version, also for those three
+  machine-lock hook                      for the hooks of agents: refuses a heavy command beside the queue
 
 `run` answers when the job has ended: start it in the background if you can, and leave it running. Its
 first line has the ID. If the call is cut off or ends with status 75, the job goes on: `machine-lock
@@ -110,11 +113,11 @@ is or who goes first. What a command asks for is settled when it joins the queue
   jobs.variables       the variables that tell a command how many build jobs to start
   jobs.stop_after      how long a cancelled job has to end by itself before it is killed
   jobs.keep_awake      true: the machine does not fall asleep while a command runs (not on Linux)
-  jobs.wrappers        more programs that only pass a call on, as `sh` and `env` do. A job ends with the
-                       first program behind those
   answer.lines         lines of output in the answer about a job that failed
   answer.keep_days     how long jobs that ended are kept, with their logs
   answer.keep_mb       how much their logs may take together; the oldest go first
+  rules.wrappers       the programs that only start another one, such as env and time: `machine-lock hook`
+                       looks at what follows
   commands.WORDS       options for commands that begin with these words:
                        machine-lock set \"commands.cargo bench\" --exclusive
 
@@ -472,10 +475,20 @@ fn priority(words: &[String]) -> Result<End, String> {
     }
 }
 
+/// Answers the event of an agent's program that is on stdin.
+fn hook() -> End {
+    let mut event = String::new();
+    let is_read = io::stdin().read_to_string(&mut event).is_ok();
+    match hook::answer(&event).filter(|_| is_read) {
+        Some(answer) => print(&answer),
+        None => End::Exit(0),
+    }
+}
+
 /// The words that are no programs when they come first.
-const OWN_WORDS: [&str; 13] = [
+const OWN_WORDS: [&str; 14] = [
     "run", "wait", "log", "cancel", "status", "settings", "set", "unset", "priority", "explain",
-    "setup", "update", "help",
+    "setup", "update", "hook", "help",
 ];
 
 /// The help that the first words ask for, if they do.
@@ -515,6 +528,7 @@ fn dispatch(words: &[OsString]) -> Result<End, String> {
         "explain" => explain(args),
         "setup" => setup::setup(&texts[1..]),
         "update" => setup::update(args),
+        "hook" => Ok(hook()),
         job::SUPERVISE => {
             job::supervise(args);
             Ok(End::Exit(0))
