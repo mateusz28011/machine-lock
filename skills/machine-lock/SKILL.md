@@ -34,8 +34,10 @@ Everything light you run directly. So does a server that stays up, which would k
 - **Several steps** that belong together are one job: `machine-lock run sh -c 'make && make test'`.
 - **A script that calls `machine-lock` for its own parts** asks for nothing itself:
   `machine-lock run --use none scripts/verify`.
-- **A result that is a time**, such as a benchmark, needs the machine alone:
+- **A result that is a time**, such as a benchmark, needs the machine alone, however short it is:
   `machine-lock run --exclusive cargo bench`.
+- **A command that may hang**, such as a test that waits for a server, gets a limit, or it keeps its place
+  from everybody: `machine-lock run --run-limit 10m npm test`.
 - **A command that asks questions** needs your terminal: `machine-lock npm init`, without `run`.
 
 ## The others
