@@ -7,7 +7,7 @@ use std::rc::Rc;
 use crate::options::{Need, Options};
 use crate::project::{Candidate, Project, best};
 use crate::settings::Settings;
-use crate::shell::{self, Step, Word};
+use crate::shell::{self, Call, Step};
 
 /// So deep is `sh -c` looked into.
 const DEEPEST: usize = 5;
@@ -15,16 +15,20 @@ const DEEPEST: usize = 5;
 const LONGEST_PATH: usize = 1024;
 /// The way past the queue for somebody who knows better, in front of the command.
 const OFF: &str = "MACHINE_LOCK=off";
+/// The words of a shell among the wrappers: no other program can start them.
+const OF_SHELLS: [&str; 3] = ["time", "exec", "command"];
 
 /// The rules that a command has.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Found {
     /// Their words.
     pub keys: Vec<String>,
     /// What they say, the most important first, and where each of them is.
     pub says: Vec<(String, Options)>,
-    /// The first word of the command that they are about, behind those that only start it.
+    /// The word in front of which `machine-lock` belongs.
     pub place: usize,
+    /// Whether that is behind `xargs`, which reads the input and makes words of it.
+    pub is_behind_xargs: bool,
 }
 
 impl Found {
@@ -34,8 +38,8 @@ impl Found {
     }
 }
 
-/// The commands of a text, with their rules and their words.
-pub type Commands = Vec<(Option<Found>, Vec<Word>)>;
+/// The commands of a text, with their rules.
+pub type Commands = Vec<(Option<Found>, Call)>;
 
 pub struct Search<'a> {
     settings: &'a Settings,
@@ -84,10 +88,10 @@ impl<'a> Search<'a> {
                         (self.folder, self.is_off) = shell;
                     }
                 }
-                Step::Command(words) => {
-                    let texts: Vec<_> = words.iter().map(|word| word.text.clone()).collect();
-                    if !self.follow(&texts) {
-                        commands.push((self.command(&texts)?, words));
+                Step::Command(call) => {
+                    let words: Vec<_> = call.words.iter().map(|word| word.text.clone()).collect();
+                    if !self.follow(&words) {
+                        commands.push((self.command(&words)?, call));
                     }
                 }
             }
@@ -120,39 +124,52 @@ impl<'a> Search<'a> {
         let is_assignment = |word: &&String| shell::assignment(word).is_some();
         let start = words.iter().take_while(is_assignment).count();
         let off = words.iter().position(|word| word == OFF);
-        for place in places(words, start, &self.settings.wrappers) {
+        let places = places(words, start, &self.settings.wrappers);
+        for (count, &place) in places.iter().enumerate() {
             let is_off = self.is_off || off.is_some_and(|off| off < place);
             let program = name(&words[place]);
             if is_off || program == "machine-lock" {
                 break;
             }
             let is_path = words[place].contains(std::path::is_separator);
-            if let Some(found) = self.look(&words[place..], is_path, place)? {
-                return Ok(Some(found));
-            }
-            if self
-                .settings
-                .interpreters
-                .iter()
-                .any(|name| name == program)
-            {
-                return match interpreted(&words[place..]) {
-                    Interpreted::Script(script) => self.look(script, true, place),
-                    Interpreted::Text(text) => self.inner_text(text, place),
-                    Interpreted::Other => Ok(None),
+            let mut found = self.look(&words[place..], is_path)?;
+            let is_interpreter = self.settings.interpreters.iter().any(|own| own == program);
+            if found.is_none() && is_interpreter {
+                found = match interpreted(&words[place..]) {
+                    Interpreted::Script(script) => self.look(script, true)?,
+                    Interpreted::Text(text) => self.inner_text(text)?,
+                    Interpreted::Other => None,
                 };
+            }
+            if let Some(found) = &mut found {
+                self.put_in_front(found, words, &places[..=count]);
+            }
+            if found.is_some() || is_interpreter {
+                return Ok(found);
             }
         }
         Ok(None)
     }
 
+    /// Finds the place for `machine-lock` before the last of these programs, each of which starts the
+    /// next one. It is in front of all of them: a `timeout` is then one for the job and not for the
+    /// caller, and `sudo` does not lead to the pool of another user. Only what belongs to the shell, and
+    /// `xargs`, stay before it.
+    fn put_in_front(&self, found: &mut Found, words: &[String], places: &[usize]) {
+        let is_xargs = |place: &usize| name(&words[*place]) == "xargs";
+        let stays = |place: &usize| is_xargs(place) || OF_SHELLS.contains(&words[*place].as_str());
+        let (last, before) = places.split_last().expect("a program");
+        let staying = before.iter().rposition(stays).map_or(0, |last| last + 1);
+        // What stands between them can also be the value of an option.
+        let is_wrapper =
+            |place: &&usize| wrapper(&words[**place..], &self.settings.wrappers).is_some();
+        let first = before[staying..].iter().find(is_wrapper);
+        found.place = *first.unwrap_or(last);
+        found.is_behind_xargs = before[..staying].iter().any(is_xargs);
+    }
+
     /// The rules that begin with the first of these words, which can be a file.
-    fn look(
-        &mut self,
-        words: &[String],
-        is_file: bool,
-        place: usize,
-    ) -> Result<Option<Found>, String> {
+    fn look(&mut self, words: &[String], is_file: bool) -> Result<Option<Found>, String> {
         let project = self.project();
         let folder = self.folder.clone().unwrap_or_default();
         let candidate = Candidate {
@@ -174,11 +191,11 @@ impl<'a> Search<'a> {
         Ok(rules.first().map(|(first, _)| Found {
             keys: vec![first.key.clone()],
             says: says.collect(),
-            place,
+            ..Found::default()
         }))
     }
 
-    fn inner_text(&mut self, text: &str, place: usize) -> Result<Option<Found>, String> {
+    fn inner_text(&mut self, text: &str) -> Result<Option<Found>, String> {
         if self.depth == DEEPEST {
             return Ok(None);
         }
@@ -188,13 +205,13 @@ impl<'a> Search<'a> {
         self.depth -= 1;
         (self.folder, self.is_off) = around;
         let commands = commands?.into_iter().map(|(found, _)| found).collect();
-        Ok(together(commands, place))
+        Ok(together(commands))
     }
 }
 
 /// The rules of a text with these commands, which run one after the other. It needs the most of each
 /// resource that one of them needs.
-fn together(commands: Vec<Option<Found>>, place: usize) -> Option<Found> {
+fn together(commands: Vec<Option<Found>>) -> Option<Found> {
     let count = commands.len();
     let found: Vec<Found> = commands.into_iter().flatten().collect();
     if found.is_empty() {
@@ -227,7 +244,11 @@ fn together(commands: Vec<Option<Found>>, place: usize) -> Option<Found> {
         options.run_limit = options.run_limit.filter(|_| is_alone);
         says.push((source, options));
     }
-    Some(Found { keys, says, place })
+    Some(Found {
+        keys,
+        says,
+        ..Found::default()
+    })
 }
 
 fn add_new(all: &mut Vec<String>, more: &[String]) {

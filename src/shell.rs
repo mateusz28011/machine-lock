@@ -17,12 +17,24 @@ pub struct Word {
     pub text: String,
     /// As it stands in the text.
     pub written: String,
+    /// Where in the text it begins, in characters. None behind backticks with a `\`, because then the
+    /// shell reads another text than the one that stands there.
+    pub at: Option<usize>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Call {
+    /// Without redirections and the grammar around it.
+    pub words: Vec<Word>,
+    /// Whether the shell puts its output into another command, as in `$(...)`.
+    pub is_captured: bool,
+    /// Whether it gets something to read, from `|` or `<`.
+    pub has_input: bool,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum Step {
-    /// The words of one command, without redirections and the grammar around it.
-    Command(Vec<Word>),
+    Command(Call),
     /// What follows runs in a shell of its own, up to `Close`: its `cd` counts only in there.
     Open,
     Close,
@@ -33,8 +45,10 @@ pub fn read(text: &str) -> Option<Vec<Step>> {
     let mut reader = Reader {
         text: text.chars().collect(),
         at: 0,
+        start: Some(0),
         steps: Vec::new(),
         depth: 0,
+        is_captured: false,
     };
     reader.list(false)?;
     Some(reader.steps)
@@ -88,8 +102,11 @@ fn system_path(path: &str) -> PathBuf {
 struct Reader {
     text: Vec<char>,
     at: usize,
+    /// Where this text begins in the whole one, see `Word::at`.
+    start: Option<usize>,
     steps: Vec<Step>,
     depth: usize,
+    is_captured: bool,
 }
 
 /// The command that is being read.
@@ -98,8 +115,9 @@ struct Draft {
     words: Vec<Word>,
     /// Where the current word began, and its text.
     word: Option<(usize, String)>,
-    /// Whether the next word is the file of a redirection.
-    is_target: bool,
+    /// The sign of the redirection whose file is the next word.
+    redirection: Option<char>,
+    has_input: bool,
     is_test: bool,
     /// The last lines of heredocs whose text follows this line, and whether tabs may be before them.
     heredocs: Vec<(String, bool)>,
@@ -126,21 +144,28 @@ impl Reader {
         let Some((start, text)) = draft.word.take() else {
             return;
         };
+        if let Some(sign) = draft.redirection.take() {
+            draft.has_input |= sign == '<' && text != "/dev/null";
+            return;
+        }
         let written: String = self.text[start..self.at].iter().collect();
-        let is_grammar = draft.words.is_empty() && GRAMMAR.contains(&written.as_str());
-        if !std::mem::take(&mut draft.is_target) && !is_grammar {
+        if !draft.words.is_empty() || !GRAMMAR.contains(&written.as_str()) {
             draft.is_test |= draft.words.is_empty() && text == "[[";
             draft.is_test &= text != "]]";
-            draft.words.push(Word { text, written });
+            let at = self.start.map(|own| own + start);
+            draft.words.push(Word { text, written, at });
         }
     }
 
     fn end_command(&mut self, draft: &mut Draft) {
         self.end_word(draft);
-        (draft.is_target, draft.is_test) = (false, false);
+        (draft.redirection, draft.is_test) = (None, false);
         if !draft.words.is_empty() {
-            self.steps
-                .push(Step::Command(std::mem::take(&mut draft.words)));
+            self.steps.push(Step::Command(Call {
+                words: std::mem::take(&mut draft.words),
+                is_captured: self.is_captured,
+                has_input: std::mem::take(&mut draft.has_input),
+            }));
         }
     }
 
@@ -193,6 +218,7 @@ impl Reader {
                     } else {
                         1
                     };
+                    draft.has_input = goes_on;
                     if !goes_on {
                         pipeline = self.steps.len();
                     }
@@ -206,13 +232,14 @@ impl Reader {
                     .is_some_and(|word| word.1.ends_with('=')) =>
                 {
                     let steps = self.steps.len();
-                    self.inner()?;
+                    self.inner(true)?;
                     self.steps.truncate(steps);
                     String::new()
                 }
                 '(' => {
                     self.end_command(&mut draft);
-                    self.inner()?;
+                    self.inner(false)?;
+                    draft.has_input = false;
                     continue;
                 }
                 ')' if is_inside => {
@@ -230,7 +257,7 @@ impl Reader {
                 }
                 '<' | '>' if self.peek(1) == Some('(') => {
                     self.at += 1;
-                    self.inner()?
+                    self.inner(true)?
                 }
                 '<' | '>' => {
                     self.redirection(&mut draft)?;
@@ -258,12 +285,15 @@ impl Reader {
     }
 
     /// What is in brackets and runs in a shell of its own. Returns how it is written.
-    fn inner(&mut self) -> Option<String> {
+    fn inner(&mut self, is_captured: bool) -> Option<String> {
         let start = self.at;
         self.at += 1;
+        let around = self.is_captured;
+        self.is_captured |= is_captured;
         self.steps.push(Step::Open);
         self.list(true)?;
         self.steps.push(Step::Close);
+        self.is_captured = around;
         Some(self.text[start..self.at].iter().collect())
     }
 
@@ -340,10 +370,14 @@ impl Reader {
         let start = self.at;
         self.at += 1;
         let mut inside = String::new();
+        let mut inside_start = self.start.map(|own| own + self.at);
         loop {
             match self.peek(0)? {
                 '`' => break,
-                '\\' if matches!(self.peek(1), Some('`' | '\\' | '$')) => self.at += 1,
+                '\\' if matches!(self.peek(1), Some('`' | '\\' | '$')) => {
+                    inside_start = None;
+                    self.at += 1;
+                }
                 _ => {}
             }
             inside.push(self.peek(0)?);
@@ -353,8 +387,10 @@ impl Reader {
         let mut reader = Reader {
             text: inside.chars().collect(),
             at: 0,
+            start: inside_start,
             steps: vec![Step::Open],
             depth: self.depth,
+            is_captured: true,
         };
         reader.list(false)?;
         self.steps.append(&mut reader.steps);
@@ -368,7 +404,7 @@ impl Reader {
         match self.peek(0) {
             Some('(') if self.follows("((") => self.up_to_the_closing('(', ')')?,
             Some('(') => {
-                self.inner()?;
+                self.inner(true)?;
             }
             Some('{') => self.up_to_the_closing('{', '}')?,
             // `$'a\'b'` has escapes, unlike other single quotes.
@@ -400,17 +436,18 @@ impl Reader {
             draft.word = None;
         }
         self.end_word(draft);
+        draft.redirection = self.peek(0);
         if self.follows("<<<") {
             self.at += 3;
         } else if self.follows("<<") {
             self.at += 2;
+            (draft.redirection, draft.has_input) = (None, true);
             return self.heredoc(draft);
         } else {
             while matches!(self.peek(0), Some('<' | '>' | '&' | '|')) {
                 self.at += 1;
             }
         }
-        draft.is_target = true;
         Some(())
     }
 
@@ -463,8 +500,8 @@ mod tests {
     /// The commands with `|` between their words, and brackets around what is in a shell of its own.
     fn show(text: &str) -> Option<Vec<String>> {
         let show_step = |step: &Step| match step {
-            Step::Command(words) => {
-                let words: Vec<_> = words.iter().map(|word| word.text.as_str()).collect();
+            Step::Command(call) => {
+                let words: Vec<_> = call.words.iter().map(|word| word.text.as_str()).collect();
                 words.join("|")
             }
             Step::Open => "(".to_owned(),
@@ -564,14 +601,50 @@ mod tests {
         }
     }
 
+    fn calls(text: &str) -> Vec<Call> {
+        let calls = read(text)
+            .unwrap()
+            .into_iter()
+            .filter_map(|step| match step {
+                Step::Command(call) => Some(call),
+                _ => None,
+            });
+        calls.collect()
+    }
+
     #[test]
-    fn a_word_is_also_there_as_it_is_written() {
-        let steps = read("a 'b c' \"$D\"/e >f g\\ h").unwrap();
-        let Step::Command(words) = &steps[0] else {
-            panic!("{steps:?}");
-        };
-        let written: Vec<_> = words.iter().map(|word| word.written.as_str()).collect();
+    fn a_word_is_also_there_as_it_is_written_and_with_its_place() {
+        let calls_of = calls("a 'b c' \"$D\"/e >f g\\ h");
+        let written: Vec<_> = calls_of[0].words.iter().map(|word| &word.written).collect();
         assert_eq!(written, ["a", "'b c'", "\"$D\"/e", "g\\ h"]);
+
+        let text = "é \"$(b c)\" | (d; if `e <(f)`; then g; fi) > x h <<E\ni\nE\nj";
+        let characters: Vec<char> = text.chars().collect();
+        let calls_of = calls(text);
+        let words: Vec<_> = calls_of.iter().flat_map(|call| &call.words).collect();
+        for word in &words {
+            let rest: String = characters[word.at.unwrap()..].iter().collect();
+            assert!(rest.starts_with(&word.written), "{word:?}");
+        }
+        assert_eq!(words.len(), 13);
+        // Behind a `\` in backticks the places are others.
+        let calls_of = calls("a `b \\`c\\`; d`; e");
+        let places: Vec<_> = calls_of.iter().map(|call| call.words[0].at).collect();
+        assert_eq!(places, [None, None, None, Some(0), Some(16)]);
+    }
+
+    #[test]
+    fn what_another_command_reads_and_what_has_something_to_read_is_known() {
+        let captured = "a `b; (c)` \"$(d; e)\" <(f | g) >(h); (i); j";
+        let has_input =
+            "a | b <c | (d; e) | f\ng <<E |\nE\nh; i <<<1; j </dev/null >k 2>&1; l && m";
+        let names = |text: &str, is_it: fn(&Call) -> bool| {
+            let calls = calls(text).into_iter().filter(is_it);
+            let names: Vec<_> = calls.map(|call| call.words[0].text.clone()).collect();
+            names.join("")
+        };
+        assert_eq!(names(captured, |call| call.is_captured), "bcdefgh");
+        assert_eq!(names(has_input, |call| call.has_input), "bfghi");
     }
 
     #[test]
