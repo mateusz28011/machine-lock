@@ -1,0 +1,27 @@
+[package]
+name = "machine-lock"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Run heavy commands one at a time, or two at a time, across every project on a machine"
+license = "MIT"
+repository = "https://github.com/mateusz28011/machine-lock"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+strip = true
+lto = true
+panic = "abort"
