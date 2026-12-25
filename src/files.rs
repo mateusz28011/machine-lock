@@ -29,7 +29,8 @@ fn patiently<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     }
 }
 
-fn open(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
+/// Opens a file that is there, if it is one of those that this module is about.
+pub fn open(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
     open_with_length(options, path).map(|(file, _)| file)
 }
 

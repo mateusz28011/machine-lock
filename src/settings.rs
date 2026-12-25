@@ -18,14 +18,16 @@ const CORES: &str = "cores";
 const MEMORY: &str = "memory";
 
 /// The settings with a fixed name. Resources and commands have the names that people give them.
-const KNOWN: [(&str, &str); 12] = [
+const KNOWN: [(&str, &str); 14] = [
     ("queue", "order"),
     ("queue", "backfill"),
     ("queue", "max_passed"),
     ("defaults", "use"),
     ("defaults", "timeout"),
     ("defaults", "answer_in"),
+    ("defaults", "run_limit"),
     ("jobs", "overcommit"),
+    ("jobs", "memory"),
     ("jobs", "variables"),
     ("jobs", "stop_after"),
     ("answer", "lines"),
@@ -60,7 +62,11 @@ pub struct Settings {
     pub timeout: Option<Duration>,
     /// How long a call of `run` or `wait` lasts before it answers that the job goes on.
     pub answer_in: Option<Duration>,
+    /// How long a job may run.
+    pub run_limit: Option<Duration>,
     overcommit: f64,
+    /// In GB, what one build job is thought to need.
+    memory_of_a_job: f64,
     /// Told to the command, besides `MACHINE_LOCK_JOBS`.
     pub variables: Vec<String>,
     /// How long a cancelled job has to end by itself.
@@ -100,10 +106,17 @@ impl Settings {
             need: Need::Use([(SLOTS.to_owned(), Amount::Units(1))].into()),
             timeout: None,
             answer_in: None,
+            run_limit: None,
             overcommit: 2.0,
-            variables: ["CMAKE_BUILD_PARALLEL_LEVEL", "CARGO_BUILD_JOBS"]
-                .map(str::to_owned)
-                .to_vec(),
+            memory_of_a_job: 2.0,
+            // Each is a plain number, and an option on the tool's command line goes before it.
+            variables: [
+                "CMAKE_BUILD_PARALLEL_LEVEL",
+                "CARGO_BUILD_JOBS",
+                "PYTEST_XDIST_AUTO_NUM_WORKERS",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
             stop_after: Duration::from_secs(10),
             lines: 20,
             keep_days: 7,
@@ -178,14 +191,9 @@ impl Settings {
             }
             ("defaults", "timeout") => self.timeout = limit(value)?,
             ("defaults", "answer_in") => self.answer_in = limit(value)?,
-            ("jobs", "overcommit") => {
-                let number = value
-                    .as_float()
-                    .or(value.as_integer().map(|number| number as f64));
-                self.overcommit = number
-                    .filter(|number| number.is_finite() && *number > 0.0)
-                    .ok_or("must be a number above 0")?;
-            }
+            ("defaults", "run_limit") => self.run_limit = limit(value)?,
+            ("jobs", "overcommit") => self.overcommit = above_zero(value)?,
+            ("jobs", "memory") => self.memory_of_a_job = above_zero(value)?,
             ("jobs", "variables") => {
                 self.variables = names(value).ok_or("must be a list of names of variables")?;
                 if let Some(name) = self.variables.iter().find(|name| is_own_variable(name)) {
@@ -258,18 +266,35 @@ impl Settings {
         Ok((text, full_name))
     }
 
-    /// The section and the key of a setting. The section can be left out where that is clear.
+    /// Takes one setting out of the text of a settings file and leaves the rest of it as it is. It
+    /// is no error if the file does not have it. Returns the new text and the full name.
+    pub fn remove(&self, text: &str, name: &str) -> Result<(String, String), String> {
+        let (section, key) = self.find(name)?;
+        let mut document: DocumentMut = text.parse().map_err(|error| format!("{error}"))?;
+        let table = document.get_mut(section);
+        let removed = table.and_then(|table| table.as_table_like_mut()?.remove(key));
+        let full_name = format!("{section}.{key}");
+        if removed.is_none() && !self.rows().iter().any(|row| row.name == full_name) {
+            return Err(no_setting(name));
+        }
+        let text = document.to_string();
+        Settings::parse(&text, self.machine)?;
+        Ok((text, full_name))
+    }
+
+    /// The section and the key of a setting. The section can be left out where that is clear, and of
+    /// two with the same name the resource is meant.
     fn find<'a>(&self, name: &'a str) -> Result<(&'a str, &'a str), String> {
         if let Some((section, key)) = name.split_once('.')
             && !key.is_empty()
         {
             return Ok((section, key));
         }
-        if let Some((section, key)) = KNOWN.iter().find(|(_, key)| *key == name) {
-            return Ok((section, key));
-        }
         if self.policy.capacities.contains_key(name) {
             return Ok(("resources", name));
+        }
+        if let Some((section, key)) = KNOWN.iter().find(|(_, key)| *key == name) {
+            return Ok((section, key));
         }
         Err(no_setting(name))
     }
@@ -298,7 +323,7 @@ impl Settings {
                 (self.overcommit * share) as u64
             }
         };
-        let by_memory = self.machine.memory / 2_000_000_000;
+        let by_memory = (self.machine.memory as f64 / (self.memory_of_a_job * 1e9)) as u64;
         share.min(cores).min(by_memory).max(1)
     }
 
@@ -323,7 +348,9 @@ impl Settings {
             json!(self.need.to_string()),
             json!(show_limit(self.timeout)),
             json!(show_limit(self.answer_in)),
+            json!(show_limit(self.run_limit)),
             json!(self.overcommit),
+            json!(self.memory_of_a_job),
             json!(self.variables),
             json!(show_limit(Some(self.stop_after))),
             json!(self.lines),
@@ -388,6 +415,14 @@ fn limit(value: &Value) -> Result<Option<Duration>, String> {
     parse_limit(text).map_err(|error| format!("is wrong: {error}"))
 }
 
+fn above_zero(value: &Value) -> Result<f64, String> {
+    let whole = value.as_integer().map(|number| number as f64);
+    let number = value.as_float().or(whole);
+    number
+        .filter(|number| number.is_finite() && *number > 0.0)
+        .ok_or("must be a number above 0".to_owned())
+}
+
 fn whole(value: &Value) -> Result<u64, String> {
     let number = value.as_integer().and_then(|n| u64::try_from(n).ok());
     number.ok_or("must be a whole number from 0 up".to_owned())
@@ -446,7 +481,9 @@ mod tests {
             ("defaults.use", "\"slots=1\""),
             ("defaults.timeout", "\"none\""),
             ("defaults.answer_in", "\"none\""),
+            ("defaults.run_limit", "\"none\""),
             ("jobs.overcommit", "2.0"),
+            ("jobs.memory", "2.0"),
             ("jobs.stop_after", "\"10s\""),
             ("answer.lines", "20"),
             ("answer.keep_days", "7"),
@@ -530,6 +567,7 @@ mod tests {
             ("defaults.timeout = 5", "defaults.timeout must be"),
             ("defaults.timeout = \"5\"", "'5' needs a unit"),
             ("jobs.overcommit = 0", "jobs.overcommit must be"),
+            ("jobs.memory = \"much\"", "jobs.memory must be a number"),
             ("jobs.variables = [\"A=B\"]", "jobs.variables must be"),
             ("jobs.stop_after = \"none\"", "jobs.stop_after must be"),
             (
@@ -603,6 +641,66 @@ mod tests {
     }
 
     #[test]
+    fn one_setting_is_taken_out_and_the_rest_of_the_file_stays() {
+        let text = "# mine\n[resources]\n# the big one\nslots = 4 # two for me\n# one drive\ntape = 1\n\
+                    \n[commands] # rules\n\"cargo bench\" = \"--exclusive\"\nmake = \"--use tape\"\n\
+                    \n[later]\nthing = 1\n";
+        let settings = Settings::parse(text, LAPTOP).unwrap();
+        for (name, full_name, gone) in [
+            (
+                "slots",
+                "resources.slots",
+                "# the big one\nslots = 4 # two for me\n",
+            ),
+            ("tape", "resources.tape", "# one drive\ntape = 1\n"),
+            (
+                "commands.cargo bench",
+                "commands.cargo bench",
+                "\"cargo bench\" = \"--exclusive\"\n",
+            ),
+            ("later.thing", "later.thing", "thing = 1\n"),
+            // It has its own value already.
+            ("backfill", "queue.backfill", ""),
+            ("queue.order", "queue.order", ""),
+        ] {
+            let expected = (text.replace(gone, ""), full_name.to_owned());
+            assert_eq!(settings.remove(text, name), Ok(expected), "{name}");
+        }
+        for name in [
+            "slot",
+            "resources.disk",
+            "commands.cargo",
+            "queue",
+            "later.b",
+        ] {
+            let error = settings.remove(text, name).unwrap_err();
+            let expected = format!("there is no setting named {name};");
+            assert!(error.starts_with(&expected), "{error}");
+        }
+        let text = "resources.slots = 3\nresources = { tape = 1 }\n";
+        assert!(settings.remove(text, "slots").is_err(), "no TOML");
+        let text = "resources = { slots = 3, tape = 1 }\n";
+        let (text, _) = settings.remove(text, "slots").unwrap();
+        assert_eq!(text, "resources = { tape = 1 }\n");
+        let (text, _) = settings
+            .remove(
+                "resources.slots = 3\n# a\nqueue.order = \"fair\"\n",
+                "slots",
+            )
+            .unwrap();
+        assert_eq!(text, "# a\nqueue.order = \"fair\"\n");
+    }
+
+    #[test]
+    fn a_resource_goes_before_another_setting_with_its_name() {
+        let settings = Settings::parse("", LAPTOP).unwrap();
+        let (_, name) = settings.change("", "memory", "64").unwrap();
+        assert_eq!(name, "resources.memory");
+        let (_, name) = settings.change("", "jobs.memory", "0.5").unwrap();
+        assert_eq!(name, "jobs.memory");
+    }
+
+    #[test]
     fn a_comment_above_a_changed_setting_stays() {
         let text = "[resources]\n# the big one needs two\nslots = 4\n";
         let settings = Settings::parse(text, LAPTOP).unwrap();
@@ -638,6 +736,9 @@ mod tests {
             (server, "", "exclusive", 128),
             (small, "", "exclusive", 4),
             (small, "", "cores=8", 8),
+            (small, "jobs.memory = 0.5", "exclusive", 12),
+            (small, "jobs.memory = 4", "exclusive", 2),
+            (small, "jobs.memory = 100", "exclusive", 1),
         ] {
             let settings = Settings::parse(settings, machine).unwrap();
             let need = parse_need(need).unwrap();

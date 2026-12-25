@@ -128,16 +128,23 @@ pub fn status(pool: &Pool, snapshot: &Snapshot, recent: Option<&[job::Record]>) 
     let running = snapshot.running.iter().map(|record| {
         let since = record.granted_at.unwrap_or(record.queued_at);
         let is_orphan = !system::is_alive(record.pid as i32);
+        let outer = record.inside.as_ref().map(|outer| outer.id);
+        let left = outer.filter(|outer| snapshot.running.iter().all(|other| other.id != *outer));
+        let what_it_keeps = match (left, &record.without_place) {
+            (Some(outer), _) => format!(" and keeps the place of {outer}, which has ended"),
+            (None, Some(_)) => String::new(),
+            (None, None) => " and keeps the place".to_owned(),
+        };
         let note = is_orphan.then(|| {
             let how_to_stop = match record.job {
                 true => format!("; to stop it: machine-lock cancel {}", record.id),
                 false => String::new(),
             };
             format!(
-                "its machine-lock is gone, and what it started still runs and keeps the \
-                 place{how_to_stop}"
+                "its machine-lock is gone, and what it started still runs{what_it_keeps}{how_to_stop}"
             )
         });
+        let note = note.or(left.map(|_| format!("it still runs{what_it_keeps}")));
         (live_line(record, since), note)
     });
     let waiting = snapshot.waiting.iter().map(|(record, waiting)| {
@@ -261,18 +268,22 @@ pub fn settings_json(pool: &Pool) -> Value {
 }
 
 /// What a command would get, and why. `now` says what would happen to it.
-pub fn explain(pool: &Pool, request: &Request, now: &str) -> String {
-    let [need, priority, timeout] = &request.sources;
+/// `is_inside` if the command would run in the place of another one.
+pub fn explain(pool: &Pool, request: &Request, is_inside: bool, now: &str) -> String {
+    let [need, priority, timeout, _] = &request.sources;
+    let jobs = match request.need.is_nothing() && !is_inside {
+        true => "not set, so that what it starts gets its own".to_owned(),
+        false => pool.settings.jobs(&request.need).to_string(),
+    };
     format!(
         "asks for    {}  ({need})\n\
          priority    {}  ({priority})\n\
          timeout     {}  ({timeout})\n\
-         build jobs  {}\n\
+         build jobs  {jobs}\n\
          now         {now}",
         request.need,
         request.priority,
         show_limit(request.timeout),
-        pool.settings.jobs(&request.need),
     )
 }
 

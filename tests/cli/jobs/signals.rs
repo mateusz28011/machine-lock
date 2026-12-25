@@ -1,11 +1,13 @@
 //! Unix: signals, and what a job has of its caller.
 
-use std::os::unix::fs::PermissionsExt;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
-use super::support::{OTHER_FILE, Watcher};
-use crate::support::{Place, wait_until};
+use super::support::{Answer, OTHER_FILE, Watcher};
+use crate::support::{Job, Place, wait_until};
 
 fn send(pid: i32, signal: i32) {
     assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
@@ -65,15 +67,45 @@ fn the_shell_of_a_call_is_not_the_session() {
     place.wait(1).expect(0, "passed");
 }
 
+/// A process that does nothing until this is dropped, which happens also when the test fails.
+struct Paused(i32);
+
+impl Paused {
+    fn new(pid: i32) -> Self {
+        send(pid, libc::SIGSTOP);
+        Paused(pid)
+    }
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        // It may have been killed.
+        unsafe { libc::kill(self.0, libc::SIGCONT) };
+    }
+}
+
+fn supervisor(place: &Place, id: u64) -> i32 {
+    let record = place.job_record(id);
+    record["request"]["pid"].as_i64().unwrap() as i32
+}
+
+/// Runs `cancel ID` and returns its answer and its errors.
+fn cancel(place: &Place, id: u64) -> (Answer, String) {
+    let errors = place.marker("cancel", "errors");
+    let mut command = place.tool();
+    command.args(["cancel", &id.to_string()]);
+    command.stderr(fs::File::create(&errors).unwrap());
+    let answer = Watcher::new(command).finish();
+    (answer, fs::read_to_string(errors).unwrap())
+}
+
 #[test]
 fn a_job_whose_supervisor_was_killed_is_interrupted() {
     let place = Place::for_jobs();
     let mut watcher = place.hold_job(&["--exclusive"], "job");
-    send(
-        place.job_record(1)["request"]["pid"].as_i64().unwrap() as i32,
-        libc::SIGKILL,
-    );
-    let text = "job 1 interrupted · its supervisor disappeared; the result is unknown";
+    send(supervisor(&place, 1), libc::SIGKILL);
+    let text = "job 1 interrupted · nobody knows its result · look at machine-lock status before \
+                you start it again";
     watcher.finish().expect(125, text);
     let answer = place.wait(1);
     assert_eq!((answer.status, answer.text.trim_end()), (Some(125), text));
@@ -89,13 +121,104 @@ fn a_job_whose_supervisor_was_killed_is_interrupted() {
 }
 
 #[test]
+fn cancel_does_not_say_that_all_is_well_while_somebody_keeps_the_place() {
+    let place = Place::for_jobs();
+    let mut watcher = Watcher::new(place.run(&["--exclusive"], "tree", "job"));
+    let child = place.wait_for("job-child", "started").pid;
+    send(supervisor(&place, 1), libc::SIGKILL);
+    // The first process of the command is gone, so its number could be that of another one by now.
+    send(place.wait_for("job", "started").pid as i32, libc::SIGKILL);
+    watcher.finish().expect(125, "interrupted");
+    let (answer, errors) = cancel(&place, 1);
+    answer.expect(
+        2,
+        "interrupted · nobody knows its result · some of its processes did not end",
+    );
+    let lease = place.requests().join("1.lease");
+    let expected = format!("to see them: lsof '{}'", lease.display());
+    assert!(errors.contains(&expected), "{errors}");
+    assert!(!is_gone(child));
+    place.release("job-child");
+    place.wait_for("job-child", "done");
+    wait_until("the child to end", || is_gone(child).then_some(()));
+    let (answer, errors) = cancel(&place, 1);
+    answer.expect(0, "interrupted · nobody knows its result · look at");
+    assert_eq!(errors, "");
+}
+
+#[test]
+fn cancel_says_so_when_it_does_not_know_the_command_of_a_killed_supervisor() {
+    let place = Place::for_jobs();
+    let mut watcher = place.hold_job(&[], "job");
+    send(supervisor(&place, 1), libc::SIGKILL);
+    watcher.finish().expect(125, "interrupted");
+    // As if it had been killed right after it started the command.
+    let mut record = place.job_record(1);
+    record["process"] = serde_json::Value::Null;
+    fs::write(place.pool.join("jobs/1/record.json"), record.to_string()).unwrap();
+    let (answer, _) = cancel(&place, 1);
+    answer.expect(2, "some of its processes did not end");
+    place.release("job");
+    place.wait_for("job", "done");
+    let command = place.wait_for("job", "started").pid;
+    wait_until("the command to end", || is_gone(command).then_some(()));
+    cancel(&place, 1).0.expect(0, "interrupted");
+}
+
+#[test]
+fn a_supervisor_killed_while_it_is_asked_to_cancel_leaves_nothing_behind() {
+    let place = Place::for_jobs();
+    let mut watcher = place.hold_job(&[], "job");
+    let mut other = place.hold_job(&[], "other");
+    // It hears of the request and cannot follow it.
+    let _paused = Paused::new(supervisor(&place, 1));
+    let mut command = place.tool();
+    command.args(["cancel", "1", "2"]);
+    let mut canceller = Watcher::new(command);
+    let request = place.pool.join("jobs/1/cancel");
+    wait_until("the request", || request.exists().then_some(()));
+    send(supervisor(&place, 1), libc::SIGKILL);
+    let answer = canceller.finish();
+    answer.expect(0, "job 2 cancelled");
+    assert!(answer.text.contains("job 1 interrupted"), "{answer:?}");
+    assert!(is_gone(place.wait_for("job", "started").pid));
+    watcher.finish().expect(125, "interrupted");
+    other.finish().expect(130, "cancelled");
+}
+
+/// The outer command has ended, and the inner job could not notice it yet.
+#[test]
+fn a_job_inside_keeps_the_place_of_a_command_that_has_ended() {
+    let place = Place::with("slots 2\njobs.stop_after 0.3s");
+    let options = ["--outlive-session", "--answer-in", "0s"];
+    let inner = place.run(&options, "hold", "inner");
+    let script = "\"$@\"; while [ ! -e go-on ]; do sleep 0.01; done";
+    let mut outer = place.tool();
+    outer.args(["--use", "slots=2", "sh", "-c", script, "sh"]);
+    outer.arg(inner.get_program()).args(inner.get_args());
+    let mut outer = Job::new(outer);
+    place.wait_for("inner", "started");
+    let paused = Paused::new(supervisor(&place, 2));
+    let (mut next, _) = place.queue_up(&["--exclusive"], "go", "next");
+    fs::write(place.root.join("go-on"), "").unwrap();
+    outer.succeed();
+    place.assert_waits("next");
+    let status = place.ask(&["status"]);
+    let note = "it still runs and keeps the place of 1, which has ended";
+    assert!(status.contains(note), "{status}");
+    assert!(status.contains("slots 2 of 2"), "{status}");
+    drop(paused);
+    next.succeed();
+    place
+        .wait(2)
+        .expect(130, "because command 1, in whose place");
+}
+
+#[test]
 fn a_supervisor_that_is_told_to_end_ends_its_job_and_says_so() {
     let place = Place::for_jobs();
     let mut watcher = place.hold_job(&[], "job");
-    send(
-        place.job_record(1)["request"]["pid"].as_i64().unwrap() as i32,
-        libc::SIGTERM,
-    );
+    send(supervisor(&place, 1), libc::SIGTERM);
     watcher
         .finish()
         .expect(130, "because its supervisor was told to end");
@@ -176,22 +299,111 @@ fn a_job_has_no_terminal_and_nothing_else_of_its_caller() {
     assert!(log.contains(expected), "{log}");
 }
 
+/// The disk may be full, or somebody has changed the folder.
+#[test]
+fn ctrl_c_says_when_it_cannot_cancel_and_goes_on_trying() {
+    let place = Place::for_jobs();
+    let errors = place.marker("run", "errors");
+    let mut command = place.run(&[], "hold", "job");
+    command.stderr(fs::File::create(&errors).unwrap());
+    let mut watcher = Watcher::new(command);
+    place.wait_for("job", "started");
+    let folder = place.pool.join("jobs/1");
+    // The number of its process is saved after its start.
+    wait_until("the last word before the end", || {
+        place.job_record(1)["process"].is_object().then_some(())
+    });
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    send(watcher.child.id() as i32, libc::SIGINT);
+    wait_until("a complaint", || {
+        let errors = fs::read_to_string(&errors).unwrap();
+        let expected = "machine-lock: cannot cancel job 1, which goes on: ";
+        errors.contains(expected).then_some(())
+    });
+    assert!(!is_gone(place.wait_for("job", "started").pid));
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    watcher.finish().expect(130, "cancelled · by Ctrl-C");
+}
+
+#[test]
+fn a_result_that_cannot_be_saved_at_once_is_not_lost() {
+    let place = Place::for_jobs();
+    let mut watcher = place.hold_job(&[], "job");
+    let folder = place.pool.join("jobs/1");
+    wait_until("the last word before the end", || {
+        place.job_record(1)["process"].is_object().then_some(())
+    });
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    place.release("job");
+    place.wait_for("job", "done");
+    // Its place is free before its end is saved.
+    place.start(&["--exclusive"], "go", "next").succeed();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    watcher.finish().expect(0, "passed");
+}
+
+#[test]
+fn in_a_shared_pool_nobody_can_put_something_else_in_the_place_of_a_job() {
+    let place = Place::new();
+    fs::create_dir(&place.pool).unwrap();
+    fs::set_permissions(&place.pool, fs::Permissions::from_mode(0o777)).unwrap();
+    Watcher::new(place.run(&[], "go", "job"))
+        .finish()
+        .expect(0, "passed");
+    let jobs = place.pool.join("jobs");
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!((mode(&jobs), mode(&jobs.join("1"))), (0o1777, 0o700));
+
+    // A link to a folder that looks like one of a job, and a job with a link as its log.
+    let elsewhere = place.root.join("elsewhere");
+    fs::rename(jobs.join("1"), &elsewhere).unwrap();
+    symlink(&elsewhere, jobs.join("1")).unwrap();
+    for word in ["wait", "cancel", "log"] {
+        assert_eq!(place.answer(&[word, "1"]).status, Some(3), "{word}");
+    }
+    assert!(!place.ask(&["status", "--recent"]).contains("passed"));
+    fs::remove_file(jobs.join("1")).unwrap();
+    fs::rename(&elsewhere, jobs.join("1")).unwrap();
+    let secret = place.root.join("secret");
+    fs::write(&secret, "a secret").unwrap();
+    fs::remove_file(jobs.join("1/log")).unwrap();
+    symlink(&secret, jobs.join("1/log")).unwrap();
+    let answer = place.answer(&["log", "1"]);
+    assert_eq!((answer.status, &*answer.text), (Some(2), ""));
+    place.wait(1).expect(0, "passed");
+}
+
+/// What `run` would hear from the supervisor of a job for which it waits until this time.
+fn supervise(place: &Place, until: &str, out: Stdio) -> std::process::Child {
+    let words = place.run(&[], "go", "job");
+    let mut command = place.tool();
+    command.args(["__supervise", until, "null"]);
+    command.args(words.get_args().skip(1)).stdout(out);
+    command.spawn().unwrap()
+}
+
+#[test]
+fn a_supervisor_starts_nothing_once_its_caller_has_given_up() {
+    let place = Place::for_jobs();
+    let child = supervise(&place, "1000", Stdio::piped());
+    let output = child.wait_with_output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let expected = "refused the job could not be submitted in time, and nothing was started\n";
+    assert_eq!(text, expected);
+    assert!(place.jobs().is_empty());
+    assert!(!place.has("job", "started"));
+}
+
 #[test]
 fn a_number_that_nobody_could_be_told_starts_no_job() {
     let place = Place::for_jobs();
-    let mut command = place.tool();
-    let words = place.run(&[], "go", "job");
-    let words: Vec<_> = words.get_args().skip(1).map(ToOwned::to_owned).collect();
     let mut pipe = [0; 2];
     assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
     unsafe { libc::close(pipe[0]) };
     // The supervisor, whose `run` is gone.
-    let out = unsafe { <std::process::Stdio as std::os::fd::FromRawFd>::from_raw_fd(pipe[1]) };
-    let status = command
-        .args(["__supervise", "null"])
-        .args(words)
-        .stdout(out)
-        .status();
+    let out = unsafe { <Stdio as std::os::fd::FromRawFd>::from_raw_fd(pipe[1]) };
+    let until = (crate::support::now() / 1_000_000 + 60_000).to_string();
+    let status = supervise(&place, &until, out).wait();
     assert!(status.unwrap().success());
     assert!(place.jobs().is_empty());
     assert!(!place.has("job", "started"));

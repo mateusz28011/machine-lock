@@ -13,6 +13,7 @@ fn a_command_is_told_its_number_and_its_share_of_the_jobs() {
         "MACHINE_LOCK_JOBS",
         "CMAKE_BUILD_PARALLEL_LEVEL",
         "CARGO_BUILD_JOBS",
+        "PYTEST_XDIST_AUTO_NUM_WORKERS",
     ];
     for (number, (options, jobs)) in [
         (&[][..], 4.min(most)), // twice a quarter of the cores

@@ -60,7 +60,7 @@ fn cancel_takes_several_jobs_and_leaves_those_that_are_over() {
         .collect();
     assert_eq!(
         states,
-        ["job 1 passed", "job 3 cancelled", "job 2 cancelled"]
+        ["job 3 cancelled", "job 1 passed", "job 2 cancelled"]
     );
     a.finish().expect(130, "cancelled");
     b.finish().expect(130, "cancelled");

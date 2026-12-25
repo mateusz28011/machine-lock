@@ -40,6 +40,9 @@ impl TryFrom<Value> for Amount {
     }
 }
 
+/// The word for a need without any resource.
+const NOTHING: &str = "none";
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Need {
@@ -48,10 +51,19 @@ pub enum Need {
     Use(BTreeMap<String, Amount>),
 }
 
+impl Need {
+    /// Takes no room, so it never waits and nobody waits for it.
+    pub fn is_nothing(&self) -> bool {
+        matches!(self, Need::Use(amounts) if amounts.is_empty())
+    }
+}
+
 impl fmt::Display for Need {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let Need::Use(amounts) = self else {
-            return f.write_str("exclusive");
+        let amounts = match self {
+            Need::Exclusive => return f.write_str("exclusive"),
+            Need::Use(amounts) if amounts.is_empty() => return f.write_str(NOTHING),
+            Need::Use(amounts) => amounts,
         };
         for (index, (name, amount)) in amounts.iter().enumerate() {
             let comma = if index > 0 { "," } else { "" };
@@ -66,12 +78,15 @@ impl fmt::Display for Need {
 
 pub fn is_resource_name(name: &str) -> bool {
     let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
-    (1..=64).contains(&name.len()) && name.bytes().all(allowed)
+    (1..=64).contains(&name.len()) && name.bytes().all(allowed) && name != NOTHING
 }
 
-/// `NAME[=N][,NAME[=N]...]`; N can be `all`.
+/// `NAME[=N][,NAME[=N]...]`, where N can be `all`, or `none`.
 fn parse_amounts(text: &str) -> Result<BTreeMap<String, Amount>, String> {
     let mut amounts = BTreeMap::new();
+    if text == NOTHING {
+        return Ok(amounts);
+    }
     for part in text.split(',') {
         let (name, amount) = part.split_once('=').unwrap_or((part, "1"));
         if !is_resource_name(name) {
@@ -179,6 +194,8 @@ pub fn split_args(
     Ok(words)
 }
 
+pub const RUN_LIMIT: &str = "--run-limit";
+
 /// What one place, such as the command line or a rule, says. The rest is for the next place.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Options {
@@ -186,6 +203,8 @@ pub struct Options {
     pub priority: Option<i64>,
     /// `Some(None)` is an explicit "no limit".
     pub timeout: Option<Option<Duration>>,
+    /// The same for the time that a job may run. Without `run` it says nothing.
+    pub run_limit: Option<Option<Duration>>,
     pub only_now: bool,
     pub label: Option<String>,
 }
@@ -213,6 +232,7 @@ impl Options {
                 self.priority = Some(parse_priority(&number).map_err(wrong)?);
             }
             "--timeout" => self.timeout = Some(given.limit()?),
+            RUN_LIMIT => self.run_limit = Some(given.limit()?),
             "--try" => self.only_now = true,
             "--label" => self.label = Some(given.value("a text")?),
             _ => return Ok(false),
@@ -224,6 +244,11 @@ impl Options {
         match (&mut self.need, need) {
             (None, need) => self.need = Some(need),
             (Some(Need::Exclusive), Need::Exclusive) => {}
+            (Some(old), new) if old.is_nothing() != new.is_nothing() => {
+                return Err(format!(
+                    "--use {NOTHING} asks for nothing; leave out the others"
+                ));
+            }
             (Some(Need::Use(all)), Need::Use(more)) => {
                 for (name, amount) in more {
                     if all.insert(name.clone(), amount).is_some() {
@@ -294,10 +319,13 @@ mod tests {
             ("--use cores=6 --use memory=8", "cores=6,memory=8"),
             ("--all gpu --use cores=2", "cores=2,gpu=all"),
             ("--use port-5432", "port-5432=1"),
+            ("--use none", "none"),
+            ("--use none --use none", "none"),
         ] {
             let need = Options::parse(text).unwrap().need.unwrap();
             assert_eq!(need.to_string(), shown, "{text}");
             assert_eq!(parse_need(shown), Ok(need.clone()));
+            assert_eq!(need.is_nothing(), shown == "none");
             let json = serde_json::to_string(&need).unwrap();
             assert_eq!(serde_json::from_str::<Need>(&json).unwrap(), need, "{json}");
         }
@@ -305,17 +333,18 @@ mod tests {
 
     #[test]
     fn the_other_options_are_read() {
-        let text = "--priority -3 --timeout=90s --label nightly --try";
+        let text = "--priority -3 --timeout=90s --label nightly --try --run-limit 1h";
         let expected = Options {
             need: None,
             priority: Some(-3),
             timeout: Some(Some(Duration::from_secs(90))),
+            run_limit: Some(Some(Duration::from_secs(3600))),
             only_now: true,
             label: Some("nightly".to_owned()),
         };
         assert_eq!(Options::parse(text), Ok(expected));
         let none = Options::parse("--timeout none").unwrap();
-        assert_eq!(none.timeout, Some(None));
+        assert_eq!((none.timeout, none.run_limit), (Some(None), None));
     }
 
     #[test]
@@ -346,6 +375,11 @@ mod tests {
             ("--use a/b", "'a/b' is no request"),
             ("--exclusive --use cores=1", "--exclusive already has"),
             ("--all gpu --exclusive", "--exclusive already has"),
+            ("--use none --use cores=1", "--use none asks for nothing"),
+            ("--exclusive --use none", "--use none asks for nothing"),
+            ("--use none,cores=1", "'none' is no request"),
+            ("--all none", "'none' is no name of a resource"),
+            ("--run-limit 5", "--run-limit: '5' needs a unit"),
             ("--exclusive=yes", "--exclusive takes no value"),
             ("--timeout 5", "--timeout: '5' needs a unit: 5s, 5m or 5h"),
             ("--priority high", "--priority: 'high' is no whole number"),

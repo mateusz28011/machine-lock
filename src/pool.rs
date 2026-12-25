@@ -4,7 +4,7 @@
 //!     let request = pool.resolve(&options, &words, &folder)?;
 //!     let place = pool.enqueue(&request)?;                  // place.id() is the command's number
 //!     match place.wait(request.timeout, &mut || true)? {
-//!         Outcome::Granted(held) => ...                     // held.files(), held.env(), held.release()
+//!         Outcome::Granted(held) => ...                     // held.files(), held.tell(), held.release()
 //!
 //! A waiting command only looks at its own record. When nobody has made a pass for a second, one of
 //! those that wait makes it, because a killed command cannot.
@@ -12,18 +12,20 @@
 use std::env;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::files::Stamp;
 use crate::ledger::{Ledger, Mutex, PATIENCE, Passed, SHORT_PATIENCE, built_in_settings, now};
 use crate::options::{Amount, Need, Options};
-use crate::record::{Record, State};
+use crate::record::{Outer, Record, State};
 use crate::request::Request;
 use crate::schedule::{self, Policy, Waiting};
 use crate::settings::Settings;
 use crate::system;
 
+const HELD: &str = "MACHINE_LOCK_HELD";
 const JOBS: &str = "MACHINE_LOCK_JOBS";
 const FIRST_LOOK_AFTER: Duration = Duration::from_millis(50);
 
@@ -42,6 +44,8 @@ pub struct Pool {
     ledger: Ledger,
     /// As they were when the pool was opened.
     pub settings: Settings,
+    /// Why these are only the built-in settings, if the file cannot be used.
+    pub problem: Option<String>,
 }
 
 /// What `machine-lock status` shows.
@@ -61,6 +65,16 @@ pub enum PriorityError {
 impl Pool {
     /// The pool of `MACHINE_LOCK_DIR`, or of the user. It is created when the first command comes.
     pub fn open() -> Result<Self, String> {
+        let pool = Self::open_with_any_settings()?;
+        match pool.problem {
+            Some(problem) => Err(problem),
+            None => Ok(pool),
+        }
+    }
+
+    /// The same for those who start nothing. A file with a mistake in it must not take away the
+    /// control over what runs already.
+    pub fn open_with_any_settings() -> Result<Self, String> {
         let directory = match env::var_os("MACHINE_LOCK_DIR").filter(|path| !path.is_empty()) {
             Some(path) => PathBuf::from(path),
             None => system::default_directory()
@@ -75,8 +89,15 @@ impl Pool {
         }
         let ledger = Ledger { directory };
         ledger.check_version()?;
-        let settings = ledger.settings()?;
-        Ok(Pool { ledger, settings })
+        let (settings, problem) = match ledger.settings() {
+            Ok(settings) => (settings, None),
+            Err(problem) => (built_in_settings(), Some(problem)),
+        };
+        Ok(Pool {
+            ledger,
+            settings,
+            problem,
+        })
     }
 
     pub fn directory(&self) -> &Path {
@@ -103,17 +124,22 @@ impl Pool {
         )
     }
 
-    /// The running command that `MACHINE_LOCK_HELD` names, if this one is to run inside it. One that
-    /// asks for more than the outer command has is refused: waiting for it could wait for ever.
-    pub fn outer(&self, request: &Request) -> Result<Option<Record>, String> {
-        let held = env::var("MACHINE_LOCK_HELD").unwrap_or_default();
+    /// The running command that `MACHINE_LOCK_HELD` names, so the one that this process runs inside.
+    pub fn around(&self) -> Result<Option<Record>, String> {
+        let held = env::var(HELD).unwrap_or_default();
         // A server that outlived its build may carry the number of a command that is gone.
         let outer = held
             .split_once(':')
             .filter(|(_, directory)| self.is_in(directory))
             .and_then(|(id, _)| id.parse().ok())
-            .map_or(Ok(None), |id| self.ledger.live(id))?
-            .filter(|record| record.state == State::Running);
+            .map_or(Ok(None), |id| self.ledger.live(id))?;
+        Ok(outer.filter(|record| record.state == State::Running))
+    }
+
+    /// The same, if a command may run inside it. One that asks for more than the outer command has
+    /// is refused: waiting for it could wait for ever.
+    pub fn outer(&self, request: &Request) -> Result<Option<Record>, String> {
+        let outer = self.around()?;
         if let Some(outer) = outer.as_ref().filter(|_| request.own_need) {
             self.check_inside(&outer.need, &request.need)?;
         }
@@ -130,7 +156,7 @@ impl Pool {
     /// Whether this directory is the pool's, which may have several names.
     fn is_in(&self, directory: &str) -> bool {
         let own = self.directory();
-        // The second one is for a name that is no text and was changed in `MACHINE_LOCK_HELD`.
+        // The second one is for a name that is no text and was changed in the variable.
         system::is_same_directory(Path::new(directory), own) || directory == own.to_string_lossy()
     }
 
@@ -144,17 +170,55 @@ impl Pool {
         self.check(&need)
     }
 
-    /// Writes a command down that starts now and takes no room from anybody, because `reason` says
-    /// so: it runs inside another command, for example.
-    pub fn enter(&self, request: &Request, reason: String) -> Result<Held, String> {
+    /// Writes a command down that starts now and takes no room from anybody, because the caller has
+    /// switched the queue off.
+    pub fn enter_without_a_queue(&self, request: &Request) -> Result<Held, String> {
         let mutex = self.ledger.lock_or_create()?;
+        self.write_down(&mutex, request, "MACHINE_LOCK=off", None)
+    }
+
+    /// The same for one that asks for nothing. What it starts asks for itself, as if nothing was
+    /// around it.
+    pub fn enter_for_nothing(&self, request: &Request) -> Result<Held, String> {
+        let mutex = self.ledger.lock_or_create()?;
+        self.write_down(&mutex, request, &request.need.to_string(), None)
+    }
+
+    /// The same for one that runs in the place of `outer`. Nothing if that has ended meanwhile.
+    pub fn enter_inside(&self, request: &Request, outer: &Record) -> Result<Option<Held>, String> {
+        let mutex = self.ledger.lock_or_create()?;
+        // Nobody gets the place of a command that ended without a pass, and that needs the mutex.
+        if self.ledger.live(outer.id)?.is_none() {
+            return Ok(None);
+        }
+        let reason = format!("inside {}", outer.id);
+        let outer = Outer {
+            id: outer.id,
+            need: outer.need.clone(),
+        };
+        let held = self.write_down(&mutex, request, &reason, Some(outer));
+        held.map(Some)
+    }
+
+    fn write_down(
+        &self,
+        mutex: &Mutex,
+        request: &Request,
+        reason: &str,
+        inside: Option<Outer>,
+    ) -> Result<Held, String> {
+        let tells = match request.need.is_nothing() && inside.is_none() {
+            true => Tells::Nothing,
+            false => Tells::Jobs,
+        };
         let running = |id| Record {
             state: State::Running,
             granted_at: Some(now()),
-            without_place: Some(reason),
+            without_place: Some(reason.to_owned()),
+            inside,
             ..request.record(id)
         };
-        let (id, lease) = self.ledger.add(&mutex, running)?;
+        let (id, lease) = self.ledger.add(mutex, running)?;
         Ok(Held {
             entry: Entry {
                 ledger: self.ledger.clone(),
@@ -163,13 +227,23 @@ impl Pool {
             },
             jobs: self.settings.jobs(&request.need),
             variables: Vec::new(),
-            is_a_place: false,
+            tells,
         })
     }
 
     /// The command with this number, if it waits or runs. For the error see `Ledger::live`.
     pub fn command(&self, id: u64) -> Result<Option<Record>, String> {
         self.ledger.live(id)
+    }
+
+    /// Whoever has this file open keeps the place of the command.
+    pub fn lease_file(&self, id: u64) -> PathBuf {
+        self.ledger.lease_file(id)
+    }
+
+    /// Whether nothing of the command keeps its place any more. False also if nobody can tell.
+    pub fn has_ended(&self, id: u64) -> bool {
+        matches!(self.ledger.is_held(id), Ok(false))
     }
 
     /// Puts a command into the queue. It may have its place already when this returns.
@@ -230,6 +304,7 @@ impl Pool {
         };
         let (records, unreadable) = self.ledger.records(None)?;
         let problem = mutex.and_then(Result::err).or(unreadable);
+        let problem = problem.or(self.problem.clone());
         let waiting = schedule::waiting(&records, &self.settings.policy);
         let is_running = |record: &&Record| record.state == State::Running;
         Ok(Snapshot {
@@ -299,6 +374,19 @@ impl Pool {
 
     /// Changes a setting for everybody. Returns its full name.
     pub fn set(&self, name: &str, value: &str) -> Result<String, String> {
+        self.edit(|text| self.settings.change(text, name, value))
+    }
+
+    /// Takes a setting out of the file. Returns its full name.
+    pub fn unset(&self, name: &str) -> Result<String, String> {
+        self.edit(|text| self.settings.remove(text, name))
+    }
+
+    /// `change` gives the new text of the settings and the full name of the one that it changed.
+    fn edit(
+        &self,
+        change: impl FnOnce(&str) -> Result<(String, String), String>,
+    ) -> Result<String, String> {
         let mutex = self.ledger.lock_or_create()?;
         let path = self.settings_file();
         if path.is_symlink() {
@@ -308,7 +396,7 @@ impl Pool {
             ));
         }
         let text = self.ledger.settings_text()?;
-        let (text, name) = self.settings.change(&text, name, value)?;
+        let (text, name) = change(&text)?;
         self.ledger.write_settings(&mutex, &text)?;
         // The setting is saved. If something else is wrong with the pool, `status` tells.
         let _ = self.ledger.pass(&mutex);
@@ -368,6 +456,11 @@ impl Entry {
         if let Some(lease) = self.lease.take() {
             let _ = lease.unlock();
         }
+    }
+
+    /// Whoever inherited the lease keeps it, and the place with it, until they have ended.
+    fn leave_to_the_heirs(&mut self) {
+        self.lease = None;
     }
 
     fn leave(&mut self, mutex: &Mutex) {
@@ -532,7 +625,7 @@ impl Place {
             jobs: settings.jobs(&self.need),
             variables: settings.variables,
             entry: self.entry,
-            is_a_place: true,
+            tells: Tells::PlaceAndJobs,
         }
     }
 }
@@ -543,8 +636,14 @@ pub struct Held {
     entry: Entry,
     jobs: u64,
     variables: Vec<String>,
-    /// Not so for one that `enter` wrote down. Nobody can run inside that.
-    is_a_place: bool,
+    tells: Tells,
+}
+
+/// What the command hears of its place. Others can only run inside it if it hears all of it.
+enum Tells {
+    PlaceAndJobs,
+    Jobs,
+    Nothing,
 }
 
 impl Held {
@@ -559,26 +658,38 @@ impl Held {
         self.entry.lease.iter()
     }
 
-    /// The variables for the command. What the caller set itself stays.
-    pub fn env(&self) -> Vec<(String, String)> {
-        let directory = self.entry.ledger.directory.display();
-        let held = format!("{}:{directory}", self.entry.id);
+    /// Sets the variables of the command. What the caller set itself stays.
+    pub fn tell(&self, command: &mut Command) {
         let given = |name: &str| env::var_os(name).filter(|value| !value.is_empty());
+        match self.tells {
+            Tells::PlaceAndJobs => {
+                let directory = self.entry.ledger.directory.display();
+                command.env(HELD, format!("{}:{directory}", self.entry.id));
+            }
+            Tells::Jobs => {}
+            Tells::Nothing => {
+                // It can be there from a command that has ended. A number of jobs would be taken for
+                // the caller's own by everything inside.
+                command.env_remove(HELD);
+                return;
+            }
+        }
         // Whoever set this number means it for all of the variables.
         let jobs = given(JOBS).and_then(|jobs| jobs.to_str()?.parse::<u64>().ok());
         let jobs = jobs.unwrap_or(self.jobs).to_string();
-        let mut env = Vec::new();
-        if self.is_a_place {
-            env.push(("MACHINE_LOCK_HELD".to_owned(), held));
-        }
         let names = self.variables.iter().map(String::as_str);
-        let free = names.chain([JOBS]).filter(|name| given(name).is_none());
-        env.extend(free.map(|name| (name.to_owned(), jobs.clone())));
-        env
+        for name in names.chain([JOBS]).filter(|name| given(name).is_none()) {
+            command.env(name, &jobs);
+        }
     }
 
     /// Frees the place, even if a process that the command left behind still has the files open.
     pub fn release(self) {}
+
+    /// Lets the processes that this one could not end keep the place for as long as they are there.
+    pub fn leave_to_the_heirs(mut self) {
+        self.entry.leave_to_the_heirs();
+    }
 }
 
 #[cfg(test)]
@@ -594,7 +705,11 @@ mod tests {
         fs::write(directory.join("settings.toml"), settings).unwrap();
         let ledger = Ledger { directory };
         let settings = ledger.settings().unwrap();
-        Pool { ledger, settings }
+        Pool {
+            ledger,
+            settings,
+            problem: None,
+        }
     }
 
     fn request(pool: &Pool, options: &str) -> Request {

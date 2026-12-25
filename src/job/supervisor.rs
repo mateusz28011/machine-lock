@@ -2,9 +2,10 @@
 //! record, and it lives on when whoever asked for the job stops watching.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{self, ErrorKind, Write};
 use std::process::{ExitStatus, Stdio};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,10 +13,14 @@ use super::keep;
 use super::parse;
 use super::record::{Jobs, Own, Record, State};
 use super::system::{self, Group};
+use crate::duration::show_limit;
 use crate::ledger::now;
 use crate::owner::Owner;
 use crate::pool::{Held, Outcome, Place, Pool, look_after};
 use crate::{is_off, report, say, texts};
+
+/// What was killed needs a moment to be gone, and more of it on a machine that is busy.
+const DYING: Duration = Duration::from_secs(5);
 
 pub const BY_CANCEL: &str = "by `machine-lock cancel`";
 pub const BY_INTERRUPT: &str = "by Ctrl-C";
@@ -29,6 +34,8 @@ pub enum Word {
     /// There is no room now, and the caller does not want to wait.
     NoRoom(String),
     Refused(String),
+    /// Nothing came in time, and nobody knows whether there is a job.
+    Silence,
 }
 
 impl From<String> for Word {
@@ -38,14 +45,15 @@ impl From<String> for Word {
 }
 
 impl Word {
-    fn say(&self) -> io::Result<()> {
-        let mut out = io::stdout();
-        match self {
-            Word::Accepted(id, None) => writeln!(out, "job {id}"),
-            Word::Accepted(id, Some(why)) => writeln!(out, "job {id} {why}"),
-            Word::NoRoom(why) => writeln!(out, "no room {why}"),
-            Word::Refused(text) => writeln!(out, "refused {text}"),
-        }
+    fn say(&self, mut to: File) -> io::Result<()> {
+        let text = match self {
+            Word::Accepted(id, None) => format!("job {id}\n"),
+            Word::Accepted(id, Some(why)) => format!("job {id} {why}\n"),
+            Word::NoRoom(why) => format!("no room {why}\n"),
+            Word::Refused(text) => format!("refused {text}\n"),
+            Word::Silence => return Ok(()),
+        };
+        to.write_all(text.as_bytes())
     }
 
     /// Only a refusal can have more than one line. Any other word is there after the first one, and
@@ -81,20 +89,34 @@ struct Job {
     words: Vec<OsString>,
     pool: Pool,
     timeout: Option<Duration>,
+    /// And who set it.
+    run_limit: Option<(Duration, &'static str)>,
     owner: Option<Owner>,
     /// The command in whose place it runs.
     outer: Option<u64>,
     submitted: Instant,
 }
 
-/// The whole life of a supervisor. `args` are the owner, and then those of `run`.
+/// How a command came to its end.
+enum Ended {
+    ByItself(ExitStatus),
+    /// By this process, which makes this the job's result.
+    Stopped(State),
+}
+
+/// The whole life of a supervisor. `args` are the time until which the caller listens, the owner, and
+/// then those of `run`.
 pub fn supervise(args: &[OsString]) {
     system::let_go_of_the_caller();
     crate::system::notice_signals();
+    // Without a way to the caller there is nobody to do anything for.
+    let Ok(caller) = system::standard_output() else {
+        return;
+    };
     let (job, turn) = match submit(args) {
         Ok(submitted) => submitted,
         Err(word) => {
-            let _ = word.say();
+            let _ = word.say(caller);
             return;
         }
     };
@@ -102,7 +124,13 @@ pub fn supervise(args: &[OsString]) {
         Turn::Now(_) => None,
         Turn::Later(place) => place.waiting().map(report::why),
     };
-    if !job.is_accepted(why) {
+    // Whoever hears the number can rely on the job, so this comes last of all that can fail.
+    let word = match job.is_ready(&args[0]) {
+        Ok(()) => Word::Accepted(job.own.record.id(), why),
+        Err(reason) => Word::Refused(reason),
+    };
+    let is_told = word.say(caller).is_ok();
+    if !is_told || matches!(word, Word::Refused(_)) {
         // Nobody would know of it, and whoever asked may ask again.
         job.own.forget();
         return;
@@ -114,7 +142,9 @@ pub fn supervise(args: &[OsString]) {
 }
 
 fn submit(args: &[OsString]) -> Result<(Job, Turn), Word> {
-    let (owner, args) = args.split_first().ok_or("no owner given".to_owned())?;
+    let [_, owner, args @ ..] = args else {
+        return Err("no owner given".to_owned().into());
+    };
     let (options, words) = parse(args)?;
     let owner: Option<Owner> = serde_json::from_str(&owner.to_string_lossy()).unwrap_or(None);
     let folder = std::env::current_dir()
@@ -127,12 +157,19 @@ fn submit(args: &[OsString]) -> Result<(Job, Turn), Word> {
     let is_off = is_off()?;
     let outer = match is_off {
         true => None,
-        false => pool.outer(&request)?.map(|outer| outer.id),
+        false => pool.outer(&request)?,
     };
+    let inside = match &outer {
+        Some(outer) => pool.enter_inside(&request, outer)?,
+        None => None,
+    };
+    let outer = outer.filter(|_| inside.is_some()).map(|outer| outer.id);
     let turn = if is_off {
-        Turn::Now(pool.enter(&request, "MACHINE_LOCK=off".to_owned())?)
-    } else if let Some(outer) = outer {
-        Turn::Now(pool.enter(&request, format!("inside {outer}"))?)
+        Turn::Now(pool.enter_without_a_queue(&request)?)
+    } else if let Some(held) = inside {
+        Turn::Now(held)
+    } else if request.need.is_nothing() {
+        Turn::Now(pool.enter_for_nothing(&request)?)
     } else if request.only_now {
         match pool.try_now(&request)? {
             Ok(held) => Turn::Now(held),
@@ -147,6 +184,7 @@ fn submit(args: &[OsString]) -> Result<(Job, Turn), Word> {
         Turn::Later(place) => (place.id(), place.waiting().is_none()),
     };
     let mut record = Record::new(request.record(id));
+    let run_limit = request.limit_of_the_run();
     record.request.words = request.words;
     if has_its_place {
         record.starts();
@@ -161,6 +199,7 @@ fn submit(args: &[OsString]) -> Result<(Job, Turn), Word> {
         words,
         pool,
         timeout: request.timeout,
+        run_limit,
         owner,
         outer,
         submitted: Instant::now(),
@@ -168,11 +207,21 @@ fn submit(args: &[OsString]) -> Result<(Job, Turn), Word> {
     Ok((job, turn))
 }
 
+/// Whether the caller has given up by now. `until` is in milliseconds since 1970.
+fn is_too_late(until: &OsString) -> bool {
+    let until = until.to_str().and_then(|until| until.parse::<u64>().ok());
+    until.is_none_or(|until| now() > until)
+}
+
 impl Job {
-    /// Tells `run` the number. From then on whatever this process still says goes to the log.
-    fn is_accepted(&self, why: Option<String>) -> bool {
-        let accepted = Word::Accepted(self.own.record.id(), why).say().is_ok();
-        accepted && system::write_to(&self.own.log).is_ok()
+    /// From here on whatever this process says goes to the log.
+    fn is_ready(&self, until: &OsString) -> Result<(), String> {
+        system::write_to(&self.own.log)
+            .map_err(|error| format!("cannot write to the log of the job: {error}"))?;
+        match is_too_late(until) {
+            true => Err("the job could not be submitted in time, and nothing was started".into()),
+            false => Ok(()),
+        }
     }
 
     fn reason_to_stop(&self) -> Option<String> {
@@ -226,11 +275,13 @@ impl Job {
         self.own.record.waited_ms.get_or_insert(waited);
         self.own.record.ended_at = Some(now());
         self.own.record.result = Some(result);
-        self.own.save_end();
+        // The settings may have been changed since the job began.
+        let pool = Pool::open().unwrap_or(self.pool);
+        let tidy = || keep::tidy(&Jobs::of_pool(&pool), &pool.settings);
+        self.own.save_end(tidy);
         // The job is over, and nobody waits for this.
         drop(self.own);
-        let pool = Pool::open().unwrap_or(self.pool);
-        keep::tidy(&Jobs::of_pool(&pool), &pool.settings);
+        tidy();
     }
 
     fn carry_out(mut self, held: Held) {
@@ -240,19 +291,20 @@ impl Job {
             self.own.record.request.reason = Some(reason);
             return self.end(State::Cancelled);
         }
-        // The queue may have said something. The log is for the command.
-        let _ = self.own.empty_log();
         self.own.record.waited_ms = Some(self.submitted.elapsed().as_millis() as u64);
         self.own.record.starts();
         let started = Instant::now();
-        let status = self.run_command(&held);
+        let ended = self.run_command(&held);
         // First the place and then the end: whoever hears of the end can have the place.
-        held.release();
+        match self.own.record.is_left {
+            true => held.leave_to_the_heirs(),
+            false => held.release(),
+        }
         let record = &mut self.own.record;
         record.ran_ms = Some(started.elapsed().as_millis() as u64);
-        let result = match status {
-            _ if record.request.reason.is_some() => State::Cancelled,
-            Ok(status) => {
+        let result = match ended {
+            Ok(Ended::Stopped(result)) => result,
+            Ok(Ended::ByItself(status)) => {
                 record.exit_code = status.code();
                 record.signal = system::signal_of(status);
                 match status.success() {
@@ -272,15 +324,25 @@ impl Job {
         self.end(result);
     }
 
-    fn run_command(&mut self, held: &Held) -> io::Result<ExitStatus> {
+    /// Why the command must not go on, and what the job's result is then.
+    fn verdict(&self, ran: Duration) -> Option<(State, String)> {
+        if let Some(reason) = self.reason_to_stop() {
+            return Some((State::Cancelled, reason));
+        }
+        let (limit, source) = self.run_limit.filter(|(limit, _)| ran >= *limit)?;
+        let limit = show_limit(Some(limit));
+        Some((State::Failed, format!("after {limit} ({source})")))
+    }
+
+    fn run_command(&mut self, held: &Held) -> io::Result<Ended> {
         let mut command = std::process::Command::new(crate::system::program(&self.words[0]));
         command
             .args(&self.words[1..])
             .env_remove("MACHINE_LOCK_REQUESTER")
-            .envs(held.env())
             .stdin(Stdio::null())
             .stdout(self.own.log.try_clone()?)
             .stderr(self.own.log.try_clone()?);
+        held.tell(&mut command);
         let (mut child, group) = Group::start(&mut command, held)?;
         drop(command);
         let first = crate::system::process(child.id()).ok();
@@ -290,49 +352,67 @@ impl Job {
         let started = Instant::now();
         let (sender, ended) = channel();
         thread::spawn(move || sender.send(child.wait()));
-        let status = loop {
-            if let Ok(status) = ended.recv_timeout(look_after(started.elapsed())) {
-                break status;
+        let result = loop {
+            let ran = started.elapsed();
+            let left = self.run_limit.map(|(limit, _)| limit.saturating_sub(ran));
+            let pause = look_after(ran);
+            match ended.recv_timeout(left.map_or(pause, |left| left.min(pause))) {
+                Ok(status) => break status.map(Ended::ByItself),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(error) => break Err(io::Error::other(error)),
             }
-            if let Some(reason) = self.reason_to_stop() {
+            if let Some((result, reason)) = self.verdict(started.elapsed()) {
                 say(&format!("stopped {reason}{}", self.whose_session(&reason)));
-                self.own.record.request.reason = Some(reason);
                 // It may have been changed since the job began.
                 let settings = Pool::open().map(|pool| pool.settings);
-                stop(
-                    &group,
-                    settings.unwrap_or(self.pool.settings.clone()).stop_after,
-                );
-                break end_of(&ended);
+                let settings = settings.unwrap_or(self.pool.settings.clone());
+                self.own.record.is_left = !stop(&group, settings.stop_after);
+                self.own.record.request.reason = Some(match result {
+                    State::Failed => format!("stopped {reason}"),
+                    _ => reason,
+                });
+                break Ok(Ended::Stopped(result));
             }
         };
         group.leave();
-        status
+        result
     }
 }
 
-fn end_of(ended: &Receiver<io::Result<ExitStatus>>) -> io::Result<ExitStatus> {
-    ended
-        .recv()
-        .unwrap_or_else(|error| Err(io::Error::other(error)))
-}
-
-/// Asks all processes of the command to end, and after `patience` ends those that still live.
-pub fn stop(group: &Group, patience: Duration) {
+/// Asks all processes of the command to end, and after `patience` ends those that still live. False
+/// if some are there even then.
+pub fn stop(group: &Group, patience: Duration) -> bool {
     group.ask_to_end();
-    if !ends_within(group, patience) {
-        group.kill();
-        ends_within(group, Duration::from_secs(1));
+    if ends_within(group, patience) {
+        return true;
     }
+    group.kill();
+    ends_within(group, DYING)
 }
 
 fn ends_within(group: &Group, limit: Duration) -> bool {
     let start = Instant::now();
     while group.is_alive() {
-        if start.elapsed() >= limit {
+        let waited = start.elapsed();
+        if waited >= limit {
             return false;
         }
-        thread::sleep(Duration::from_millis(10));
+        // Most end at once, and a look can cost more than a moment.
+        let pause = (waited / 10).clamp(Duration::from_millis(5), Duration::from_millis(100));
+        thread::sleep(pause.min(limit - waited));
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_caller_that_has_given_up_gets_no_job() {
+        let until = |time: u64| is_too_late(&time.to_string().into());
+        assert!(until(now() - 1000));
+        assert!(!until(now() + 60_000));
+        assert!(is_too_late(&"soon".into()));
+    }
 }

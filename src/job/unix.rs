@@ -1,9 +1,9 @@
 //! What jobs need from Unix.
 
-use std::fs::{DirBuilder, File};
+use std::fs::{DirBuilder, File, Permissions};
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use crate::owner::Process;
 use crate::pool::Held;
-use crate::system::{process, share};
+use crate::system::{create_shared_directory, process, share, without_following_links};
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
@@ -85,6 +85,11 @@ pub fn let_go_of_the_caller() {
     }
 }
 
+/// The way to the caller, which stays open when the standard output becomes the log.
+pub fn standard_output() -> io::Result<File> {
+    Ok(io::stdout().as_fd().try_clone_to_owned()?.into())
+}
+
 /// Makes the log this process's standard output and error.
 pub fn write_to(log: &File) -> io::Result<()> {
     for stream in [1, 2] {
@@ -115,7 +120,7 @@ impl Group {
     }
 
     pub fn is_alive(&self) -> bool {
-        unsafe { libc::kill(-self.0, 0) == 0 }
+        unsafe { libc::kill(-self.0, 0) == 0 && has_a_living_process(self.0) }
     }
 
     /// TERM, which a stopped process gets only when it goes on.
@@ -159,7 +164,54 @@ pub fn signal_name(signal: i32) -> Option<&'static str> {
     })
 }
 
+/// macOS does not find those that have ended.
+#[cfg(target_os = "macos")]
+fn has_a_living_process(_group: i32) -> bool {
+    true
+}
+
+/// Linux also finds those that have ended and that nobody has asked about. In a container there may
+/// be nobody who ever does.
+#[cfg(not(target_os = "macos"))]
+fn has_a_living_process(group: i32) -> bool {
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return true;
+    };
+    let mut numbers = processes
+        .flatten()
+        .filter_map(|item| item.file_name().to_str()?.parse::<u32>().ok());
+    numbers.any(|pid| {
+        let is_in_the_group = unsafe { libc::getpgid(pid as i32) } == group;
+        // An error other than this one means that nobody can tell.
+        let has_ended = |error: io::Error| error.kind() == io::ErrorKind::NotFound;
+        is_in_the_group && !process(pid).is_err_and(has_ended)
+    })
+}
+
+/// The directory of all jobs. Whoever may write to the pool can make a folder in it, and nobody can
+/// remove or rename those of others.
+pub fn create_directory_of_jobs(path: &Path) -> io::Result<()> {
+    create_shared_directory(path)?;
+    let directory = without_following_links(File::options().read(true)).open(path)?;
+    let data = directory.metadata()?;
+    let mode = data.mode() & 0o7777;
+    if data.uid() == unsafe { libc::geteuid() } && mode & 0o1000 == 0 {
+        // A file system without modes is no reason to stop.
+        let _ = directory.set_permissions(Permissions::from_mode(mode | 0o1000));
+    }
+    Ok(())
+}
+
 /// It is an error if something is there already.
 pub fn create_closed_directory(path: &Path) -> io::Result<()> {
     DirBuilder::new().mode(0o700).create(path)
+}
+
+/// Whether this is a directory, and this user's.
+pub fn check_own_directory(path: &Path) -> io::Result<()> {
+    let data = std::fs::symlink_metadata(path)?;
+    if data.is_dir() && data.uid() == unsafe { libc::geteuid() } {
+        return Ok(());
+    }
+    Err(io::Error::other("not a directory of this user"))
 }

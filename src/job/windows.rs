@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use std::fs::{self, File};
 use std::io;
 use std::mem::{size_of, zeroed};
-use std::os::windows::io::{AsRawHandle, IntoRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, IntoRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
@@ -36,7 +36,9 @@ use windows_sys::core::BOOL;
 
 use crate::owner::Process;
 use crate::pool::Held;
-use crate::system::{keep_to_this_process, owned, set_job_limits, succeeded};
+use crate::system::{
+    create_shared_directory, keep_to_this_process, owned, set_job_limits, succeeded,
+};
 
 /// The exit status of a command that was ended from outside, as `taskkill` sets it.
 const ENDED: u32 = 1;
@@ -89,6 +91,11 @@ pub fn start_apart(command: &mut Command) -> io::Result<Child> {
 
 /// Nothing to do: `start_apart` let nothing come here.
 pub fn let_go_of_the_caller() {}
+
+/// The way to the caller, which stays open when the standard output becomes the log.
+pub fn standard_output() -> io::Result<File> {
+    Ok(io::stdout().as_handle().try_clone_to_owned()?.into())
+}
 
 /// Makes the log this process's standard output and error.
 pub fn write_to(log: &File) -> io::Result<()> {
@@ -188,7 +195,20 @@ pub fn signal_name(_signal: i32) -> Option<&'static str> {
     None
 }
 
+/// The directory of all jobs.
+pub fn create_directory_of_jobs(path: &Path) -> io::Result<()> {
+    create_shared_directory(path)
+}
+
 /// It takes its permissions from the directory above, and is an error if something is there already.
 pub fn create_closed_directory(path: &Path) -> io::Result<()> {
     fs::create_dir(path)
+}
+
+/// Whether this is a directory. Whose it is, the permissions of the pool decide here.
+pub fn check_own_directory(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path)?.is_dir() {
+        true => Ok(()),
+        false => Err(io::Error::other("not a directory")),
+    }
 }

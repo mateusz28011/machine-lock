@@ -240,7 +240,8 @@ type Rank = (bool, Reverse<i64>, usize, u64);
 
 struct Queue<'a> {
     policy: &'a Policy,
-    running: Vec<&'a Record>,
+    /// What each of them keeps others from having.
+    running: Vec<(&'a Record, &'a Need)>,
     usage: Usage<'a>,
     /// Running commands of each project.
     load: BTreeMap<&'a str, usize>,
@@ -262,7 +263,7 @@ impl<'a> Queue<'a> {
             .filter(|record| record.without_place.is_none())
         {
             match record.state {
-                State::Running => queue.run(record),
+                State::Running => queue.run(record, &record.need),
                 State::Waiting => queue.waiting.push(Waiter {
                     record,
                     passed: record.passed,
@@ -270,14 +271,30 @@ impl<'a> Queue<'a> {
                 State::Refused => {}
             }
         }
+        queue.keep_places_of_the_ended(records);
         queue.sort();
         queue
     }
 
-    fn run(&mut self, record: &'a Record) {
-        self.running.push(record);
-        self.usage.add(&record.need);
+    fn run(&mut self, record: &'a Record, need: &'a Need) {
+        self.running.push((record, need));
+        self.usage.add(need);
         *self.load.entry(&record.project).or_default() += 1;
+    }
+
+    /// What ran inside a command can go on for a while after its end. The place is taken until then,
+    /// once for all of them.
+    fn keep_places_of_the_ended(&mut self, records: &'a [Record]) {
+        let live: BTreeSet<u64> = self.running.iter().map(|(record, _)| record.id).collect();
+        let mut kept = BTreeSet::new();
+        for record in records {
+            match &record.inside {
+                Some(outer) if live.contains(&outer.id) => {}
+                Some(outer) if kept.insert(outer.id) => self.run(record, &outer.need),
+                Some(outer) => self.running.push((record, &outer.need)),
+                None => {}
+            }
+        }
     }
 
     fn may_be_passed(&self, waiter: &Waiter) -> bool {
@@ -342,7 +359,7 @@ impl<'a> Queue<'a> {
                 waiter.passed = waiter.passed.saturating_add(1);
             }
         }
-        self.run(granted);
+        self.run(granted, &granted.need);
         self.sort();
         granted
     }
@@ -373,9 +390,11 @@ impl<'a> Queue<'a> {
             return (text, Vec::new());
         }
         let running_with = |wanted: &Need| -> Vec<u64> {
-            let in_the_way = |record: &&&Record| compete(wanted, &record.need);
-            let ids = self.running.iter().filter(in_the_way);
-            ids.map(|record| record.id).collect()
+            let ids = self.running.iter().filter_map(|(record, need)| {
+                let is_in_the_way = compete(wanted, need);
+                is_in_the_way.then_some(record.id)
+            });
+            ids.collect()
         };
         if self.usage.exclusive {
             let text = "a command runs alone on the machine";
@@ -413,6 +432,7 @@ impl<'a> Queue<'a> {
 mod tests {
     use super::*;
     use crate::options::{Options, parse_need};
+    use crate::record::Outer;
 
     fn policy(resources: &str, settings: &str) -> Policy {
         let Need::Use(amounts) = parse_need(resources).unwrap() else {
@@ -445,7 +465,7 @@ mod tests {
         policy
     }
 
-    /// One command per line: `ID STATE NEED [prio=N] [passed=N] [in=PROJECT]`.
+    /// One command per line: `ID STATE NEED [prio=N] [passed=N] [in=PROJECT] [inside=ID:NEED]`.
     fn records(text: &str) -> Vec<Record> {
         let record = |line: &str| {
             let mut words = line.split_whitespace();
@@ -470,6 +490,7 @@ mod tests {
                 owner: None,
                 pid: 1,
                 without_place: None,
+                inside: None,
                 queued_at: 0,
                 granted_at: None,
                 reason: None,
@@ -480,6 +501,12 @@ mod tests {
                     ("prio", number) => record.priority = number.parse().unwrap(),
                     ("passed", number) => record.passed = number.parse().unwrap(),
                     ("in", project) => record.project = project.into(),
+                    ("inside", outer) => {
+                        let (id, need) = outer.split_once(':').unwrap();
+                        let (id, need) = (id.parse().unwrap(), parse_need(need).unwrap());
+                        record.without_place = Some(format!("inside {id}"));
+                        record.inside = Some(Outer { id, need });
+                    }
                     _ => panic!("no word {word}"),
                 }
             }
@@ -597,6 +624,17 @@ mod tests {
             ("arrival does not look at projects", "slots=2", "",
                 "1 runs slots=1 in=a\n 2 waits slots=1 in=a\n 3 waits slots=1 in=b", &[2], ""),
 
+            // One inside the other.
+            ("what runs inside another command takes nothing more", "slots=2", "",
+                "1 runs slots=1\n 2 runs slots=1 inside=1:slots=1\n 3 waits slots=1", &[3], ""),
+            ("once that has ended it keeps the whole place", "slots=2,gpu=1", "",
+                "2 runs slots=1 inside=1:exclusive\n 3 waits gpu=1", &[], ""),
+            ("but only once, however many there are", "slots=3", "",
+                "2 runs slots=1 inside=1:slots=2\n 3 runs slots=1 inside=1:slots=2\n 4 waits slots=1\n \
+                 5 waits slots=1", &[4], ""),
+            ("an exclusive command waits for the last one", "slots=2", "",
+                "3 runs slots=1 inside=1:slots=1\n 4 waits exclusive", &[], ""),
+
             // Settings that changed meanwhile.
             ("less than what is in use: nothing starts", "slots=2", "",
                 "1 runs slots=1\n 2 runs slots=1\n 3 runs slots=1\n 4 waits slots=1", &[], ""),
@@ -660,6 +698,8 @@ mod tests {
                 1, "others come first", &[3]),
             ("cores=8", "backfill max=1", "1 runs cores=6\n 2 waits cores=5\n 3 waits cores=4 passed=1\n 4 waits cores=1",
                 2, "others come first", &[3]),
+            ("slots=2", "", "2 runs slots=1 inside=1:exclusive\n 3 runs slots=1 inside=1:exclusive\n 4 waits slots=1",
+                0, "a command runs alone on the machine", &[2, 3]),
             ("slots=all", "", "1 waits slots=1\n 2 waits exclusive",
                 0, "the queue is paused: slots is set to 0", &[]),
             ("slots=2,gpu=all", "", "1 waits gpu=1", 0, "gpu is set to 0", &[]),

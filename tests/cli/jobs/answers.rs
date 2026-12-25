@@ -106,6 +106,58 @@ fn json_is_one_object_with_fields_that_stay() {
 }
 
 #[test]
+fn with_json_a_refusal_is_an_object_too() {
+    let place = Place::with("slots 1");
+    let first = place.hold(&[], "first");
+    let cases = [
+        (&["--try"][..], 4, "no room now · 0 ahead · needs slots=1, "),
+        (&["--use", "slots=2"], 2, "it asks for slots=2, and there "),
+    ];
+    for (options, status, reason) in cases {
+        let answer = place.answer(&[&["run", "--json"], options, &["program"]].concat());
+        assert_eq!(answer.status, Some(status), "{answer:?}");
+        let json: Value = serde_json::from_str(&answer.text).expect("one object");
+        assert_eq!(
+            (&json["id"], &json["state"]),
+            (&Value::Null, &"refused".into())
+        );
+        let text = json["reason"].as_str().unwrap();
+        assert!(text.starts_with(reason), "{text}");
+    }
+    place.let_go("first", first);
+}
+
+#[test]
+fn a_broken_settings_file_takes_nobody_the_control_over_a_job() {
+    let place = Place::for_jobs();
+    let mut job = place.hold_job(&[], "job");
+    std::fs::write(place.pool.join("settings.toml"), "slots = many").unwrap();
+    let ask = |words: &[&str]| {
+        let output = place.output(words);
+        let errors = String::from_utf8(output.stderr).unwrap();
+        let expected = "goes by the built-in settings\n";
+        assert!(
+            errors.contains("settings.toml: ") && errors.ends_with(expected),
+            "{words:?}: {errors}"
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        (output.status.code(), text)
+    };
+    let (status, text) = ask(&["wait", "1", "--answer-in", "0s"]);
+    assert_eq!(status, Some(75));
+    assert!(text.starts_with("job 1 running"), "{text}");
+    assert_eq!(ask(&["log", "1"]).0, Some(0));
+    let (status, text) = ask(&["status"]);
+    assert_eq!(status, Some(0));
+    assert!(text.contains("\nproblem: ") && text.contains("\n  1  slots=1  "));
+    assert_eq!(place.output(&["run", "program"]).status.code(), Some(2));
+    let (status, text) = ask(&["cancel", "1"]);
+    assert_eq!(status, Some(0));
+    assert!(text.starts_with("job 1 cancelled"), "{text}");
+    job.finish().expect(130, "cancelled");
+}
+
+#[test]
 fn an_unknown_job_is_3() {
     let place = Place::for_jobs();
     let expected = "job 12 unknown · see machine-lock status --recent\n";
@@ -249,6 +301,30 @@ fn status_lists_live_jobs_and_recent_ones_on_request() {
     assert!(ended["ended_at"].is_u64() && ended["log"].is_string());
     place.release("held");
     held.finish().expect(0, "passed");
+}
+
+#[test]
+fn the_job_that_ended_last_is_the_first_of_the_recent_ones() {
+    let place = Place::for_jobs();
+    let mut long = place.hold_job(&[], "long");
+    let short: Vec<_> = (0..20)
+        .map(|number| {
+            let command = place.run(&["--use", "gpu"], "go", &format!("short{number}"));
+            (number, Watcher::new(command))
+        })
+        .collect();
+    for (_, mut watcher) in short {
+        watcher.finish().expect(0, "passed");
+    }
+    place.release("long");
+    long.finish().expect(0, "passed");
+    let text = place.ask(&["status", "--recent"]);
+    let (_, list) = text.split_once("\nended, last first:\n").expect("a list");
+    let ids: Vec<u64> = list
+        .lines()
+        .map(|line| line.split_whitespace().next().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!((ids[0], ids.len()), (1, 20), "{text}");
 }
 
 #[test]

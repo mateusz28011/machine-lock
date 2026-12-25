@@ -2,6 +2,9 @@
 
 use std::time::Duration;
 
+/// A year. The clocks of the systems cannot count to every number that can be written.
+const LONGEST: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 /// `90s`, `5m`, `1.5h`.
 pub fn parse(text: &str) -> Result<Duration, String> {
     let number = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
@@ -18,9 +21,12 @@ pub fn parse(text: &str) -> Result<Duration, String> {
     };
     // Digits and a point only: parsing alone would accept "inf" and "1e3".
     let number = number.parse::<f64>().ok().filter(|_| plain(number));
-    number
-        .and_then(|number| Duration::try_from_secs_f64(number * seconds).ok())
-        .ok_or_else(|| not_a_duration(text))
+    let number = number.ok_or_else(|| not_a_duration(text))?;
+    let time = Duration::try_from_secs_f64(number * seconds).ok();
+    time.filter(|time| *time <= LONGEST).ok_or_else(|| {
+        let longest = show_limit(Some(LONGEST));
+        format!("'{text}' is too long: at most {longest}")
+    })
 }
 
 /// The same, or `none` for no limit.
@@ -91,12 +97,20 @@ mod tests {
             parse("90").unwrap_err(),
             "'90' needs a unit: 90s, 90m or 90h"
         );
-        let long = "99999999999999999999999h";
         for text in [
-            "", "s", "soon", "-1s", "1e3s", "infs", ".s", "5min", "1h30m", long,
+            "", "s", "soon", "-1s", "1e3s", "infs", ".s", "5min", "1h30m",
         ] {
             let error = parse(text).unwrap_err();
             assert!(error.contains("is no duration"), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn what_no_clock_can_count_is_refused() {
+        assert!(parse("8760h").is_ok());
+        for text in ["8761h", "4000000000000h", "99999999999999999999999h"] {
+            let expected = format!("'{text}' is too long: at most 8760h");
+            assert_eq!(parse(text).unwrap_err(), expected);
         }
     }
 }

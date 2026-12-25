@@ -85,6 +85,7 @@ MACHINE_LOCK_ANSWER_IN as --answer-in, MACHINE_LOCK_REQUESTER process that the c
 const HELP_SETTINGS: &str = "\
 Settings hold for everybody in the pool. `machine-lock settings` lists them with their values, and
 `machine-lock set NAME VALUE` changes one at once, also for commands that wait already.
+`machine-lock unset NAME` takes one out of the file, so that its default counts again.
 
   resources.NAME       how much there is: of slots, cores, memory (in GB), gpu, or any other name.
                        The first three can be auto. `machine-lock set slots 0` pauses the queue
@@ -94,7 +95,9 @@ Settings hold for everybody in the pool. `machine-lock settings` lists them with
   defaults.use         what a command asks for if nobody says more, such as slots=1 or exclusive
   defaults.timeout     how long a command waits in the queue before it gives up
   defaults.answer_in   how long `run` and `wait` take at most before they answer
+  defaults.run_limit   how long a job may run before it is ended and counts as failed
   jobs.overcommit      how many build jobs a core gets when all slots are taken
+  jobs.memory          the GB that one build job is thought to need; more memory, more jobs
   jobs.variables       the variables that tell a command how many build jobs to start
   jobs.stop_after      how long a cancelled job has to end by itself before it is killed
   answer.lines         lines of output in the answer about a job that failed
@@ -168,7 +171,11 @@ fn command_of(
 /// The options and the words of a command that is wrapped.
 fn parse(args: &[OsString]) -> Result<(Options, Vec<OsString>), String> {
     let mut options = Options::default();
-    let words = command_of(args, |given| options.take(given))?;
+    let words = command_of(args, |given| match given.name {
+        // Whoever wraps a command sees it run and can stop it.
+        options::RUN_LIMIT => Err(format!("{} is only for `machine-lock run`", given.name)),
+        _ => options.take(given),
+    })?;
     Ok((options, words))
 }
 
@@ -185,13 +192,27 @@ fn resolve(options: &Options, words: &[OsString]) -> Result<(Pool, Request), Str
     Ok((pool, request))
 }
 
-/// The number of jobs for a command that runs without the pool, also if the pool is unusable.
-fn jobs(options: &Options, words: &[OsString]) -> u64 {
+/// The pool for somebody who starts nothing. What runs already must stay under control, whatever
+/// somebody wrote into the settings.
+fn open_for_control() -> Result<Pool, String> {
+    let pool = Pool::open_with_any_settings()?;
+    if let Some(problem) = &pool.problem {
+        say(&format!(
+            "{problem}; until that is mended this goes by the built-in settings"
+        ));
+    }
+    Ok(pool)
+}
+
+/// The number of jobs for a command that runs without the pool, also if the pool is unusable. None
+/// if it asks for nothing: then the number is for what it starts.
+fn jobs(options: &Options, words: &[OsString]) -> Option<u64> {
     match resolve(options, words) {
-        Ok((pool, request)) => pool.settings.jobs(&request.need),
+        Ok((_, request)) if request.need.is_nothing() => None,
+        Ok((pool, request)) => Some(pool.settings.jobs(&request.need)),
         Err(_) => {
             let settings = ledger::built_in_settings();
-            settings.jobs(&settings.need)
+            Some(settings.jobs(&settings.need))
         }
     }
 }
@@ -225,8 +246,10 @@ fn run(options: &Options, words: &[OsString]) -> Result<End, String> {
         .args(&words[1..])
         .env_remove("MACHINE_LOCK_REQUESTER");
     if is_off()? {
-        if variable("MACHINE_LOCK_JOBS").is_none() {
-            command.env("MACHINE_LOCK_JOBS", jobs(options, words).to_string());
+        if variable("MACHINE_LOCK_JOBS").is_none()
+            && let Some(jobs) = jobs(options, words)
+        {
+            command.env("MACHINE_LOCK_JOBS", jobs.to_string());
         }
         return Ok(system::run_without_lock(command));
     }
@@ -238,6 +261,10 @@ fn run(options: &Options, words: &[OsString]) -> Result<End, String> {
     request.owner = owner::find().ok().flatten();
 
     let supervisor = Supervisor::new(requester)?;
+    if request.need.is_nothing() {
+        let held = pool.enter_for_nothing(&request)?;
+        return Ok(start(supervisor, command, held));
+    }
     if !request.only_now {
         return wait_and_run(&pool, &request, supervisor, command);
     }
@@ -252,7 +279,7 @@ fn start(supervisor: Supervisor, mut command: Command, held: Held) -> End {
         let text = "the process that asked for the command is gone";
         return End::Failed(129, text.to_owned());
     }
-    command.envs(held.env());
+    held.tell(&mut command);
     supervisor.run(command, held)
 }
 
@@ -307,22 +334,29 @@ fn explain(args: &[OsString]) -> Result<End, String> {
         }
     };
     let (pool, request) = resolve(&options.common, &words)?;
-    let now = match pool.outer(&request)? {
-        Some(outer) => format!("it would run at once, inside command {}", outer.id),
-        None => match pool.would_wait(&request)? {
-            Some(waiting) => {
-                let what = match request.only_now {
-                    true => "end at once with status 4",
-                    false => "wait",
-                };
-                format!("it would {what} · {}", report::why(&waiting))
-            }
-            None => "it would start at once".to_owned(),
-        },
+    let is_off = is_off()?;
+    let outer = match is_off {
+        true => None,
+        false => pool.outer(&request)?.map(|outer| outer.id),
     };
-    let mut text = report::explain(&pool, &request, &now);
+    let now = if is_off {
+        "it would start at once, without a place (MACHINE_LOCK=off)".to_owned()
+    } else if let Some(outer) = outer {
+        format!("it would run at once, inside command {outer}")
+    } else if request.need.is_nothing() {
+        "it would start at once, without a place".to_owned()
+    } else if let Some(waiting) = pool.would_wait(&request)? {
+        let what = match request.only_now {
+            true => "end at once with status 4",
+            false => "wait",
+        };
+        format!("it would {what} · {}", report::why(&waiting))
+    } else {
+        "it would start at once".to_owned()
+    };
+    let mut text = report::explain(&pool, &request, outer.is_some(), &now);
     if is_job {
-        text += &format!("\n{}", job::explain(&options, &pool)?);
+        text += &format!("\n{}", job::explain(&options, &pool, &request, outer)?);
     }
     Ok(print(&text))
 }
@@ -352,7 +386,7 @@ fn flags<const N: usize>(
 
 fn status(args: &[OsString]) -> Result<End, String> {
     let [json, recent] = flags("status", args, ["--json", "--recent"])?;
-    let pool = Pool::open()?;
+    let pool = open_for_control()?;
     let snapshot = pool.snapshot()?;
     let jobs = Jobs::of_pool(&pool);
     let recent = recent.then(|| job::recent(&jobs, &snapshot));
@@ -377,11 +411,25 @@ fn set(words: &[String]) -> Result<End, String> {
         return Err(wrong_usage("set needs the name of a setting and a value"));
     };
     let name = Pool::open()?.set(name, value)?;
-    let pool = Pool::open()?;
-    let rows = pool.settings.rows();
+    print_setting(&name)
+}
+
+fn unset(words: &[String]) -> Result<End, String> {
+    let [_, name] = words else {
+        return Err(wrong_usage("unset needs the name of a setting"));
+    };
+    let name = Pool::open()?.unset(name)?;
+    print_setting(&name)
+}
+
+/// The value that counts now.
+fn print_setting(name: &str) -> Result<End, String> {
+    let rows = Pool::open()?.settings.rows();
     let row = rows.iter().find(|row| row.name == name);
-    let value = row.map(|row| row.value.to_string()).unwrap_or_default();
-    Ok(print(&format!("{name} = {value}")))
+    Ok(print(&match row {
+        Some(row) => format!("{name} = {}", row.value),
+        None => format!("{name} is gone"),
+    }))
 }
 
 fn priority(words: &[String]) -> Result<End, String> {
@@ -402,8 +450,9 @@ fn priority(words: &[String]) -> Result<End, String> {
 }
 
 /// The words that are no programs when they come first.
-const OWN_WORDS: [&str; 10] = [
-    "run", "wait", "log", "cancel", "status", "settings", "set", "priority", "explain", "help",
+const OWN_WORDS: [&str; 11] = [
+    "run", "wait", "log", "cancel", "status", "settings", "set", "unset", "priority", "explain",
+    "help",
 ];
 
 /// The help that the first words ask for, if they do.
@@ -414,7 +463,7 @@ fn help(first: &str, second: &str) -> Option<&'static str> {
     {
         return None;
     }
-    let is_about_settings = |word: &str| matches!(word, "settings" | "set");
+    let is_about_settings = |word: &str| matches!(word, "settings" | "set" | "unset");
     match is_about_settings(first) || is_about_settings(second) {
         true => Some(HELP_SETTINGS),
         false => Some(HELP),
@@ -438,6 +487,7 @@ fn dispatch(words: &[OsString]) -> Result<End, String> {
         "status" => status(args),
         "settings" => settings(args),
         "set" => set(&texts),
+        "unset" => unset(&texts),
         "priority" => priority(&texts),
         "explain" => explain(args),
         job::SUPERVISE => {

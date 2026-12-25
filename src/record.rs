@@ -16,6 +16,14 @@ pub enum State {
     Refused,
 }
 
+/// The command in whose place another one runs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Outer {
+    pub id: u64,
+    /// What it has. When it ends first, whoever still runs inside keeps this until they have ended.
+    pub need: Need,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
     pub id: u64,
@@ -37,9 +45,12 @@ pub struct Record {
     pub owner: Option<Owner>,
     /// The machine-lock that speaks for the command.
     pub pid: u32,
-    /// Why it runs without a place of its own. Then it counts for nothing in the pool.
+    /// Why it runs without a place of its own. Then it counts for nothing in the pool, but see
+    /// `Outer`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub without_place: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside: Option<Outer>,
     /// Times are in milliseconds since 1970 and only for people: nothing is decided by them.
     pub queued_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

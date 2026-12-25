@@ -9,7 +9,7 @@ use super::support::Watcher;
 use crate::support::{Job, Place, wait_until};
 
 /// Has `outer` run these words, which are a call of the tool.
-fn around(mut outer: Command, inner: &Command) -> Command {
+pub fn around(mut outer: Command, inner: &Command) -> Command {
     outer.arg(inner.get_program()).args(inner.get_args());
     outer
 }
@@ -183,6 +183,31 @@ fn a_job_does_not_outlive_the_command_in_whose_place_it_runs() {
         .succeed();
 }
 
+/// On Windows an inner job is in the job object of the outer one, together with its supervisor. So it
+/// can be killed before that has cancelled it.
+pub fn assert_ended_with_the_outer_one(place: &Place, id: u64) {
+    let status = place.wait(id).status;
+    let is_killed = cfg!(windows) && status == Some(125);
+    assert!(status == Some(130) || is_killed, "{status:?}");
+}
+
+#[test]
+fn a_place_is_taken_until_also_the_last_job_inside_has_ended() {
+    let place = Place::with("slots 2\njobs.stop_after 0.5s");
+    let outer = place.run(&["--exclusive"], "launch", "outer");
+    let inner = place.run(&["--outlive-session"], "stubborn", "inner");
+    let mut outer = Watcher::new(around(outer, &inner));
+    place.wait_for("inner", if cfg!(unix) { "ready" } else { "started" });
+    let (mut next, _) = place.queue_up(&["--exclusive"], "go", "next");
+    place.answer(&["cancel", "1"]).expect(0, "job 1 cancelled");
+    outer.finish().expect(130, "cancelled");
+    next.succeed();
+    // The inner one was still there for a while and wrote down the time.
+    let last_beat = place.last_beat("inner");
+    assert!(last_beat < place.wait_for("next", "started").time);
+    assert_ended_with_the_outer_one(&place, 2);
+}
+
 #[test]
 fn a_wrapped_command_inside_a_job_runs_in_its_place() {
     let place = Place::with("slots 1");
@@ -237,6 +262,12 @@ fn off_runs_a_job_without_a_place() {
     assert_ne!(place.told("off", "MACHINE_LOCK_JOBS"), "");
     place.release("off");
     off.finish().expect(0, "passed");
+    let mut command = place.tool();
+    command.env("MACHINE_LOCK", "off");
+    command.args(["explain", "run", "--exclusive", "program"]);
+    let text = Watcher::new(command).finish().text;
+    let now = "now         it would start at once, without a place (MACHINE_LOCK=off)";
+    assert_eq!(text.lines().nth(4), Some(now));
     place.let_go("first", first);
 }
 
@@ -277,15 +308,24 @@ fn explain_says_when_run_answers_and_with_whom_the_job_ends() {
     };
     let text = lines(&["explain", "run", "--label", "x", "program"]);
     assert_eq!(text[4], "now         it would start at once");
+    assert_eq!(text[5], "run limit   none  (the default)");
     let answers = "answers     after 9m 0s at the latest  (defaults.answer_in)";
-    assert_eq!(text[5], answers);
-    assert!(text[6].starts_with("ends with   "), "{text:?}");
-    assert!(text[6].ends_with(&format!(" {}", std::process::id())));
-    let options = ["--outlive-session", "--answer-in", "none", "program"];
+    assert_eq!(text[6], answers);
+    assert!(text[7].starts_with("ends with   "), "{text:?}");
+    assert!(text[7].ends_with(&format!(" {}", std::process::id())));
+    let options = [
+        "--outlive-session",
+        "--answer-in",
+        "none",
+        "--run-limit",
+        "30m",
+        "program",
+    ];
     let text = lines(&[&["explain", "run"][..], &options].concat());
     assert_eq!(
         text[5..],
         [
+            "run limit   30m  (the command line)",
             "answers     when the job has ended  (the command line)",
             "ends with   nobody  (--outlive-session)"
         ]
@@ -293,6 +333,20 @@ fn explain_says_when_run_answers_and_with_whom_the_job_ends() {
     assert_eq!(lines(&["explain", "program"]).len(), 5);
     assert_eq!(lines(&["explain", "--", "run"]).len(), 5);
     assert!(place.jobs().is_empty());
+
+    // Inside another command the job ends with that, whatever its options say.
+    let mut inner = place.tool();
+    inner.args(["explain", "run", "--outlive-session", "program"]);
+    let outer = place.run(&[], "launch", "outer");
+    Watcher::new(around(outer, &inner))
+        .finish()
+        .expect(0, "passed");
+    let log = place.answer(&["log", "1"]).text;
+    assert!(log.contains("\nnow         it would run at once, inside command 1\n"));
+    assert!(
+        log.contains("\nends with   command 1, around it\n"),
+        "{log}"
+    );
 }
 
 /// Starts this many jobs at once in a pool with `slots`, and returns them when as many run as can.

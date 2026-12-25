@@ -16,8 +16,9 @@ use std::ptr::null;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING, ERROR_INVALID_PARAMETER, ERROR_SHARING_VIOLATION,
-    FILETIME, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
+    ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
+    ERROR_SHARING_VIOLATION, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -126,17 +127,22 @@ fn start_time(process: HANDLE) -> Option<u64> {
 /// system refuses to tell.
 pub fn process(pid: u32) -> io::Result<Relative> {
     let nobody = || io::Error::from(io::ErrorKind::NotFound);
-    let process = open_process(pid).map_err(|error| {
-        // What the system says about a number that no process has.
-        let is_unknown = error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32);
-        if is_unknown { nobody() } else { error }
-    })?;
+    // Any other error is about the asking and says nothing about the process.
+    let nobody_if = |code: u32| {
+        move |error: io::Error| match error.raw_os_error() == Some(code as i32) {
+            true => nobody(),
+            false => error,
+        }
+    };
+    // What the system says about a number that no process has.
+    let process = open_process(pid).map_err(nobody_if(ERROR_INVALID_PARAMETER))?;
     // Somebody may still have a handle of one that has ended.
     if unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_OBJECT_0 {
         return Err(nobody());
     }
     let start = start_time(process.as_raw_handle()).ok_or_else(io::Error::last_os_error)?;
-    let entry = entry_of(pid).map_err(|_| nobody())?;
+    // It is not in the list any more if it has just ended.
+    let entry = entry_of(pid).map_err(nobody_if(ERROR_NO_MORE_FILES))?;
     let name = entry.szExeFile.split(|unit| *unit == 0).next().unwrap();
     Ok(Relative {
         process: Process { pid, start },
