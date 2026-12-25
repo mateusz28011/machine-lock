@@ -6,8 +6,9 @@ use std::time::Duration;
 use crate::ledger::now;
 use crate::options::{Need, Options, RUN_LIMIT};
 use crate::owner::Owner;
-use crate::project::{Project, best};
+use crate::project::Project;
 use crate::record::{Record, State};
+use crate::rules::Search;
 use crate::settings::Settings;
 
 /// A pass reads the records of everybody, so a very long command line is cut in them.
@@ -49,15 +50,10 @@ impl Request {
         words: &[String],
         folder: &Path,
     ) -> Result<Self, String> {
-        let project = Project::of(folder);
+        let mut search = Search::new(settings, settings_file.to_owned(), Some(folder.to_owned()));
+        let found = search.command(words)?;
         let mut places = vec![("the command line".to_owned(), options.clone())];
-        let place = |key: &str, file: &Path| format!("\"{key}\" in {}", file.display());
-        if let Some((rule, file)) = project.rule(words)? {
-            places.push((place(&rule.key, file), rule.options));
-        }
-        if let Some(rule) = best(&settings.commands, words) {
-            places.push((place(&rule.key, settings_file), rule.options.clone()));
-        }
+        places.extend(found.into_iter().flat_map(|found| found.says));
 
         let default = || DEFAULT.to_owned();
         let need = first(&places, |options| options.need.clone());
@@ -80,7 +76,7 @@ impl Request {
             label: label.map(|(label, _)| label.chars().take(LONGEST_LABEL).collect()),
             sources: [need_from, priority_from, timeout_from, run_limit_from],
             own_need,
-            project: project.root.to_string_lossy().into_owned(),
+            project: Project::of(folder).root.to_string_lossy().into_owned(),
             folder: folder.to_string_lossy().into_owned(),
             words: words.to_vec(),
             job: false,

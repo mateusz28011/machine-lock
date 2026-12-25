@@ -25,8 +25,10 @@ repository, and every agent there runs the plain command from then on:
 "cargo bench" = "--exclusive"
 ```
 
-The words are the first ones of the command, as agents type it. What you write **replaces** the slot that
-a command asks for by default, so jobs with `cores=1` run side by side until the cores are used up.
+The words are the first ones of the command, as agents type it. Variables, `env`, `timeout 900`, `bash` or
+`sh -c` in front change nothing, and a script goes by its path in the repository. What you write
+**replaces** the slot that a command asks for by default, so jobs with `cores=1` run side by side until the
+cores are used up.
 
 | What you see | What to write |
 |---|---|

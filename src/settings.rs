@@ -35,6 +35,7 @@ const KNOWN: [(&str, &str); 16] = [
     ("answer", "keep_days"),
     ("answer", "keep_mb"),
     ("rules", "wrappers"),
+    ("rules", "interpreters"),
 ];
 
 /// What the machine has, for the values that are `auto`.
@@ -81,6 +82,8 @@ pub struct Settings {
     pub keep_mb: u64,
     /// The programs that only start another one, so that a rule counts for that one too.
     pub wrappers: Vec<String>,
+    /// The programs that run a script. A rule for the script counts for them too.
+    pub interpreters: Vec<String>,
     pub commands: Vec<Rule>,
     /// The resources whose capacity is the machine's.
     auto: BTreeSet<String>,
@@ -145,6 +148,11 @@ impl Settings {
                 "doas",
                 "xargs",
                 "rtk",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            interpreters: [
+                "sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3",
             ]
             .map(str::to_owned)
             .to_vec(),
@@ -238,11 +246,8 @@ impl Settings {
             ("answer", "lines") => self.lines = whole(value)? as usize,
             ("answer", "keep_days") => self.keep_days = whole(value)?,
             ("answer", "keep_mb") => self.keep_mb = whole(value)?,
-            ("rules", "wrappers") => {
-                let allowed = |c: char| !(c.is_whitespace() || c == '/' || c == '\\');
-                self.wrappers =
-                    names(value, allowed).ok_or("must be a list of names of programs")?;
-            }
+            ("rules", "wrappers") => self.wrappers = programs(value)?,
+            ("rules", "interpreters") => self.interpreters = programs(value)?,
             _ => return Ok(false),
         }
         Ok(true)
@@ -395,6 +400,7 @@ impl Settings {
             json!(self.keep_days),
             json!(self.keep_mb),
             json!(self.wrappers),
+            json!(self.interpreters),
         ];
         for ((section, key), value) in KNOWN.into_iter().zip(values) {
             rows.push(self.row(section, key, value));
@@ -465,6 +471,11 @@ fn above_zero(value: &Value) -> Result<f64, String> {
 fn whole(value: &Value) -> Result<u64, String> {
     let number = value.as_integer().and_then(|n| u64::try_from(n).ok());
     number.ok_or("must be a whole number from 0 up".to_owned())
+}
+
+fn programs(value: &Value) -> Result<Vec<String>, String> {
+    let allowed = |c: char| !(c.is_whitespace() || c == '/' || c == '\\');
+    names(value, allowed).ok_or("must be a list of names of programs".to_owned())
 }
 
 /// A list, or a text with commas, which is easier to give to `set`.
@@ -561,6 +572,7 @@ mod tests {
             variables = ["MAKE_JOBS"]
             [rules]
             wrappers = ["env", "my-timer"]
+            interpreters = ["bash", "python3.12"]
             [commands]
             "cargo bench" = "--exclusive"
             [later]
@@ -585,6 +597,11 @@ mod tests {
             ("jobs.overcommit", "1.0", "settings.toml"),
             ("jobs.variables", "[\"MAKE_JOBS\"]", "settings.toml"),
             ("rules.wrappers", "[\"env\",\"my-timer\"]", "settings.toml"),
+            (
+                "rules.interpreters",
+                "[\"bash\",\"python3.12\"]",
+                "settings.toml",
+            ),
             ("commands.cargo bench", "\"--exclusive\"", "settings.toml"),
         ] {
             let expected = (value.to_owned(), source.to_owned());
@@ -614,6 +631,7 @@ mod tests {
             ("jobs.memory = \"much\"", "jobs.memory must be a number"),
             ("jobs.variables = [\"A=B\"]", "jobs.variables must be"),
             ("rules.wrappers = [\"a b\"]", "rules.wrappers must be"),
+            ("rules.interpreters = 1", "rules.interpreters must be"),
             (
                 "rules.wrappers = \"/usr/bin/env\"",
                 "rules.wrappers must be",

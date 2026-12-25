@@ -1,11 +1,13 @@
 //! What a project says about its commands, in `.machine-lock.toml`.
 
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 
 use toml_edit::DocumentMut;
 
 use crate::files;
 use crate::options::Options;
+use crate::shell;
 
 const FILE: &str = ".machine-lock.toml";
 
@@ -31,26 +33,46 @@ impl Rule {
         })
     }
 
-    /// How many words of the command the rule names, or nothing if it is about others.
-    fn matches(&self, command: &[String]) -> Option<usize> {
+    /// How many words of the command the rule names, and whether as they are typed. Nothing if it is
+    /// about others. The files that it names are in `folder`.
+    fn matches(&self, command: &Candidate, folder: &Path) -> Option<(usize, bool)> {
         let words = || self.key.split_whitespace();
         let count = words().count();
-        let same = count <= command.len() && words().zip(command).all(|(a, b)| a == b);
-        same.then_some(count)
+        let first = words().next()?;
+        let is_typed = first == command.words[0];
+        let is_same_file = || command.file.is_some() && command.file == shell::path(folder, first);
+        let is_same = count <= command.words.len()
+            && words().zip(command.words).skip(1).all(|(a, b)| a == b)
+            && (is_typed || is_same_file());
+        is_same.then_some((count, is_typed))
     }
 }
 
-/// The rule that names the most words of the command.
-pub fn best<'a>(rules: &'a [Rule], command: &[String]) -> Option<&'a Rule> {
-    let matching = rules.iter().filter(|rule| rule.matches(command).is_some());
-    matching.max_by_key(|rule| rule.matches(command))
+/// A command as the rules are compared with it.
+pub struct Candidate<'a> {
+    pub words: &'a [String],
+    /// The first word, if it is a path. Then it can be written in many ways.
+    pub file: Option<PathBuf>,
+}
+
+/// The rule that names the most words of the command. Its files are in `folder`.
+pub fn best<'a>(rules: &'a [Rule], command: &Candidate, folder: &Path) -> Option<&'a Rule> {
+    let fits = |rule: &&Rule| rule.matches(command, folder).is_some();
+    let matching = rules.iter().filter(fits);
+    matching.max_by_key(|rule| rule.matches(command, folder))
 }
 
 pub struct Project {
     /// The root of the repository, or the folder itself where there is none.
     pub root: PathBuf,
     /// The files with rules, the nearest first.
-    files: Vec<PathBuf>,
+    files: Vec<RuleFile>,
+}
+
+struct RuleFile {
+    path: PathBuf,
+    /// Read when it is needed.
+    rules: OnceCell<Result<Vec<Rule>, String>>,
 }
 
 impl Project {
@@ -61,7 +83,10 @@ impl Project {
         for directory in folder.ancestors() {
             let file = directory.join(FILE);
             if file.is_file() {
-                files.push(file);
+                files.push(RuleFile {
+                    path: file,
+                    rules: OnceCell::new(),
+                });
             }
             // In a second worktree and in a submodule this is a file.
             if directory.join(".git").exists() {
@@ -74,18 +99,15 @@ impl Project {
     }
 
     /// The rule for the command from the nearest file that has one, and that file.
-    pub fn rule(&self, command: &[String]) -> Result<Option<(Rule, &Path)>, String> {
-        for file in &self.files {
-            if let Some(rule) = best(&read(file)?, command) {
-                return Ok(Some((rule.clone(), file)));
+    pub fn rule(&self, command: &Candidate) -> Result<Option<(&Rule, &Path)>, String> {
+        for RuleFile { path, rules } in &self.files {
+            let rules = rules.get_or_init(|| read(path)).as_ref();
+            let folder = path.parent().unwrap_or(path);
+            if let Some(rule) = best(rules.map_err(String::clone)?, command, folder) {
+                return Ok(Some((rule, path)));
             }
         }
         Ok(None)
-    }
-
-    /// All rules of each file, the nearest first.
-    pub fn rules(&self) -> Result<Vec<Vec<Rule>>, String> {
-        self.files.iter().map(|file| read(file)).collect()
     }
 }
 
@@ -144,8 +166,45 @@ mod tests {
             ("sh -c cargo bench", None),
         ] {
             let words: Vec<_> = command.split(' ').map(str::to_owned).collect();
-            let rule = best(&rules, &words).map(|rule| rule.key.as_str());
-            assert_eq!(rule, expected, "{command}");
+            let command = Candidate {
+                words: &words,
+                file: None,
+            };
+            let rule = best(&rules, &command, Path::new("")).map(|rule| rule.key.as_str());
+            assert_eq!(rule, expected, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_is_the_same_however_it_is_written() {
+        let rules = r#"
+            [commands]
+            "scripts/test.sh" = "--use cores=1"
+            "scripts/test.sh --all" = "--use cores=2"
+            "./scripts/test.sh" = "--use cores=3"
+            "./gradlew" = "--use cores=4"
+            "test.sh" = "--use cores=5"
+        "#;
+        let rules = parse(rules).unwrap();
+        let root = std::env::temp_dir();
+        for (path, more, expected) in [
+            ("scripts/test.sh", "", "scripts/test.sh"),
+            ("./scripts/test.sh", "", "./scripts/test.sh"),
+            // The most words come before those that are typed.
+            ("./scripts/test.sh", "--all", "scripts/test.sh --all"),
+            ("gradlew", "build", "./gradlew"),
+            ("api/../gradlew", "", "./gradlew"),
+            ("./test.sh", "", "test.sh"),
+            ("api/scripts/test.sh", "", ""),
+        ] {
+            let mut words = vec![path.to_owned()];
+            words.extend(more.split_whitespace().map(str::to_owned));
+            let command = Candidate {
+                words: &words,
+                file: shell::path(&root, path),
+            };
+            let rule = best(&rules, &command, &root).map_or("", |rule| &rule.key);
+            assert_eq!(rule, expected, "{path} {more}");
         }
     }
 

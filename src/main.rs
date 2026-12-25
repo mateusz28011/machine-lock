@@ -14,6 +14,7 @@ mod project;
 mod record;
 mod report;
 mod request;
+mod rules;
 #[cfg(unix)]
 mod run_unix;
 #[cfg(windows)]
@@ -85,6 +86,7 @@ Options of `run`:
 
 Do not set job counts: builds find theirs in MACHINE_LOCK_JOBS and in the variables of common tools.
 `--` ends the options: `machine-lock -- status` runs a program named status.
+Variables may stand before the command: `machine-lock run CI=true yarn test`.
 
 Exit status of `run` and `wait`: 0 passed, 1 failed, 2 wrong usage or an error of machine-lock, 3 no
 such job, 4 no room now (--try), 75 still waiting or running, 124 gave up waiting, 125 nobody knows,
@@ -116,8 +118,9 @@ is or who goes first. What a command asks for is settled when it joins the queue
   answer.lines         lines of output in the answer about a job that failed
   answer.keep_days     how long jobs that ended are kept, with their logs
   answer.keep_mb       how much their logs may take together; the oldest go first
-  rules.wrappers       the programs that only start another one, such as env and time: `machine-lock hook`
-                       looks at what follows
+  rules.wrappers       the programs that only start another one, such as env and time: a rule for what
+                       follows counts for them too
+  rules.interpreters   the programs that run a script: a rule for the script counts for `bash SCRIPT` too
   commands.WORDS       options for commands that begin with these words:
                        machine-lock set \"commands.cargo bench\" --exclusive
 
@@ -176,7 +179,20 @@ fn command_of(
     args: &[OsString],
     take: impl FnMut(&mut Given) -> Result<bool, String>,
 ) -> Result<Vec<OsString>, String> {
-    let words = split_args(args, Until::FirstWord, take).map_err(|error| wrong_usage(&error))?;
+    let mut words =
+        split_args(args, Until::FirstWord, take).map_err(|error| wrong_usage(&error))?;
+    let options = &args[..args.len() - words.len()];
+    // After `--` a program can have a name with `=` in it.
+    if options.last().is_none_or(|word| word != "--") {
+        while let Some((name, value)) = words
+            .first()
+            .and_then(|word| shell::assignment(word.to_str()?))
+        {
+            // It counts as if it stood before `machine-lock`. No other thread is there yet to read it.
+            unsafe { env::set_var(name, value) };
+            words.remove(0);
+        }
+    }
     match words.is_empty() {
         true => Err(wrong_usage("no command given")),
         false => Ok(words),

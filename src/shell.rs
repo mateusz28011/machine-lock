@@ -1,5 +1,8 @@
 //! Reads a text that somebody gives to a shell, as far as it takes to know which commands it starts.
 
+use std::env;
+use std::path::{Component, Path, PathBuf};
+
 /// So deep may one command be inside another. Nobody writes more, and each level takes some stack.
 const DEEPEST: usize = 40;
 
@@ -35,6 +38,51 @@ pub fn read(text: &str) -> Option<Vec<Step>> {
     };
     reader.list(false)?;
     Some(reader.steps)
+}
+
+/// The name and the value in `NAME=value`, which in front of a command sets a variable for it.
+pub fn assignment(word: &str) -> Option<(&str, &str)> {
+    let (name, value) = word.split_once('=')?;
+    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let is_name = name.chars().all(allowed) && !name.starts_with(|c: char| c.is_ascii_digit());
+    (is_name && !name.is_empty()).then_some((name, value))
+}
+
+/// The path that a word means in this folder. None if only the shell can know it.
+pub fn path(folder: &Path, word: &str) -> Option<PathBuf> {
+    let in_home = ["~", "$HOME", "${HOME}"].iter().find_map(|home| {
+        let rest = word.strip_prefix(home)?;
+        (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+    });
+    let path = match in_home {
+        Some(rest) => env::home_dir()?.join(rest.trim_start_matches('/')),
+        None if word.contains(['$', '`']) || word.starts_with(['-', '~']) => return None,
+        None => system_path(word),
+    };
+    // Goes up at `..` as `cd` does, whatever links there are.
+    let mut whole = PathBuf::new();
+    for part in folder.join(path).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                whole.pop();
+            }
+            part => whole.push(part),
+        }
+    }
+    Some(whole)
+}
+
+/// Git Bash writes `/c/work` for `C:\work`.
+fn system_path(path: &str) -> PathBuf {
+    if cfg!(windows)
+        && let Some(rest) = path.strip_prefix('/')
+        && let (drive, rest) = rest.split_once('/').unwrap_or((rest, ""))
+        && drive.len() == 1
+    {
+        return PathBuf::from(format!("{}:\\{rest}", drive.to_ascii_uppercase()));
+    }
+    PathBuf::from(path)
 }
 
 struct Reader {
@@ -526,10 +574,53 @@ mod tests {
         assert_eq!(written, ["a", "'b c'", "\"$D\"/e", "g\\ h"]);
     }
 
+    #[test]
+    fn a_variable_is_told_from_other_words() {
+        assert_eq!(assignment("CI=true"), Some(("CI", "true")));
+        assert_eq!(assignment("_a1=b=c"), Some(("_a1", "b=c")));
+        assert_eq!(assignment("A="), Some(("A", "")));
+        for word in ["CI", "=x", "1A=x", "--use=x", "a-b=x", "a/b=x", ""] {
+            assert_eq!(assignment(word), None, "{word}");
+        }
+    }
+
+    #[test]
+    fn a_path_is_known_unless_it_takes_the_shell() {
+        let (root, home) = (env::temp_dir(), env::home_dir().unwrap());
+        for (word, expected) in [
+            ("api", Some(root.join("api"))),
+            ("./api/../web/", Some(root.join("web"))),
+            ("..", root.parent().map(Path::to_owned)),
+            ("a b", Some(root.join("a b"))),
+            ("~", Some(home.clone())),
+            ("~/work", Some(home.join("work"))),
+            ("$HOME/work", Some(home.join("work"))),
+            ("${HOME}", Some(home.clone())),
+            ("$HOMES", None),
+            ("$DIR/work", None),
+            ("`pwd`", None),
+            ("~other", None),
+            ("-", None),
+        ] {
+            assert_eq!(path(&root, word), expected, "{word}");
+        }
+        let absolute = home.join("x");
+        assert_eq!(path(&root, absolute.to_str().unwrap()), Some(absolute));
+    }
+
     #[cfg(windows)]
     #[test]
-    fn a_path_of_windows_keeps_its_separators() {
+    fn paths_of_windows_are_understood() {
         let commands = show("cd C:\\a\\.b; & .\\gradlew test").unwrap();
         assert_eq!(commands, ["cd|C:\\a\\.b", ".\\gradlew|test"]);
+        let folder = Path::new("D:\\x");
+        for (word, expected) in [
+            ("/c/work/api", "C:\\work\\api"),
+            ("C:\\work", "C:\\work"),
+            ("api/web", "D:\\x\\api\\web"),
+            (".\\api", "D:\\x\\api"),
+        ] {
+            assert_eq!(path(folder, word), Some(expected.into()), "{word}");
+        }
     }
 }

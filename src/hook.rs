@@ -4,26 +4,19 @@
 //! It is never in the way: whatever it does not understand, or cannot read, passes.
 
 use std::env;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
-use crate::options::Need;
 use crate::pool::Pool;
-use crate::project::{Project, Rule, best};
-use crate::settings::Settings;
-use crate::shell::{self, Step, Word};
+use crate::rules::{Found, Search};
+use crate::shell::Word;
 
 /// A longer text passes unread, because everybody waits for this.
 const LONGEST_TEXT: usize = 100_000;
-/// So deep is `sh -c` looked into.
-const DEEPEST: usize = 5;
 /// So much of a command is shown, and so many of them.
 const LONGEST_CALL: usize = 200;
 const MOST_CALLS: usize = 5;
-
-/// The way out for somebody who knows better, in front of the command.
-const OFF: &str = "MACHINE_LOCK=off";
 
 /// What to print about an event, if anything.
 pub fn answer(event: &str) -> Option<String> {
@@ -65,15 +58,41 @@ fn refusal(text: &Value, folder: Option<PathBuf>) -> Option<String> {
         return None;
     }
     let pool = Pool::open().ok()?;
-    let found = find(text, folder, &pool.settings).ok()?;
+    let found = find(
+        text,
+        Search::new(&pool.settings, pool.settings_file(), folder),
+    )
+    .ok()?;
     (!found.is_empty()).then(|| reason(&found, &own_name()))
+}
+
+/// It is an error if the rules cannot be read.
+fn find(text: &str, mut search: Search) -> Result<Vec<Heavy>, String> {
+    let written = |words: &[Word]| {
+        let words: Vec<_> = words.iter().map(|word| word.written.as_str()).collect();
+        words.join(" ")
+    };
+    let mut all = Vec::new();
+    for (found, words) in search.text(text)? {
+        // A script that asks for nothing puts its own parts into the queue.
+        let is_heavy = |found: &Found| found.need().is_none_or(|(_, need)| !need.is_nothing());
+        if let Some(found) = found.filter(is_heavy) {
+            let (before, after) = words.split_at(found.place);
+            all.push(Heavy {
+                keys: found.keys,
+                before: written(before) + if before.is_empty() { "" } else { " " },
+                after: written(after),
+            });
+        }
+    }
+    Ok(all)
 }
 
 /// A heavy command that does not go through the queue.
 #[derive(Debug, PartialEq)]
 struct Heavy {
-    /// The words of the rule that says so.
-    key: String,
+    /// The words of the rules that say so.
+    keys: Vec<String>,
     /// The command as it is written, up to the place for `machine-lock run` and from there on.
     before: String,
     after: String,
@@ -88,11 +107,13 @@ fn reason(found: &[Heavy], program: &str) -> String {
             call.truncate(end);
             call.push('…');
         }
-        let (key, call) = (format!("`{}`", heavy.key), format!("`{call}`"));
+        let call = format!("`{call}`");
         if !calls.contains(&call) && calls.len() < MOST_CALLS {
             calls.push(call);
-            if !keys.contains(&key) {
-                keys.push(key);
+            for key in heavy.keys.iter().map(|key| format!("`{key}`")) {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
             }
         }
     }
@@ -133,225 +154,11 @@ fn own_name() -> String {
     }
 }
 
-/// It is an error if the rules cannot be read.
-fn find(text: &str, folder: Option<PathBuf>, settings: &Settings) -> Result<Vec<Heavy>, String> {
-    let mut search = Search {
-        settings,
-        folder,
-        rules: None,
-        is_off: false,
-        found: Vec::new(),
-    };
-    search.text(text, 0)?;
-    Ok(search.found)
-}
-
-struct Search<'a> {
-    settings: &'a Settings,
-    /// Where the next command runs, if that is known.
-    folder: Option<PathBuf>,
-    /// The rules of a project, and the folder for which they were looked up.
-    rules: Option<(Option<PathBuf>, Vec<Vec<Rule>>)>,
-    is_off: bool,
-    found: Vec<Heavy>,
-}
-
-impl Search<'_> {
-    fn text(&mut self, text: &str, depth: usize) -> Result<(), String> {
-        let Some(steps) = shell::read(text).filter(|_| depth <= DEEPEST) else {
-            return Ok(());
-        };
-        // Those of the shells around the current one.
-        let mut folders = Vec::new();
-        for step in steps {
-            match step {
-                Step::Open => folders.push(self.folder.clone()),
-                Step::Close => self.folder = folders.pop().flatten(),
-                Step::Command(words) => self.command(&words, depth)?,
-            }
-        }
-        Ok(())
-    }
-
-    fn command(&mut self, words: &[Word], depth: usize) -> Result<(), String> {
-        let texts: Vec<String> = words.iter().map(|word| word.text.clone()).collect();
-        let start = texts.iter().take_while(|text| is_assignment(text)).count();
-        match &texts[start..] {
-            [export, rest @ ..] if export == "export" => {
-                self.is_off = self.is_off || rest.iter().any(|word| word == OFF);
-            }
-            [cd, folder] if cd == "cd" || cd == "Set-Location" => self.enter(folder),
-            _ => {}
-        }
-        for place in places(&texts, start, &self.settings.wrappers) {
-            let rest = &texts[place..];
-            let is_off = self.is_off || texts[..place].iter().any(|word| word == OFF);
-            if is_off || name(&rest[0]) == "machine-lock" {
-                break;
-            }
-            if let Some((key, need)) = self.rule(rest)? {
-                // A script that asks for nothing puts its own parts into the queue.
-                if !need.is_some_and(|need| need.is_nothing()) {
-                    let written = |words: &[Word]| {
-                        let words: Vec<_> =
-                            words.iter().map(|word| word.written.as_str()).collect();
-                        words.join(" ")
-                    };
-                    let before = written(&words[..place]);
-                    self.found.push(Heavy {
-                        key,
-                        before: before + if place > 0 { " " } else { "" },
-                        after: written(&words[place..]),
-                    });
-                }
-                break;
-            }
-            if let Some(text) = text_for_a_shell(rest) {
-                let around = (self.folder.clone(), self.is_off);
-                self.text(text, depth + 1)?;
-                (self.folder, self.is_off) = around;
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    /// The words of the rule for a command, and what the rules say that it needs, if they do.
-    fn rule(&mut self, command: &[String]) -> Result<Option<(String, Option<Need>)>, String> {
-        let is_known = |known: &(Option<PathBuf>, _)| known.0 == self.folder;
-        if !self.rules.as_ref().is_some_and(is_known) {
-            let project = self.folder.as_deref().map(Project::of);
-            let rules = project.map_or(Ok(Vec::new()), |project| project.rules())?;
-            self.rules = Some((self.folder.clone(), rules));
-        }
-        let files = self.rules.iter().flat_map(|(_, files)| files);
-        let nearest = files.filter_map(|rules| best(rules, command)).next();
-        let of_the_pool = best(&self.settings.commands, command);
-        let mut rules = nearest.into_iter().chain(of_the_pool).peekable();
-        let Some(first) = rules.peek() else {
-            return Ok(None);
-        };
-        let key = first.key.clone();
-        Ok(Some((
-            key,
-            rules.find_map(|rule| rule.options.need.clone()),
-        )))
-    }
-
-    /// Follows a `cd`. A folder that cannot be known leaves the last one.
-    fn enter(&mut self, folder: &str) {
-        let in_home = ["~", "$HOME", "${HOME}"].iter().find_map(|home| {
-            let rest = folder.strip_prefix(home)?;
-            (rest.is_empty() || rest.starts_with('/')).then_some(rest)
-        });
-        let path = match in_home {
-            Some(rest) => env::home_dir().map(|home| home.join(rest.trim_start_matches('/'))),
-            None if folder.contains(['$', '`']) || folder.starts_with(['-', '~']) => None,
-            None => Some(system_path(folder)),
-        };
-        let Some(path) = path else { return };
-        let start = match path.is_absolute() {
-            true => PathBuf::new(),
-            false => match &self.folder {
-                Some(folder) => folder.clone(),
-                None => return,
-            },
-        };
-        self.folder = Some(join(start, &path));
-    }
-}
-
-/// Git Bash writes `/c/work` for `C:\work`.
-fn system_path(path: &str) -> PathBuf {
-    if cfg!(windows)
-        && let Some(rest) = path.strip_prefix('/')
-        && let (drive, rest) = rest.split_once('/').unwrap_or((rest, ""))
-        && drive.len() == 1
-    {
-        return PathBuf::from(format!("{drive}:\\{rest}"));
-    }
-    PathBuf::from(path)
-}
-
-/// Goes up at `..` as a shell does, so that the folder that was left is not searched for rules.
-fn join(mut folder: PathBuf, path: &Path) -> PathBuf {
-    for part in path.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                folder.pop();
-            }
-            part => folder.push(part),
-        }
-    }
-    folder
-}
-
-/// The places among the words of a command where a program can begin: the first one, and after a program
-/// that only starts another, that one. Nobody knows here which options have a value, so after an option
-/// both the next word and the one behind it can be the program.
-fn places(words: &[String], start: usize, wrappers: &[String]) -> Vec<usize> {
-    let is_wrapper = |word: &str| wrappers.iter().any(|wrapper| wrapper == name(word));
-    let mut places = Vec::new();
-    let (mut is_program_next, mut can_be_a_value) = (true, false);
-    for (place, word) in words.iter().enumerate().skip(start) {
-        if !is_program_next {
-            break;
-        }
-        // A number belongs to `timeout 600`, or to an option.
-        let is_number = word.starts_with(|c: char| c.is_ascii_digit());
-        if !places.is_empty() && (word.starts_with('-') || is_number || is_assignment(word)) {
-            // `command -v cargo` only looks for it.
-            if matches!(word.as_str(), "-v" | "-V") && words[place - 1] == "command" {
-                break;
-            }
-            can_be_a_value = word.starts_with('-') && word != "--" && !word.contains('=');
-            continue;
-        }
-        places.push(place);
-        is_program_next = can_be_a_value || is_wrapper(word);
-        can_be_a_value = false;
-    }
-    places
-}
-
-fn is_assignment(word: &str) -> bool {
-    let name = word.split_once('=').map_or("", |(name, _)| name);
-    let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    !name.is_empty() && name.chars().all(allowed) && !name.starts_with(|c: char| c.is_ascii_digit())
-}
-
-/// The name of a program without its folder.
-fn name(program: &str) -> &str {
-    let is_separator = |c| c == '/' || (cfg!(windows) && c == '\\');
-    let name = program.rsplit(is_separator).next().unwrap_or(program);
-    name.strip_suffix(".exe").unwrap_or(name)
-}
-
-/// What a shell gets to run in `sh -c TEXT`, `bash -euo pipefail -c TEXT` and the like.
-fn text_for_a_shell(words: &[String]) -> Option<&str> {
-    if !name(&words[0]).ends_with("sh") {
-        return None;
-    }
-    for (place, word) in words.iter().enumerate().skip(1) {
-        if !word.starts_with(['-', '+']) {
-            // The value of `-o`. Another word is a script.
-            match words[place - 1].ends_with('o') {
-                true => continue,
-                false => return None,
-            }
-        }
-        if !word.starts_with("--") && word.contains('c') {
-            return words.get(place + 1).map(String::as_str);
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ledger::built_in_settings;
+    use crate::project::Rule;
 
     /// The calls that take the place of what these rules refuse in a text.
     fn calls(text: &str) -> Vec<String> {
@@ -364,10 +171,13 @@ mod tests {
             ("npm run build", "--use slots=1"),
             ("./gradlew", "--use cores=6,memory=8"),
             ("scripts/verify", "--use none"),
+            ("scripts/test.sh", "--use slots=1"),
+            ("tools/bench.py", "--exclusive"),
         ] {
             settings.commands.push(Rule::parse(key, options).unwrap());
         }
-        let found = find(text, None, &settings).unwrap();
+        let search = Search::new(&settings, PathBuf::new(), None);
+        let found = find(text, search).unwrap();
         let call = |heavy: Heavy| format!("{}ML {}", heavy.before, heavy.after);
         found.into_iter().map(call).collect()
     }
@@ -405,12 +215,17 @@ mod tests {
             ("caffeinate -is cargo test", &["caffeinate -is ML cargo test"]),
             ("ls | xargs -n 1 -P 4 cargo test -p", &["xargs -n 1 -P 4 ML cargo test -p"]),
             ("ls | xargs -I {} cargo test {}", &["xargs -I {} ML cargo test {}"]),
-            // In the text for another shell.
-            ("sh -c 'cargo test'", &["ML cargo test"]),
-            ("bash -lc \"cd api && cargo test --all\"", &["ML cargo test --all"]),
-            ("bash -euo pipefail -c 'make | tail'", &["ML make"]),
-            ("time /bin/zsh -o errexit -c 'sh -c \"make all\"'", &["ML make all"]),
-            ("ls | xargs -I {} sh -c 'cargo test {}'", &["ML cargo test {}"]),
+            // In the text for another shell, which can need all of it.
+            ("sh -c 'cargo test'", &["ML sh -c 'cargo test'"]),
+            ("bash -lc \"cd api && make\" | tail", &["ML bash -lc \"cd api && make\""]),
+            ("bash -euo pipefail -c 'make | tail'", &["ML bash -euo pipefail -c 'make | tail'"]),
+            ("time zsh -o errexit -c 'sh -c \"make\"'", &["time ML zsh -o errexit -c 'sh -c \"make\"'"]),
+            ("ls | xargs -I {} sh -c 'cargo test {}'", &["xargs -I {} ML sh -c 'cargo test {}'"]),
+            // A script, however it is written.
+            ("./scripts/test.sh --all", &["ML ./scripts/test.sh --all"]),
+            ("bash scripts/test.sh", &["ML bash scripts/test.sh"]),
+            ("CI=1 bash -ex -o pipefail ./scripts/test.sh", &["CI=1 ML bash -ex -o pipefail ./scripts/test.sh"]),
+            ("timeout 900 python3 -u -W error tools/bench.py 5", &["timeout 900 ML python3 -u -W error tools/bench.py 5"]),
         ];
         for (text, expected) in cases {
             assert_eq!(calls(text), *expected, "{text}");
@@ -442,6 +257,8 @@ mod tests {
             "MACHINE_LOCK=off sh -c 'cargo test'",
             // They ask for nothing.
             "scripts/verify --all",
+            "bash ./scripts/verify",
+            "sh -c 'cd app && scripts/verify'",
             "cargo bench --no-run",
             // Only words.
             "git commit -m \"cargo test\"",
@@ -470,7 +287,12 @@ mod tests {
             "for tool in make cargo; do echo $tool; done",
             "ls # then: ; make",
             "bash scripts/ci.sh make",
-            "bash -n make",
+            "bash -n scripts/test.sh",
+            "cat scripts/test.sh",
+            "chmod +x scripts/test.sh && git add scripts/test.sh",
+            "python3 -m py_compile tools/bench.py",
+            "python3 -c 'import os; make' tools/bench.py",
+            "bash other/scripts/test.sh",
             "ssh host 'cargo test'",
             "$CARGO test",
             // Nobody can say what these are.
@@ -506,7 +328,7 @@ mod tests {
     #[test]
     fn the_reason_names_each_command_once_and_says_what_to_call() {
         let heavy = |key: &str, before: &str, after: &str| Heavy {
-            key: key.to_owned(),
+            keys: vec![key.to_owned()],
             before: before.to_owned(),
             after: after.to_owned(),
         };
@@ -534,50 +356,5 @@ mod tests {
         let text = reason(&many, "machine-lock");
         assert_eq!(text.matches("machine-lock run").count(), MOST_CALLS);
         assert_eq!(text.matches("`make`").count(), 1);
-    }
-
-    #[test]
-    fn a_cd_is_followed_as_far_as_it_can_be_known() {
-        let root = env::temp_dir();
-        let home = env::home_dir().unwrap();
-        for (text, folder) in [
-            ("cd api", root.join("api")),
-            ("cd api && cd ../web/./src", root.join("web/src")),
-            ("mkdir x; cd 'a b' || exit 1; ls", root.join("a b")),
-            ("(cd api; ls); ls", root.clone()),
-            ("x=$(cd api && pwd)", root.clone()),
-            ("sh -c 'cd api'; ls", root.clone()),
-            ("cd ~", home.clone()),
-            ("cd ~/work/api", home.join("work/api")),
-            ("cd \"$HOME/work\"", home.join("work")),
-            ("cd ${HOME}/work", home.join("work")),
-            // The last one that is known stays.
-            ("cd api; cd \"$SOMEWHERE\"", root.join("api")),
-            ("cd api; cd -; cd; cd ~other; cd a b", root.join("api")),
-            (
-                "cd api; cd $(git rev-parse --show-toplevel)",
-                root.join("api"),
-            ),
-        ] {
-            let settings = built_in_settings();
-            let mut search = Search {
-                settings: &settings,
-                folder: Some(root.clone()),
-                rules: None,
-                is_off: false,
-                found: Vec::new(),
-            };
-            search.text(text, 0).unwrap();
-            assert_eq!(search.folder, Some(folder), "{text}");
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn git_bash_writes_drives_in_its_own_way() {
-        assert_eq!(system_path("/c/work/api"), Path::new("c:\\work/api"));
-        assert_eq!(system_path("/tmp"), Path::new("/tmp"));
-        assert_eq!(system_path("C:\\work"), Path::new("C:\\work"));
-        assert_eq!(name("C:\\tools\\machine-lock.exe"), "machine-lock");
     }
 }
