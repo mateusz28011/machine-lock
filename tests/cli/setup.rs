@@ -155,8 +155,13 @@ fn release(place: &Place, program: &Path) -> PathBuf {
     fs::create_dir_all(&folder).unwrap();
     fs::copy(program, folder.join(program.file_name().unwrap())).unwrap();
     let script = match system {
+        // The same way as the installer: cmdlets for this may be missing here as well.
         "windows" => format!(
-            "Compress-Archive {name} {name}.zip; $sum = (Get-FileHash {name}.zip).Hash.ToLower(); \
+            "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+             $zip = \"$PWD\\{name}.zip\"; \
+             [IO.Compression.ZipFile]::CreateFromDirectory(\"$PWD\\{name}\", $zip, 'Optimal', $true); \
+             $bytes = [Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes($zip)); \
+             $sum = ([BitConverter]::ToString($bytes) -replace '-').ToLower(); \
              \"$sum  {name}.zip\" | Out-File -Encoding ascii SHA256SUMS"
         ),
         _ => format!(
