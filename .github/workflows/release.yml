@@ -83,11 +83,9 @@ jobs:
           "$((Get-FileHash $package).Hash.ToLower())  $($package.Name)" | Out-File -Encoding ascii "$release\SHA256SUMS"
           $env:MACHINE_LOCK_RELEASE = "$release"
           Get-Content -Raw install.ps1 | Invoke-Expression
-          $built = "target\$env:TARGET\release\machine-lock.exe"
-          $same = (Get-FileHash $program).Hash -eq (Get-FileHash $built).Hash
-          if ((& $program --version) -ne (& $built --version)) { throw 'it is still the old one' }
-          if (-not $same -and -not $running.HasExited) { 'the versions are the same, so the old one stays' }
-          Stop-Process $running -ErrorAction SilentlyContinue
+          if ($running.HasExited) { throw 'nothing ran meanwhile' }
+          if ((Get-FileHash $program).Hash -ne (Get-FileHash "target\$env:TARGET\release\machine-lock.exe").Hash) { throw 'it is still the old one' }
+          Stop-Process $running
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}

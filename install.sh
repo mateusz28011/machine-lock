@@ -37,7 +37,7 @@ main() {
     new="$(version "$work/$package/machine-lock")"
     [ -n "$new" ] || fail "the program of the package does not run on this system"
     old="$(version "$folder/machine-lock")"
-    if [ "$new" = "$old" ]; then
+    if cmp -s "$work/$package/machine-lock" "$folder/machine-lock"; then
         say "$new is the newest, in $folder"
     else
         # In one step, and those that run it keep the old one.
