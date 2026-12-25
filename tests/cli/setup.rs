@@ -251,7 +251,10 @@ fn update_says_when_an_agent_does_not_tell_its_plugins() {
     let (status, text) = update(&place, &program, &release(&place, &program));
     assert_eq!(status, Some(1), "{text}");
     assert!(text.contains("is the newest"), "{text}");
-    for call in ["claude plugin list --json", "codex plugin list --json"] {
+    for call in [
+        "claude plugin list --json",
+        "codex plugin list --marketplace machine-lock --json",
+    ] {
         assert!(text.contains(&format!("`{call}` failed: ")), "{text}");
     }
 }

@@ -3,8 +3,12 @@
 //! expect it and their users can remove it as any other plugin.
 
 use std::ffi::OsString;
+use std::io::{self, Read};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::channel;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -13,9 +17,14 @@ use crate::{End, say, system, wrong_usage};
 /// The plugin, with the marketplace that this repository is for it.
 const PLUGIN: &str = "machine-lock@machine-lock";
 
+/// How long a command of an agent may take. It loads this small repository at most.
+const LIMIT: Duration = Duration::from_secs(120);
+
 struct Agent {
     name: &'static str,
     program: &'static str,
+    /// Prints its plugins as JSON.
+    list: &'static [&'static str],
     /// They install the plugin, or bring it up to date.
     steps: &'static [&'static [&'static str]],
     then: &'static str,
@@ -25,6 +34,7 @@ const AGENTS: [Agent; 3] = [
     Agent {
         name: "Claude Code",
         program: "claude",
+        list: &["list", "--json"],
         steps: &[
             &["marketplace", "add", "mateusz28011/machine-lock"],
             &["marketplace", "update", "machine-lock"],
@@ -36,6 +46,8 @@ const AGENTS: [Agent; 3] = [
     Agent {
         name: "Codex",
         program: "codex",
+        // Of all marketplaces it would ask the remote ones too, and may wait for them forever.
+        list: &["list", "--marketplace", "machine-lock", "--json"],
         steps: &[
             &["marketplace", "add", "mateusz28011/machine-lock"],
             &["marketplace", "upgrade", "machine-lock"],
@@ -46,6 +58,7 @@ const AGENTS: [Agent; 3] = [
     Agent {
         name: "Antigravity",
         program: "agy",
+        list: &["list", "--json"],
         steps: &[&["install", "https://github.com/mateusz28011/machine-lock"]],
         then: "it counts from the next session on",
     },
@@ -55,8 +68,7 @@ impl Agent {
     /// What `PROGRAM plugin ARGS` prints, or why it failed. None if there is no such program.
     fn plugin(&self, args: &[&str]) -> Option<Result<String, String>> {
         let mut command = Command::new(system::program(self.program.as_ref()));
-        let output = command.arg("plugin").args(args).stdin(Stdio::null());
-        let output = match output.output() {
+        let output = match output_within(LIMIT, command.arg("plugin").args(args)) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
             Err(error) => return Some(Err(error.to_string())),
             Ok(output) => output,
@@ -74,8 +86,7 @@ impl Agent {
 
     /// An error says that it is here and does not tell.
     fn has_plugin(&self) -> Result<bool, String> {
-        let args = ["list", "--json"];
-        let Some(list) = self.plugin(&args) else {
+        let Some(list) = self.plugin(self.list) else {
             return Ok(false);
         };
         let read = |list: String| {
@@ -85,7 +96,7 @@ impl Agent {
         };
         let plugins = list
             .and_then(read)
-            .map_err(|error| self.failed(&args, &error))?;
+            .map_err(|error| self.failed(self.list, &error))?;
         Ok(plugins.iter().any(|plugin| {
             let names = ["id", "pluginId", "name"].map(|key| plugin[key].as_str());
             names.contains(&Some(PLUGIN)) || names.contains(&Some("machine-lock"))
@@ -106,6 +117,53 @@ impl Agent {
         }
         Some(Ok(format!("{} has the plugin: {}", self.name, self.then)))
     }
+}
+
+/// What the command prints, or an error and its end when it takes longer. What it leaves running may keep its
+/// streams open, and nobody waits for that either.
+fn output_within(limit: Duration, command: &mut Command) -> io::Result<Output> {
+    let end = Instant::now() + limit;
+    let command = command.stdin(Stdio::null());
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let read = |mut stream: Box<dyn Read + Send>| {
+        let (sender, all) = channel();
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let read = stream.read_to_end(&mut bytes);
+            sender.send(read.map(|_| bytes))
+        });
+        all
+    };
+    let stdout = read(Box::new(child.stdout.take().expect("a pipe")));
+    let stderr = read(Box::new(child.stderr.take().expect("a pipe")));
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= end {
+            child.kill()?;
+            child.wait()?;
+            return Err(io::Error::other(format!(
+                "no answer in {} seconds",
+                limit.as_secs()
+            )));
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let grace = || end.saturating_duration_since(Instant::now());
+    let bytes =
+        |all: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>| match all.recv_timeout(grace()) {
+            Ok(read) => read,
+            Err(_) => Err(io::Error::other("it ended and left its output open")),
+        };
+    Ok(Output {
+        status,
+        stdout: bytes(stdout)?,
+        stderr: bytes(stderr)?,
+    })
 }
 
 /// Those that have the plugin already, for `update`: the new program knows best who can have it.
@@ -220,4 +278,40 @@ fn installer() -> Command {
     );
     command.env("MACHINE_LOCK_INSTALLER", include_str!("../install.ps1"));
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_that_does_not_end_is_ended() {
+        let words: &[&str] = match cfg!(windows) {
+            true => &["ping", "-n", "60", "127.0.0.1"],
+            false => &["sleep", "60"],
+        };
+        let start = Instant::now();
+        let limit = Duration::from_millis(1100);
+        let result = output_within(limit, Command::new(words[0]).args(&words[1..]));
+        assert_eq!(result.unwrap_err().to_string(), "no answer in 1 seconds");
+        assert!(start.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn what_a_command_prints_is_there_even_if_it_is_much() {
+        let many = "x".repeat(300_000);
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        // This program again, which prints the variable in the test below.
+        command.args(["--exact", "setup::tests::prints_much", "--nocapture"]);
+        let output = output_within(LIMIT, command.env("PRINT_MUCH", many.len().to_string()));
+        let text = String::from_utf8(output.unwrap().stdout).unwrap();
+        assert!(text.contains(&many));
+    }
+
+    #[test]
+    fn prints_much() {
+        if let Ok(length) = std::env::var("PRINT_MUCH") {
+            println!("{}", "x".repeat(length.parse().unwrap()));
+        }
+    }
 }
