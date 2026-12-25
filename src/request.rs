@@ -6,9 +6,9 @@ use std::time::Duration;
 use crate::ledger::now;
 use crate::options::{Need, Options, RUN_LIMIT};
 use crate::owner::Owner;
-use crate::project::Project;
-use crate::record::{Record, State};
-use crate::rules::Search;
+use crate::project::{self, Project};
+use crate::record::{Origin, Record, State};
+use crate::rules::{Search, words_for_a_rule};
 use crate::settings::Settings;
 
 /// A pass reads the records of everybody, so a very long command line is cut in them.
@@ -30,6 +30,8 @@ pub struct Request {
     pub sources: [String; 4],
     /// Whether anybody asked for this need, or it is only the default.
     pub own_need: bool,
+    /// Who said what it needs, or could say it.
+    pub origin: Origin,
     project: String,
     folder: String,
     /// All of them.
@@ -52,6 +54,32 @@ impl Request {
     ) -> Result<Self, String> {
         let mut search = Search::new(settings, settings_file.to_owned(), Some(folder.to_owned()));
         let found = search.command(words)?;
+        let project = Project::of(folder);
+        let new_rule = || {
+            let words = words_for_a_rule(words, settings, folder, &project.root)?;
+            Some((words, project.root.join(project::FILE)))
+        };
+        let of_all = found.as_ref().is_some_and(|found| found.need().is_some());
+        let rule = match (&options.need, of_all) {
+            (Some(_), _) => None,
+            (None, true) => found.as_ref().and_then(|found| found.rule.clone()),
+            (None, false) => new_rule(),
+        };
+        // A new rule is for exactly this call, and so is what the command line says.
+        let is_whole = found
+            .as_ref()
+            .filter(|_| options.need.is_none() && of_all)
+            .is_none_or(|found| found.is_whole);
+        let is_of_pool = rule.as_ref().is_some_and(|(_, file)| file == settings_file);
+        let scope = match is_of_pool {
+            true => settings_file.to_owned(),
+            false => project.repository(),
+        };
+        let origin = Origin {
+            scope: scope.to_string_lossy().into_owned(),
+            rule: rule.map(|(words, file)| (words, file.to_string_lossy().into_owned())),
+            is_whole,
+        };
         let mut places = vec![("the command line".to_owned(), options.clone())];
         places.extend(found.into_iter().flat_map(|found| found.says));
 
@@ -76,7 +104,8 @@ impl Request {
             label: label.map(|(label, _)| label.chars().take(LONGEST_LABEL).collect()),
             sources: [need_from, priority_from, timeout_from, run_limit_from],
             own_need,
-            project: Project::of(folder).root.to_string_lossy().into_owned(),
+            origin,
+            project: project.root.to_string_lossy().into_owned(),
             folder: folder.to_string_lossy().into_owned(),
             words: words.to_vec(),
             job: false,

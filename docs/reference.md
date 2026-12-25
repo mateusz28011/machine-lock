@@ -82,11 +82,54 @@ command has left before you start it again. On macOS and Linux the command may r
 
 **For programs.** With `--json`, `run` and `wait` print one object on stdout, and everything else on stderr:
 
-    {"id":7,"state":"failed","exit_code":101,"signal":null,"waited_ms":0,"ran_ms":1022,"log":"/…/jobs/7/log","reason":null,"conditions":{"load":9.4,"cores":12,"disk_free":212000000000}}
+    {"id":7,"state":"failed","exit_code":101,"signal":null,"waited_ms":0,"ran_ms":1022,"log":"/…/jobs/7/log","reason":null,"conditions":{"load":9.4,"cores":12,"disk_free":212000000000},"usage":{"cores_mean":2.1,"cores_peak":2.8,"memory_peak":910000000},"advice":null}
 
 `state` is `waiting`, `running`, `passed`, `failed`, `cancelled`, `interrupted`, `gave_up`, `unknown`, or
 `refused` if no job was started. `conditions` is what the answer calls `While it ran`; on Windows there is
-no `load`.
+no `load`. `usage` and `advice` are explained [below](#what-a-command-uses).
+
+## What a command uses
+
+While a job runs, `machine-lock` looks once a second at what its processes take:
+
+- `cores_mean`: how many cores they kept busy, on average over the whole time.
+- `cores_peak`: the same over the busiest ten seconds, because a build that compiles on eight cores and then
+  links on one needs its eight.
+- `memory_peak`: the most bytes that all of them had together. Memory that several processes share can
+  count more than once, and on macOS and Linux a peak shorter than a second can be missed.
+
+What the system does not tell is null. Work that other programs do for the job is not in these numbers: a
+compiler server, a build daemon, Docker or a GPU.
+
+**The answer** of a job that passed has one more line if its command asks for at least twice what it uses,
+or uses one and a half times what it was told to:
+
+    It asked for cores=1 and used at least 7.6 cores, like the 2 before: let it start no more than $MACHINE_LOCK_JOBS processes, or write --use cores=8 for "npx vitest" in .machine-lock.toml
+
+The line comes after three such jobs with the same request, each of 30 seconds or more
+(`answer.advise_after`; `none` turns it off). To ask for less, the most that any kept job of this command ever
+used has to fit. Jobs that did not pass count for nothing, and neither do those with other jobs inside or
+those inside others. Whether less would do, these do not show either:
+
+- A call with more words than the rule. `npm test -- one.test.ts` may do only a part of the work, so it never
+  lowers the rule for `npm test`. It can raise it, because the whole takes at least as much.
+- A job during which the load rose by over one more than the cores it used: a build daemon may have worked for it.
+- A job that ran while the load was more than 1.5 for each core, and so may have got less than it wanted.
+
+Windows has no load, so the last two are not noticed there.
+A build that starts as many jobs as `MACHINE_LOCK_JOBS` says is never told to ask for more. An exclusive job
+hears only that others waited for it, because its result may be a time.
+
+**The list** of `machine-lock usage` has each rule, or the words of a command without one, with the
+jobs that are kept and passed. The times are means:
+
+    jobs  ran  waited  asks for  used at most       command
+       5   2m      4m  cores=6   1.9 cores, 1.1 GB  npm test  (/work/web)
+          It asked for cores=6 and used at most 1.9 cores, like the 4 before: write --use cores=2 for "npm test" in /work/web/.machine-lock.toml
+
+All worktrees of a repository count together. For a command that hardly used a core the line says so only
+here, because the numbers cannot tell whether it waits or something else works for it. `--json` has the
+same as a list of objects.
 
 ## Options
 
@@ -220,6 +263,7 @@ keep_awake = true    # the machine does not fall asleep while a command runs
 lines = 20           # lines of output in the answer about a job that failed
 keep_days = 7        # how long jobs that ended are kept, with their logs
 keep_mb = 500        # how much their logs may take together; the oldest go first
+advise_after = "30s" # how long a job has to run to show what its command needs; "none": say nothing
 
 [rules]              # see "Rules for commands"
 wrappers = [         # the programs that only start another one
@@ -231,7 +275,7 @@ interpreters = ["sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3"]
 [commands]           # like the file of a project, for all of them
 ```
 
-- The numbers are what commands ask for, not what they use: nobody measures or limits a command.
+- The numbers are what commands ask for, not what they use: nobody limits a command.
 - A new capacity, order or `backfill` counts for those that wait already. What a command asks for, its
   priority and its timeout are settled when it joins the queue.
 - Old jobs are cleared away when another one ends. One that ended less than ten minutes ago stays.

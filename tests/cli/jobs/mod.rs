@@ -9,6 +9,7 @@ mod queue;
 mod signals;
 mod support;
 mod survival;
+mod usage;
 mod within;
 
-pub use support::{flood, look};
+pub use support::{flood, look, work};

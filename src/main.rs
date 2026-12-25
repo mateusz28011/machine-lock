@@ -55,6 +55,7 @@ there is room for. Put it in front of builds, tests and benchmarks.
   machine-lock log ID [--tail N]         everything that a job printed, or its last lines
   machine-lock cancel [--force] ID...    stop jobs; those of other sessions only with --force
   machine-lock status [--recent]         what runs, what waits and why, and which jobs have ended
+  machine-lock usage                     what each command asked for and used, and what to correct
   machine-lock [options] <command>       run it here, for programs that need a terminal or input
   machine-lock explain [run] [options] <command>    what it would ask for and wait for; runs nothing
   machine-lock priority ID N             let a waiting command go earlier or later
@@ -67,8 +68,7 @@ first line has the ID. If the call is cut off or ends with status 75, the job go
 wait ID`. If the ID is lost: `machine-lock status --recent`. A job ends with the session that started it.
 
 Options, with or without `run`:
-  --use NAME[=N],...    what it needs, such as cores=4,memory=8. Each counts by itself: cores take no
-                        slot
+  --use NAME[=N],...    what it needs, such as cores=4,memory=8. Who names cores takes no slot
   --all NAME            all there is of one resource
   --use none            no room at all, for a script whose parts ask with machine-lock themselves
   --exclusive           no other load on the machine, for benchmarks. Without any of these the
@@ -81,7 +81,7 @@ Options of `run`:
   --run-limit DURATION  end the job after this time; it counts as failed
   --answer-in DURATION  answer after this time at the latest; the job goes on. Also for `wait`
   --outlive-session     let the job go on when the session ends that started it
-  --json                answer with one JSON object. Also for `wait`, `status` and `settings`
+  --json                answer with one JSON object. Also for `wait`, `status`, `usage`, `settings`
 
 Do not set job counts: builds find theirs in MACHINE_LOCK_JOBS and in the variables of common tools.
 Variables may stand before the command: `machine-lock run CI=true yarn test`. `--` ends the options.
@@ -116,6 +116,8 @@ is or who goes first. What a command asks for is settled when it joins the queue
   answer.lines         lines of output in the answer about a job that failed
   answer.keep_days     how long jobs that ended are kept, with their logs
   answer.keep_mb       how much their logs may take together; the oldest go first
+  answer.advise_after  how long a job has to run before its answer can say that the command asks for far
+                       more or less than it uses; none: it never says so
   rules.wrappers       the programs that only start another one, such as env and time: a rule for what
                        follows counts for them too
   rules.interpreters   the programs that run a script: a rule for the script counts for `bash SCRIPT` too
@@ -500,9 +502,9 @@ fn hook() -> End {
 }
 
 /// The words that are no programs when they come first.
-const OWN_WORDS: [&str; 14] = [
+const OWN_WORDS: [&str; 15] = [
     "run", "wait", "log", "cancel", "status", "settings", "set", "unset", "priority", "explain",
-    "setup", "update", "hook", "help",
+    "setup", "update", "hook", "help", "usage",
 ];
 
 /// The help that the first words ask for, if they do.
@@ -535,6 +537,7 @@ fn dispatch(words: &[OsString]) -> Result<End, String> {
         "log" => job::log(args),
         "cancel" => job::cancel(args),
         "status" => status(args),
+        "usage" => job::usage(args),
         "settings" => settings(args),
         "set" => set(&texts),
         "unset" => unset(&texts),

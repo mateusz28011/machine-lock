@@ -9,6 +9,7 @@ use serde::Serialize;
 use super::excerpt;
 use super::record::{Record, State};
 use super::system;
+use super::usage::Usage;
 use crate::conditions::Conditions;
 use crate::duration::show;
 
@@ -173,12 +174,14 @@ fn source(id: u64, bytes: u64) -> String {
     }
 }
 
-/// The whole answer. `log` is there unless it was removed. For `note` see `headline`.
+/// The whole answer. `log` is there unless it was removed. For `note` see `headline`, and `advice` is
+/// about a job that passed.
 pub fn answer(
     record: &Record,
     mut log: Option<impl Read + Seek>,
     lines: usize,
     note: Option<&str>,
+    advice: Option<String>,
     now: u64,
 ) -> String {
     let id = record.id();
@@ -208,6 +211,7 @@ pub fn answer(
                 }
             }
             answer.extend(conditions);
+            answer.extend(advice);
             answer.push(source);
         }
         _ => {}
@@ -229,6 +233,15 @@ pub struct Fields<'a> {
     reason: Option<&'a str>,
     /// The highest load and the least free disk while it ran.
     conditions: Option<Conditions>,
+    usage: Option<Usage>,
+}
+
+/// The answer of `run` and `wait`.
+#[derive(Serialize)]
+pub struct WithAdvice<'a> {
+    #[serde(flatten)]
+    pub fields: Fields<'a>,
+    pub advice: Option<String>,
 }
 
 pub fn fields(record: &Record, log: Option<String>, now: u64) -> Fields<'_> {
@@ -242,6 +255,7 @@ pub fn fields(record: &Record, log: Option<String>, now: u64) -> Fields<'_> {
         log,
         reason: record.request.reason.as_deref(),
         conditions: record.conditions,
+        usage: record.usage,
     }
 }
 
@@ -269,7 +283,14 @@ mod tests {
     }
 
     fn text(record: &Record, log: &str) -> String {
-        answer(record, Some(Cursor::new(log.as_bytes())), 20, None, NOW)
+        answer(
+            record,
+            Some(Cursor::new(log.as_bytes())),
+            20,
+            None,
+            None,
+            NOW,
+        )
     }
 
     #[test]
@@ -386,7 +407,7 @@ mod tests {
         assert_eq!(text(&passed, "\n"), expected);
         let expected = format!("{headline}\nLog: removed to make room (answer.keep_mb)");
         let none = None::<Cursor<&[u8]>>;
-        assert_eq!(answer(&passed, none, 20, None, NOW), expected);
+        assert_eq!(answer(&passed, none, 20, None, None, NOW), expected);
     }
 
     #[test]
@@ -396,7 +417,7 @@ mod tests {
         let log = format!("error: {}\n", "ż".repeat(5000)).repeat(100);
         for lines in [1, 20, 10_000] {
             let log = Some(Cursor::new(&log));
-            assert!(answer(&failed, log, lines, None, NOW).len() <= 4096);
+            assert!(answer(&failed, log, lines, None, None, NOW).len() <= 4096);
             failed.exit_code = Some(1);
         }
         let end = "\nLog: machine-lock log 12 --tail 200 (whole: 1 MB)";

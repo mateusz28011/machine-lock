@@ -28,6 +28,9 @@ Everything light you run directly. So does a server that stays up, which would k
 4. **Before you mend what failed**, read `While it ran`. With a load of twice the cores or more, or with less
    than a few GB of disk, a time limit or a write may have failed and not the code: run the failed test alone,
    with `--exclusive`, or make room first.
+5. **When a line says what the job `asked for` and `used`**, correct the rule as it says in the same piece of
+   work, and commit it with that, or tell your user where the project wants no other changes. Leave the rule
+   if a compiler server, a build daemon or Docker does the work: their cores are not in the number.
 
 ## Give it the plain command
 

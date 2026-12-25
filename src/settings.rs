@@ -14,11 +14,13 @@ use crate::schedule::{Order, Policy};
 /// The format that this program reads and writes, here and in the rest of the pool.
 pub const VERSION: i64 = 1;
 
+pub const ADVISE_AFTER: Duration = Duration::from_secs(30);
+
 const CORES: &str = "cores";
 const MEMORY: &str = "memory";
 
 /// The settings with a fixed name. Resources and commands have the names that people give them.
-const KNOWN: [(&str, &str); 17] = [
+const KNOWN: [(&str, &str); 18] = [
     ("queue", "order"),
     ("queue", "backfill"),
     ("queue", "max_passed"),
@@ -34,6 +36,7 @@ const KNOWN: [(&str, &str); 17] = [
     ("answer", "lines"),
     ("answer", "keep_days"),
     ("answer", "keep_mb"),
+    ("answer", "advise_after"),
     ("rules", "wrappers"),
     ("rules", "interpreters"),
 ];
@@ -80,6 +83,8 @@ pub struct Settings {
     pub lines: usize,
     pub keep_days: u64,
     pub keep_mb: u64,
+    /// How long a job has to run to show what its command needs.
+    pub advise_after: Option<Duration>,
     /// The programs that only start another one, so that a rule counts for that one too.
     pub wrappers: Vec<String>,
     /// The programs that run a script. A rule for the script counts for them too.
@@ -131,6 +136,7 @@ impl Settings {
             lines: 20,
             keep_days: 7,
             keep_mb: 500,
+            advise_after: Some(ADVISE_AFTER),
             wrappers: [
                 "env",
                 "time",
@@ -247,6 +253,7 @@ impl Settings {
             ("answer", "lines") => self.lines = whole(value)? as usize,
             ("answer", "keep_days") => self.keep_days = whole(value)?,
             ("answer", "keep_mb") => self.keep_mb = whole(value)?,
+            ("answer", "advise_after") => self.advise_after = limit(value)?,
             ("rules", "wrappers") => self.wrappers = calls(value)?,
             ("rules", "interpreters") => self.interpreters = programs(value)?,
             _ => return Ok(false),
@@ -400,6 +407,7 @@ impl Settings {
             json!(self.lines),
             json!(self.keep_days),
             json!(self.keep_mb),
+            json!(show_limit(self.advise_after)),
             json!(self.wrappers),
             json!(self.interpreters),
         ];
@@ -548,6 +556,7 @@ mod tests {
             ("answer.lines", "20"),
             ("answer.keep_days", "7"),
             ("answer.keep_mb", "500"),
+            ("answer.advise_after", "\"30s\""),
         ] {
             let (is, source) = row(&settings, name);
             assert_eq!(is, value, "{name}");

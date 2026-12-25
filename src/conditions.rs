@@ -6,11 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::job::usage::{Meter, Spent, Usage};
 use crate::system;
+
+const EACH: Duration = Duration::from_secs(1);
 
 /// Now, or the worst of a whole time.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -45,10 +48,10 @@ impl Conditions {
     }
 }
 
-/// Looks at the machine again and again, in a thread of its own: a disk whose server is gone may never
-/// answer, and nothing else has to wait for that.
+/// Looks at the machine and at one command again and again, in a thread of its own: a disk whose server
+/// is gone may never answer, and nothing else has to wait for that.
 pub struct Watcher {
-    worst: Arc<Mutex<Option<Conditions>>>,
+    seen: Arc<Mutex<(Option<Conditions>, Meter)>>,
     /// Closed when the time is over.
     stop: Sender<()>,
     /// Closed after the last look.
@@ -56,28 +59,43 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    pub fn start(folder: PathBuf) -> Self {
+    /// `spent` says what the command has taken since `started`, if it can.
+    pub fn start(
+        folder: PathBuf,
+        started: Instant,
+        spent: impl Fn() -> Option<Spent> + Send + 'static,
+    ) -> Self {
         let (stop, is_stopped) = channel();
         let (done, is_done) = channel::<()>();
-        let worst = Arc::new(Mutex::new(None));
+        let seen = Arc::new(Mutex::new((None, Meter::default())));
         let watcher = Watcher {
-            worst: worst.clone(),
+            seen: seen.clone(),
             stop,
             is_done,
         };
         let watch = move || {
             let _done = done;
             let mut is_last = false;
+            let mut pause = EACH;
             loop {
+                let look = Instant::now();
+                if let Some(spent) = spent() {
+                    let mut seen = seen.lock().expect("nobody fails with it");
+                    seen.1.look(started.elapsed(), spent);
+                }
+                // With very many processes it looks less often, so that it never costs anybody much.
+                let next_pause = (look.elapsed() * 500).clamp(EACH, 5 * EACH);
                 let now = Conditions::now(&folder);
-                let mut worst = worst.lock().expect("nobody fails with it");
-                *worst = Some(worst.map_or(now, |worst: Conditions| worst.or_worse(now)));
-                drop(worst);
+                let mut seen = seen.lock().expect("nobody fails with it");
+                let worst = seen.0;
+                seen.0 = Some(worst.map_or(now, |worst| worst.or_worse(now)));
+                drop(seen);
                 if is_last {
                     return;
                 }
-                let each = Duration::from_secs(1);
-                is_last = is_stopped.recv_timeout(each) != Err(RecvTimeoutError::Timeout);
+                is_last = is_stopped.recv_timeout(pause) != Err(RecvTimeoutError::Timeout);
+                // Not after the first look, which costs more than all others.
+                pause = next_pause;
             }
         };
         // Without a thread to spare nobody learns what the machine was like, and the command goes on.
@@ -85,11 +103,12 @@ impl Watcher {
         watcher
     }
 
-    /// The worst since the start, with a last look unless that takes too long.
-    pub fn stop(self) -> Option<Conditions> {
+    /// The worst since the start and what the command took, with a last look unless that takes too long.
+    pub fn stop(self) -> (Option<Conditions>, Option<Usage>) {
         drop(self.stop);
         let _ = self.is_done.recv_timeout(Duration::from_secs(1));
-        *self.worst.lock().expect("nobody fails with it")
+        let seen = self.seen.lock().expect("nobody fails with it");
+        (seen.0, seen.1.usage())
     }
 }
 
@@ -141,7 +160,10 @@ mod tests {
         let now = Conditions::now(&std::env::temp_dir());
         assert_eq!(now.load.is_some(), cfg!(unix));
         assert!(now.disk_free.is_some_and(|bytes| bytes > 0), "{now:?}");
-        let worst = Watcher::start(std::env::temp_dir()).stop().expect("a look");
+        let watcher = Watcher::start(std::env::temp_dir(), Instant::now(), || None);
+        let (worst, usage) = watcher.stop();
+        let worst = worst.expect("a look");
+        assert_eq!(usage, None);
         assert_eq!(worst.cores, now.cores);
         assert!(worst.disk_free.is_some(), "{worst:?}");
     }

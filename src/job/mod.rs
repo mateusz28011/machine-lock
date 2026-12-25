@@ -3,13 +3,16 @@
 //! `run` starts a supervisor, which does everything (see `supervisor`), and from then on only
 //! watches the job's record, as `wait` does. So killing either of them changes nothing for the job.
 
+mod advice;
 pub mod answer;
 mod excerpt;
 mod keep;
 pub mod record;
 mod supervisor;
+mod tune;
 #[cfg(unix)]
 mod unix;
+pub mod usage;
 #[cfg(windows)]
 mod windows;
 
@@ -36,7 +39,7 @@ use crate::pool::{Pool, Snapshot, look_after};
 use crate::request::Request;
 use crate::settings::Settings;
 use crate::{
-    End, command_of, open_for_control, print, report, requester, say, variable, wrong_usage,
+    End, command_of, flags, open_for_control, print, report, requester, say, variable, wrong_usage,
 };
 use record::{Jobs, Record, State};
 pub use supervisor::supervise;
@@ -433,14 +436,16 @@ impl<'a> Watch<'a> {
             });
             return Ok(End::Exit(UNKNOWN));
         };
+        let advice = tune::advice(self.pool, &self.jobs, &record);
         let text = if self.json {
             let fields = answer::fields(&record, self.jobs.kept_log(self.id), now());
+            let fields = answer::WithAdvice { fields, advice };
             serde_json::to_string(&fields).expect("numbers and text")
         } else {
             let log = self.jobs.open_log(self.id).ok();
             let note = self.note(&record);
             let lines = self.pool.settings.lines;
-            answer::answer(&record, log, lines, note.as_deref(), now())
+            answer::answer(&record, log, lines, note.as_deref(), advice, now())
         };
         print(&text);
         Ok(End::Exit(answer::status(&record)))
@@ -718,6 +723,17 @@ fn how_to_find_what_is_left(id: u64, pool: &Pool) -> String {
     let names: Vec<_> = inside.iter().map(name_it).collect();
     let names = names.join(", ");
     format!("what was started inside job {id} still runs: {names}")
+}
+
+/// What each command asked for and used.
+pub fn usage(args: &[OsString]) -> Result<End, String> {
+    let [json] = flags("usage", args, ["--json"])?;
+    let pool = open_for_control()?;
+    let rows = tune::rows(&pool, &Jobs::of_pool(&pool));
+    Ok(print(&match json {
+        true => json!(rows).to_string(),
+        false => tune::text(&rows),
+    }))
 }
 
 /// The jobs that ended last, newest first. A command that has lost its supervisor and still runs is

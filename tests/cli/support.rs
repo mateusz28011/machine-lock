@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::jobs::{flood, look};
+use crate::jobs::{flood, look, work};
 
 /// Far longer than anything here takes. Reaching it is a failure, never a result.
 pub const HANG: Duration = Duration::from_secs(30);
@@ -432,6 +432,7 @@ pub fn without_times(text: &str) -> String {
 /// - `say CODE LINES`: writes the lines to its output and ends with that code
 /// - `flood`: writes 200 MB in lines, one of which names an error
 /// - `look`: writes what it finds around itself
+/// - `work`: has two threads busy for two seconds, in a child with 100 MB of memory
 /// - `beat`: adds the time to `NAME.beat` every millisecond for as long as it runs
 pub fn helper() {
     let mut words = env::args().skip_while(|word| word != "--").skip(1);
@@ -521,6 +522,15 @@ pub fn helper() {
         }
         "flood" => flood(),
         "look" => look(),
+        "work" if words.next().is_some() => work(),
+        "work" => {
+            let words = place.helper("work", &name);
+            let child = Command::new(&words[0])
+                .args(&words[1..])
+                .arg("itself")
+                .status();
+            assert!(child.expect("a process").success());
+        }
         "launch" => {
             let program = words.next().expect("a program");
             let status = Command::new(program).args(words).status();

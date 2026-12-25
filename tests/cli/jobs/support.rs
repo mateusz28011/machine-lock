@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -186,6 +187,19 @@ pub fn flood() {
         out.write_all(&block).unwrap();
     }
     writeln!(out, "the last line").unwrap();
+}
+
+pub fn work() {
+    let begun = Instant::now();
+    // Not all the same, or the system could keep it in less room.
+    let memory: Vec<u64> = (0..12_500_000).map(|n| n * 0x9E37_79B9).collect();
+    let is_over = || begun.elapsed() >= Duration::from_secs(2);
+    thread::scope(|threads| {
+        for _ in 0..2 {
+            threads.spawn(|| while !is_over() {});
+        }
+    });
+    assert_eq!(std::hint::black_box(memory)[1], 0x9E37_79B9);
 }
 
 pub fn look() {
