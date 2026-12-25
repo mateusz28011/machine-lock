@@ -150,6 +150,7 @@ fn a_file_in_the_settings_counts_as_it_is_typed_in_every_folder() {
     let place = Place::with("resources.cores 8\ncommands../build.sh --use cores=3");
     let package = place.root.join("package");
     fs::create_dir_all(&package).unwrap();
+    fs::create_dir(place.root.join(".git")).unwrap();
     write_rules(&place.root, "'./build.sh' = '--use none'");
     for (folder, need) in [(&place.root, "none"), (&package, "cores=3")] {
         let text = explain_in(&place, folder, &["./build.sh"]);
