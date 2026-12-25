@@ -58,7 +58,10 @@ fn a_job_that_failed_is_answered_with_its_errors_and_its_end() {
     let errors = ["...", "error: mismatched types", "  --> a.rs:3:17", "..."];
     assert_eq!(lines[1..5], errors);
     assert_eq!(lines[5..20], ["fine"; 15]);
-    assert_eq!(lines[20..], ["the end", "Log: machine-lock log 1"]);
+    assert_eq!((lines[20], lines.len()), ("the end", 23));
+    assert!(lines[21].starts_with("While it ran: "), "{text}");
+    assert!(lines[21].ends_with(" GB of disk free"), "{text}");
+    assert_eq!(lines[22], "Log: machine-lock log 1");
 }
 
 #[test]
@@ -87,6 +90,10 @@ fn json_is_one_object_with_fields_that_stay() {
     for time in ["waited_ms", "ran_ms"] {
         assert!(object.remove(time).unwrap().is_u64());
     }
+    let conditions = object.remove("conditions").unwrap();
+    assert!(conditions["cores"].as_u64() > Some(0), "{conditions}");
+    assert!(conditions["disk_free"].as_u64() > Some(0), "{conditions}");
+    assert_eq!(conditions["load"].is_f64(), cfg!(unix), "{conditions}");
     let log = place.pool.join("jobs").join("1").join("log");
     let expected = serde_json::json!({
         "id": 1, "state": "failed", "exit_code": 3, "signal": null, "reason": null, "log": log,
@@ -268,22 +275,22 @@ fn status_lists_live_jobs_and_recent_ones_on_request() {
     let text = place.answer(&["status"]).text;
     let me = format!(" {}", std::process::id());
     let lines: Vec<_> = text.lines().collect();
-    assert_eq!(lines[2], "running:");
-    assert!(lines[3].starts_with("  2  slots=1  "), "{text}");
+    assert_eq!(lines[3], "running:");
+    assert!(lines[4].starts_with("  2  slots=1  "), "{text}");
     let folder = place.root.display();
     assert!(
-        lines[3].contains(&format!("  ({folder}, job of ")),
+        lines[4].contains(&format!("  ({folder}, job of ")),
         "{text}"
     );
-    assert!(lines[3].ends_with(&format!("{me})")), "{text}");
-    assert_eq!(lines[4..], ["nothing waits"], "{text}");
+    assert!(lines[4].ends_with(&format!("{me})")), "{text}");
+    assert_eq!(lines[5..], ["nothing waits"], "{text}");
 
     let text = place.answer(&["status", "--recent"]).text;
     let lines: Vec<_> = text.lines().collect();
-    assert_eq!(lines[5], "ended, last first:");
+    assert_eq!(lines[6], "ended, last first:");
     let start = "  1  failed · exit 4  waited 0s · ran 0s  first try: ";
-    assert!(lines[6].starts_with(start), "{text}");
-    assert!(lines[6].ends_with(&format!("{me}, 0s ago)")), "{text}");
+    assert!(lines[7].starts_with(start), "{text}");
+    assert!(lines[7].ends_with(&format!("{me}, 0s ago)")), "{text}");
 
     let json = place.answer(&["status", "--json", "--recent"]).text;
     let json: Value = serde_json::from_str(&json).unwrap();
@@ -371,7 +378,8 @@ fn a_command_that_prints_200_mb_is_answered_like_any_other() {
     let memory = used.ru_maxrss * unit;
     assert!(memory < 32_000_000, "{memory} bytes of memory");
     assert!(text.contains("\n...\nerror: the needle\n...\n"), "{text}");
-    let end = "\nthe last line\nLog: machine-lock log 1 --tail 200 (whole: 200 MB)\n";
+    let end = " GB of disk free\nLog: machine-lock log 1 --tail 200 (whole: 200 MB)\n";
+    assert!(text.contains("\nthe last line\nWhile it ran: "), "{text}");
     assert!(text.ends_with(end), "{text}");
     assert!(text.len() <= 4096, "{} bytes", text.len());
 }

@@ -50,8 +50,8 @@ fn flood(place: &Place) -> (usize, Job) {
 }
 
 #[test]
-fn a_flood_of_small_commands_does_not_pass_a_big_one() {
-    let place = Place::with("resources.cores 8");
+fn without_backfill_a_flood_of_small_commands_does_not_pass_a_big_one() {
+    let place = Place::with("resources.cores 8\nqueue.backfill false");
     let a = place.hold(&["--use", "cores=4"], "a");
     let (mut big, _) = place.queue_up(&["--use", "cores=8"], "go", "big");
     let (before, mut small) = flood(&place);
@@ -63,8 +63,8 @@ fn a_flood_of_small_commands_does_not_pass_a_big_one() {
 }
 
 #[test]
-fn with_backfill_small_commands_pass_a_big_one_a_limited_number_of_times() {
-    let place = Place::with("resources.cores 8\nqueue.backfill true\nqueue.max_passed 3");
+fn small_commands_pass_a_big_one_a_limited_number_of_times() {
+    let place = Place::with("resources.cores 8\nqueue.max_passed 3");
     let a = place.hold(&["--use", "cores=4"], "a");
     let (mut big, _) = place.queue_up(&["--use", "cores=8"], "go", "big");
     let (before, mut small) = flood(&place);
@@ -153,7 +153,7 @@ fn a_fair_queue_serves_the_project_with_the_fewest_running() {
 
 #[test]
 fn a_command_that_gives_up_says_why_and_lets_the_others_go() {
-    let place = Place::with("slots 2");
+    let place = Place::with("slots 2\nbackfill false");
     let first = place.hold(&[], "first");
     let options = ["--exclusive", "--timeout", "0.3s"];
     let (mut late, _) = place.queue_up(&options, "go", "late");
@@ -210,7 +210,7 @@ fn try_takes_a_place_or_leaves_nothing() {
 
 #[test]
 fn a_killed_waiter_loses_its_place() {
-    let place = Place::with("slots 2");
+    let place = Place::with("slots 2\nbackfill false");
     let first = place.hold(&[], "first");
     let (mut killed, _) = place.queue_up(&["--exclusive"], "go", "killed");
     let (mut next, _) = place.queue_up(&[], "go", "next");

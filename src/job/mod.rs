@@ -34,6 +34,7 @@ use crate::options::{self, Given, Until, split_args};
 use crate::owner::{self, Owner};
 use crate::pool::{Pool, Snapshot, look_after};
 use crate::request::Request;
+use crate::settings::Settings;
 use crate::{
     End, command_of, open_for_control, print, report, requester, say, variable, wrong_usage,
 };
@@ -127,12 +128,12 @@ fn answer_limit(
 }
 
 /// With whom the job ends. The inner error says that the system refused to tell.
-fn find_owner(options: &Options) -> Result<io::Result<Option<Owner>>, String> {
+fn find_owner(options: &Options, settings: &Settings) -> Result<io::Result<Option<Owner>>, String> {
     if options.outlive_session {
         return Ok(Ok(None));
     }
     let Some(pid) = requester()? else {
-        return Ok(owner::find());
+        return Ok(owner::find(&settings.wrappers));
     };
     match Owner::with_pid(pid as u32) {
         Ok(None) => Err(format!(
@@ -156,7 +157,7 @@ pub fn run(args: &[OsString]) -> Result<End, String> {
     let submitted = || {
         let pool = Pool::open()?;
         let (limit, _) = answer_limit(options.answer_in, &pool)?;
-        let owner = find_owner(&options)?;
+        let owner = find_owner(&options, &pool.settings)?;
         system::catch_interrupt();
         let is_refused = owner.is_err();
         let start_limit = start_limit(limit);
@@ -199,7 +200,7 @@ pub fn explain(options: &Options, pool: &Pool, request: &Request) -> Result<Stri
         Some(limit) => format!("after {} at the latest", show(limit)),
         None => "when the job has ended".to_owned(),
     };
-    let owner = match find_owner(options)? {
+    let owner = match find_owner(options, &pool.settings)? {
         _ if options.outlive_session => Err("--outlive-session"),
         Ok(Some(owner)) => Ok(owner.describe()),
         Ok(None) => Err("no agent or terminal is behind this call"),
@@ -500,12 +501,13 @@ fn is_alike(a: &Record, b: &Record) -> bool {
 
 /// As it is now: the settings may have changed since this process began.
 fn why_it_waits(id: u64) -> Option<String> {
-    let snapshot = Pool::open_with_any_settings().ok()?.snapshot().ok()?;
+    let pool = Pool::open_with_any_settings().ok()?;
+    let snapshot = pool.snapshot().ok()?;
     let mut waiting = snapshot.waiting.iter();
     let why = waiting.find(|(record, _)| record.id == id);
     snapshot
         .problem
-        .or(why.map(|(_, waiting)| report::why(waiting)))
+        .or(why.map(|(_, waiting)| report::why(waiting, &Jobs::of_pool(&pool))))
 }
 
 pub fn log(args: &[OsString]) -> Result<End, String> {
@@ -552,21 +554,47 @@ pub fn log(args: &[OsString]) -> Result<End, String> {
     }
 }
 
+/// Why this caller should not stop a job without `--force`: another session that is still there waits for
+/// its result. `own` is the caller's session.
+fn whose_job(record: &Record, own: Option<&Owner>) -> Option<String> {
+    let owner = record.request.owner.as_ref()?;
+    if owner.is_gone() || own.is_some_and(|own| owner::is_one_session(own, owner)) {
+        return None;
+    }
+    let (id, folder) = (record.id(), &record.request.folder);
+    Some(format!(
+        "job {id} goes on: it belongs to another session, {} in {folder}, which waits for its result; \
+         if it has to end all the same: machine-lock cancel --force {id}",
+        owner.describe()
+    ))
+}
+
 /// Stops jobs and says how each of them ended. The status is 0 when nothing of them runs any more, and
 /// nothing that was started inside of them.
 pub fn cancel(args: &[OsString]) -> Result<End, String> {
-    if args.is_empty() {
+    let mut force = false;
+    let words = split_args(args, Until::TheEnd, |given| {
+        force |= given.name == "--force";
+        Ok(given.name == "--force")
+    })
+    .map_err(|error| wrong_usage(&error))?;
+    if words.is_empty() {
         return Err(wrong_usage("cancel needs the number of a job"));
     }
-    let ids: Vec<u64> = args.iter().map(number).collect::<Result<_, _>>()?;
+    let ids: Vec<u64> = words.iter().map(number).collect::<Result<_, _>>()?;
     let pool = open_for_control()?;
+    let own = find_owner(&Options::default(), &pool.settings)?;
+    let own = own.ok().flatten();
     // All are asked first, so that they end side by side.
     let ask = |id| {
         let mut watch = Watch::new(id, &pool, None);
-        let is_live = watch.jobs.look(id).is_some_and(|record| !record.is_over());
-        let asked = match is_live {
-            true => watch.ask_to_cancel(BY_CANCEL),
-            false => Ok(()),
+        let live = watch.jobs.look(id).filter(|record| !record.is_over());
+        let asked = match live {
+            Some(record) => match whose_job(&record, own.as_ref()).filter(|_| !force) {
+                Some(problem) => Err(problem),
+                None => watch.ask_to_cancel(BY_CANCEL),
+            },
+            None => Ok(()),
         };
         asked.map(|()| watch)
     };

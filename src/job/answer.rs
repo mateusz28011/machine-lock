@@ -9,6 +9,7 @@ use serde::Serialize;
 use super::excerpt;
 use super::record::{Record, State};
 use super::system;
+use crate::conditions::Conditions;
 use crate::duration::show;
 
 /// An answer is never longer than this.
@@ -192,14 +193,21 @@ pub fn answer(
                 Some(log) => source(id, log.seek(SeekFrom::End(0)).unwrap_or(0)),
                 None => "Log: removed to make room (answer.keep_mb)".to_owned(),
             };
-            let left = LONGEST - answer[0].len() - source.len() - 3;
+            let failed = record.state() == State::Failed;
+            let conditions = record.conditions.filter(|_| failed);
+            let conditions = conditions.map(|worst| worst.to_string());
+            let conditions = conditions.filter(|text| !text.is_empty());
+            let conditions = conditions.map(|text| format!("While it ran: {text}"));
+            let taken = source.len() + conditions.as_ref().map_or(0, |text| text.len() + 1);
+            let left = LONGEST - answer[0].len() - taken - 3;
             if let Some(log) = log {
-                if record.state() == State::Failed {
+                if failed {
                     answer.extend(excerpt::of_failure(log, lines, left).unwrap_or_default());
                 } else {
                     answer.extend(excerpt::last_line(log));
                 }
             }
+            answer.extend(conditions);
             answer.push(source);
         }
         _ => {}
@@ -219,6 +227,8 @@ pub struct Fields<'a> {
     /// Nothing once it was removed.
     log: Option<String>,
     reason: Option<&'a str>,
+    /// The highest load and the least free disk while it ran.
+    conditions: Option<Conditions>,
 }
 
 pub fn fields(record: &Record, log: Option<String>, now: u64) -> Fields<'_> {
@@ -231,6 +241,7 @@ pub fn fields(record: &Record, log: Option<String>, now: u64) -> Fields<'_> {
         ran_ms: ran(record, now),
         log,
         reason: record.request.reason.as_deref(),
+        conditions: record.conditions,
     }
 }
 

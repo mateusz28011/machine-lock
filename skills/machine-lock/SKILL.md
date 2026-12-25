@@ -15,13 +15,18 @@ Everything light you run directly. So does a server that stays up, which would k
 
 ## Run a job
 
-1. **Start it in the background** if your shell tool tells you when a background command has ended.
-   If it does not, start it in the foreground with the longest time limit that the tool takes.
+1. **Start it so that you are called when it ends.** In Claude Code and Antigravity that is a background
+   command. In Codex, let the call go on after its first answer and wait with an empty `write_stdin` and
+   the longest `yield_time_ms`, 300000. With any other tool, start it in the foreground with the longest
+   time limit that the tool takes.
 2. **Go on with other work.** The call answers by itself when the job has ended. Independent jobs you
    start all at once, and the queue puts them in order.
 3. **Read the answer.** You have a result when it says `passed`, `failed` or `cancelled`. If the call was
    cut off, or ended with status 75, the job still goes on: get its answer with `machine-lock wait ID`,
    started like in step 1. The first line of `run` has the ID, and so has `machine-lock status --recent`.
+4. **Before you mend what failed**, read `While it ran`. With a load of twice the cores or more, or with less
+   than a few GB of disk, a time limit or a write may have failed and not the code: run the failed test alone,
+   with `--exclusive`, or make room first.
 
 ## Give it the plain command
 
@@ -36,14 +41,19 @@ Everything light you run directly. So does a server that stays up, which would k
   `machine-lock run --use none scripts/verify`.
 - **A result that is a time**, such as a benchmark, needs the machine alone, however short it is:
   `machine-lock run --exclusive cargo bench`.
+- **A command that waits for a service**, such as a review by another model, does not load the machine:
+  `machine-lock run --use none --run-limit 20m codex exec …`. You still get one answer at its end.
 - **A command that may hang**, such as a test that waits for a server, gets a limit, or it keeps its place
   from everybody: `machine-lock run --run-limit 10m npm test`.
+- **A job that has to outlive you**, because your own run ends before the job does, as headless runs do:
+  `machine-lock run --outlive-session --answer-in 0s npm test`. Whoever comes next calls `wait` with its ID.
 - **A command that asks questions** needs your terminal: `machine-lock npm init`, without `run`.
 
 ## The others
 
 `machine-lock status` shows what runs and what waits, and why. The jobs of other agents are somebody's
-work: cancel only IDs that you started.
+work, and `cancel` leaves them alone. If one of them has been `silent` for far longer than such a command
+ever is, it may hang: tell your user, who can decide on `cancel --force`.
 
 If jobs wait long while the machine stands idle, if tests fail only beside others, or if you set up a
 project that has no `.machine-lock.toml`, read [TUNING.md](TUNING.md).

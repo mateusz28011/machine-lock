@@ -19,6 +19,7 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use super::system;
+use crate::conditions::Conditions;
 use crate::ledger::{self, Ledger, now};
 use crate::owner::Process;
 use crate::pool::Pool;
@@ -60,6 +61,9 @@ pub struct Record {
     /// Some of its processes were still there after they were killed.
     #[serde(default)]
     pub is_left: bool,
+    /// The worst of the time in which the command ran.
+    #[serde(default)]
+    pub conditions: Option<Conditions>,
 }
 
 impl Record {
@@ -74,6 +78,7 @@ impl Record {
             ran_ms: None,
             process: None,
             is_left: false,
+            conditions: None,
         }
     }
 
@@ -136,6 +141,13 @@ impl Jobs {
 
     pub fn log(&self, id: u64) -> PathBuf {
         self.folder(id).join("log")
+    }
+
+    /// How long ago the command printed something last, or started. In milliseconds.
+    pub fn silent_for(&self, id: u64) -> Option<u64> {
+        let log = self.open_log(id).ok()?;
+        let last = log.metadata().ok()?.modified().ok()?;
+        Some(last.elapsed().ok()?.as_millis() as u64)
     }
 
     pub fn open_log(&self, id: u64) -> io::Result<File> {

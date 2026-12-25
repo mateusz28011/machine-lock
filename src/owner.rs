@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::system;
 
 /// Programs that only stand between a session and its command, and that end with a single call.
-const BETWEEN: [&str; 30] = [
+const BETWEEN: [&str; 31] = [
     "sh",
     "bash",
     "zsh",
@@ -39,6 +39,7 @@ const BETWEEN: [&str; 30] = [
     "doas",
     "conhost",
     "winpty",
+    "rtk",
 ];
 /// Programs that start commands on their own. No session stands behind those.
 const NOBODY: [&str; 6] = ["launchd", "systemd", "init", "cron", "crond", "atd"];
@@ -98,24 +99,59 @@ pub struct Relative {
 }
 
 impl Relative {
-    fn is_one_of(&self, programs: &[&str]) -> bool {
+    fn is_one_of(&self, programs: &[impl AsRef<str>]) -> bool {
         self.names.iter().any(|name| {
             // A login shell has a dash in front.
             let name = name.trim_start_matches('-').to_lowercase();
-            programs.contains(&name.strip_suffix(".exe").unwrap_or(&name))
+            let name = name.strip_suffix(".exe").unwrap_or(&name);
+            programs.iter().any(|program| program.as_ref() == name)
         })
     }
 }
 
+/// Whether the job of `owner` comes from `own`'s session: one of the two started the other, or they are
+/// the same.
+pub fn is_one_session(own: &Owner, owner: &Owner) -> bool {
+    descends_from(own.process, owner.process, system::process)
+        || descends_from(owner.process, own.process, system::process)
+}
+
+fn descends_from(
+    child: Process,
+    ancestor: Process,
+    process: impl Fn(u32) -> io::Result<Relative>,
+) -> bool {
+    let mut child = child;
+    loop {
+        if child == ancestor {
+            return true;
+        }
+        let Ok(found) = process(child.pid) else {
+            return false;
+        };
+        let parent = match process(found.parent) {
+            Ok(parent) if parent.process.start <= child.start => parent.process,
+            _ => return false,
+        };
+        // The first process is everybody's ancestor.
+        if found.parent <= 1 {
+            return false;
+        }
+        child = parent;
+    }
+}
+
 /// The nearest ancestor that is more than a shell or a small wrapper: an agent, a terminal, or a tool
-/// such as make. An error says that the system refused to tell about a process on the way there.
-pub fn find() -> io::Result<Option<Owner>> {
-    let found = find_from(std::process::id(), system::process)?;
+/// such as make. `wrappers` are more names of small wrappers. An error says that the system refused to
+/// tell about a process on the way there.
+pub fn find(wrappers: &[String]) -> io::Result<Option<Owner>> {
+    let found = find_from(std::process::id(), wrappers, system::process)?;
     Ok(found.map(Owner::from))
 }
 
 fn find_from(
     pid: u32,
+    wrappers: &[String],
     process: impl Fn(u32) -> io::Result<Relative>,
 ) -> io::Result<Option<Relative>> {
     let mut child = process(pid)?;
@@ -129,7 +165,7 @@ fn find_from(
         if parent.process.start > child.process.start || parent.is_one_of(&NOBODY) {
             break;
         }
-        if !parent.is_one_of(&BETWEEN) {
+        if !parent.is_one_of(&BETWEEN) && !parent.is_one_of(wrappers) {
             return Ok(Some(parent));
         }
         child = parent;
@@ -154,7 +190,8 @@ mod tests {
                 names: name.split('=').map(str::to_owned).collect(),
             })
         };
-        let owner = find_from(chain.len() as u32, process).unwrap();
+        let wrappers = ["launcher".to_owned()];
+        let owner = find_from(chain.len() as u32, &wrappers, process).unwrap();
         owner.map(|owner| owner.names[0].clone())
     }
 
@@ -169,7 +206,7 @@ mod tests {
                     names: vec!["sh".to_owned()],
                 }),
             };
-            let owner = find_from(9, process).map_err(|error| error.kind());
+            let owner = find_from(9, &[], process).map_err(|error| error.kind());
             owner.map(|owner| owner.is_some())
         };
         let refused = io::ErrorKind::PermissionDenied;
@@ -180,7 +217,7 @@ mod tests {
     #[test]
     fn the_nearest_ancestor_that_is_no_shell_owns_the_job() {
         let run = ("machine-lock", 90);
-        let cases: [(Chain, Option<&str>); 13] = [
+        let cases: [(Chain, Option<&str>); 15] = [
             (&[("init", 0), ("agent", 5), ("zsh", 9), run], Some("agent")),
             (&[("init", 0), ("agent", 5), run], Some("agent")),
             (
@@ -200,6 +237,12 @@ mod tests {
                     run,
                 ],
                 Some("agent.exe"),
+            ),
+            (&[("init", 0), ("agent", 5), ("rtk", 9), run], Some("agent")),
+            // Named in the settings.
+            (
+                &[("init", 0), ("agent", 5), ("Launcher.exe", 9), run],
+                Some("agent"),
             ),
             // A script, which the system knows by its own name.
             (
@@ -224,6 +267,34 @@ mod tests {
         ];
         for (chain, expected) in cases {
             assert_eq!(owner_in(chain).as_deref(), expected, "{chain:?}");
+        }
+    }
+
+    #[test]
+    fn a_process_descends_from_those_that_started_it() {
+        // Each is the child of the one before it, and 5 got the number of one that is gone.
+        let starts = [0, 5, 9, 9, 30, 20];
+        let at = |pid: u32| Process {
+            pid,
+            start: starts[pid as usize - 1],
+        };
+        let process = |pid: u32| {
+            Ok(Relative {
+                process: at(pid),
+                parent: pid - 1,
+                names: Vec::new(),
+            })
+        };
+        for (child, ancestor, expected) in [
+            (at(4), at(4), true),
+            (at(4), at(2), true),
+            (at(2), at(4), false),
+            (at(4), Process { pid: 2, start: 4 }, false),
+            (at(4), at(1), false),
+            (at(6), at(4), false),
+        ] {
+            let found = descends_from(child, ancestor, process);
+            assert_eq!(found, expected, "{child:?} from {ancestor:?}");
         }
     }
 

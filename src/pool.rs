@@ -761,7 +761,8 @@ mod tests {
         // As if it was killed: nobody has made a pass since.
         first.entry.unlock();
         let waiting = pool.would_wait(&request).unwrap().unwrap();
-        assert_eq!(waiting.blocked_by, [second.id()]);
+        assert_eq!(waiting.blocked_by.len(), 1);
+        assert_eq!(waiting.blocked_by[0].id, second.id());
         assert_eq!(waiting.blocked_on, "needs slots=1, 0 of 1 free");
         drop(second);
         fs::remove_dir_all(pool.directory()).unwrap();

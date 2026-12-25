@@ -24,7 +24,7 @@ fn settings_lists_every_value_and_where_it_comes_from() {
     assert_eq!(text.lines().next(), file.to_str());
     assert_eq!(line("resources.slots"), "resources.slots 7 (settings.toml)");
     assert!(line("resources.cores").ends_with("(built in, auto: what the machine has)"));
-    assert_eq!(line("queue.max_passed"), "queue.max_passed 20 (built in)");
+    assert_eq!(line("queue.max_passed"), "queue.max_passed 5 (built in)");
     assert_eq!(
         line("commands.make"),
         "commands.make --exclusive (settings.toml)"

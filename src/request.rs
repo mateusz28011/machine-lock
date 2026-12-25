@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::ledger::now;
-use crate::options::{Amount, Need, Options, RUN_LIMIT};
+use crate::options::{Need, Options, RUN_LIMIT};
 use crate::owner::Owner;
 use crate::project::{Project, best};
 use crate::record::{Record, State};
@@ -129,7 +129,7 @@ impl Request {
 
     /// Whether the command can run with what `outer` has.
     pub fn fits_in(&self, outer: &Need) -> bool {
-        !self.own_need || covers(outer, &self.need)
+        !self.own_need || outer.covers(&self.need)
     }
 }
 
@@ -142,20 +142,6 @@ fn first<T>(
         .iter()
         .filter_map(|(place, options)| Some((what(options)?, place.clone())));
     found.next()
-}
-
-fn covers(outer: &Need, inner: &Need) -> bool {
-    let (outer, inner) = match (outer, inner) {
-        (Need::Exclusive, _) => return true,
-        (_, Need::Exclusive) => return false,
-        (Need::Use(outer), Need::Use(inner)) => (outer, inner),
-    };
-    let covers_part = |(name, wanted): (&String, &Amount)| match (outer.get(name), wanted) {
-        (Some(Amount::All), _) => true,
-        (Some(Amount::Units(has)), Amount::Units(wanted)) => has >= wanted,
-        _ => false,
-    };
-    inner.iter().all(covers_part)
 }
 
 fn shorten(words: &[String]) -> Vec<String> {
@@ -176,27 +162,6 @@ fn shorten(words: &[String]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::options::parse_need;
-
-    #[test]
-    fn what_an_outer_command_has_is_enough_or_not() {
-        for (outer, inner, enough) in [
-            ("exclusive", "exclusive", true),
-            ("exclusive", "cores=64,tape=all", true),
-            ("cores=all", "exclusive", false),
-            ("cores=8,memory=16", "cores=8", true),
-            ("cores=8", "none", true),
-            ("cores=8,memory=16", "cores=2,memory=16", true),
-            ("cores=8", "cores=9", false),
-            ("cores=8", "cores=2,gpu=1", false),
-            ("gpu=all", "gpu=3", true),
-            ("gpu=all", "gpu=all", true),
-            ("gpu=4", "gpu=all", false),
-        ] {
-            let [has, wants] = [outer, inner].map(|text| parse_need(text).unwrap());
-            assert_eq!(covers(&has, &wants), enough, "{inner} in {outer}");
-        }
-    }
 
     #[test]
     fn a_long_command_is_cut_in_its_record() {

@@ -7,11 +7,8 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::options::{Amount, Need};
+use crate::options::{Amount, Need, SLOTS, is_load};
 use crate::record::{Record, State};
-
-/// With 0 of these the whole queue is paused.
-pub const SLOTS: &str = "slots";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Order {
@@ -38,13 +35,21 @@ pub struct Plan {
     pub refused: BTreeMap<u64, String>,
 }
 
+/// A command that another one waits for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Blocker {
+    pub id: u64,
+    /// Since when it runs, unless it waits itself.
+    pub since: Option<u64>,
+}
+
 /// Why a command waits.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Waiting {
     /// How many of the waiting commands that want something of the same come first.
     pub ahead: usize,
     pub blocked_on: String,
-    pub blocked_by: Vec<u64>,
+    pub blocked_by: Vec<Blocker>,
 }
 
 /// Everything that may start now, and what follows from it.
@@ -82,7 +87,8 @@ pub fn waiting<'a>(records: &'a [Record], policy: &'a Policy) -> Vec<(&'a Record
 pub fn in_use<'a>(records: &[Record], policy: &'a Policy) -> BTreeMap<&'a str, (u64, u64)> {
     let queue = Queue::new(records, policy);
     let used = |(name, capacity): (&'a String, &u64)| {
-        let all = queue.usage.exclusive || queue.usage.whole.contains(name.as_str());
+        let all =
+            (queue.usage.exclusive && is_load(name)) || queue.usage.whole.contains(name.as_str());
         let used = if all {
             *capacity
         } else {
@@ -95,10 +101,7 @@ pub fn in_use<'a>(records: &[Record], policy: &'a Policy) -> BTreeMap<&'a str, (
 
 /// Why a command with this need could never start, however long it waits.
 pub fn impossible(need: &Need, policy: &Policy) -> Option<String> {
-    let Need::Use(amounts) = need else {
-        return None;
-    };
-    amounts.iter().find_map(|(name, amount)| {
+    need.parts().find_map(|(name, amount)| {
         let Some(&capacity) = policy.capacities.get(name) else {
             let known: Vec<_> = policy.capacities.keys().map(String::as_str).collect();
             return Some(format!(
@@ -122,26 +125,22 @@ fn paused<'a>(need: &'a Need, policy: &Policy) -> Option<&'a str> {
     if is_zero(SLOTS) {
         return Some(SLOTS);
     }
-    match need {
-        Need::Exclusive => None,
-        Need::Use(amounts) => amounts
-            .keys()
-            .map(String::as_str)
-            .find(|name| is_zero(name)),
-    }
+    let mut names = need.parts().map(|(name, _)| name.as_str());
+    names.find(|name| is_zero(name))
 }
 
 fn compete(a: &Need, b: &Need) -> bool {
-    match (a, b) {
-        (Need::Use(a), Need::Use(b)) => a.keys().any(|name| b.contains_key(name)),
-        _ => true,
-    }
+    let is_wanted = |name: &String| b.parts().any(|(other, _)| other == name);
+    (a.is_exclusive() && b.is_load())
+        || (b.is_exclusive() && a.is_load())
+        || a.parts().any(|(name, _)| is_wanted(name))
 }
 
 /// What the running commands have.
 #[derive(Default)]
 struct Usage<'a> {
-    commands: usize,
+    /// Those that load the machine.
+    loading: usize,
     exclusive: bool,
     units: BTreeMap<&'a str, u64>,
     whole: BTreeSet<&'a str>,
@@ -149,20 +148,16 @@ struct Usage<'a> {
 
 impl<'a> Usage<'a> {
     fn add(&mut self, need: &'a Need) {
-        self.commands += 1;
-        match need {
-            Need::Exclusive => self.exclusive = true,
-            Need::Use(amounts) => {
-                for (name, amount) in amounts {
-                    match amount {
-                        Amount::All => {
-                            self.whole.insert(name);
-                        }
-                        Amount::Units(units) => {
-                            let used = self.units.entry(name).or_default();
-                            *used = used.saturating_add(*units);
-                        }
-                    }
+        self.loading += usize::from(need.is_load());
+        self.exclusive |= need.is_exclusive();
+        for (name, amount) in need.parts() {
+            match amount {
+                Amount::All => {
+                    self.whole.insert(name);
+                }
+                Amount::Units(units) => {
+                    let used = self.units.entry(name).or_default();
+                    *used = used.saturating_add(*units);
                 }
             }
         }
@@ -173,13 +168,12 @@ impl<'a> Usage<'a> {
     }
 
     fn has_room_for(&self, need: &Need, policy: &Policy) -> bool {
-        match need {
-            Need::Exclusive => self.commands == 0,
-            Need::Use(amounts) => {
-                let shortage = |(name, amount)| self.shortage(name, amount, policy);
-                !self.exclusive && amounts.iter().all(|part| shortage(part).is_none())
-            }
-        }
+        let has_space = match need.is_exclusive() {
+            true => self.loading == 0,
+            false => !(self.exclusive && need.is_load()),
+        };
+        let shortage = |(name, amount)| self.shortage(name, amount, policy);
+        has_space && need.parts().all(|part| shortage(part).is_none())
     }
 
     /// Why this part of a request has to wait.
@@ -203,30 +197,25 @@ impl<'a> Usage<'a> {
 /// The needs of the commands that must not be passed.
 #[derive(Default)]
 struct Barrier<'a> {
-    any: bool,
-    everything: bool,
+    exclusive: bool,
+    load: bool,
     names: BTreeSet<&'a str>,
 }
 
 impl<'a> Barrier<'a> {
     fn add(&mut self, need: &'a Need) {
-        self.any = true;
-        match need {
-            Need::Exclusive => self.everything = true,
-            Need::Use(amounts) => self.names.extend(amounts.keys().map(String::as_str)),
-        }
+        self.load |= need.is_load();
+        self.exclusive |= need.is_exclusive();
+        self.names
+            .extend(need.parts().map(|(name, _)| name.as_str()));
     }
 
     /// The same question as `compete`, asked of all of them at once.
     fn stops(&self, need: &Need) -> bool {
-        self.any
-            && (self.everything
-                || match need {
-                    Need::Exclusive => true,
-                    Need::Use(amounts) => amounts
-                        .keys()
-                        .any(|name| self.names.contains(name.as_str())),
-                })
+        let mut names = need.parts().map(|(name, _)| name.as_str());
+        (need.is_exclusive() && self.load)
+            || (self.exclusive && need.is_load())
+            || names.any(|name| self.names.contains(name))
     }
 }
 
@@ -381,7 +370,7 @@ impl<'a> Queue<'a> {
         }
     }
 
-    fn reason(&self, need: &Need, earlier: &[&Waiter]) -> (String, Vec<u64>) {
+    fn reason(&self, need: &Need, earlier: &[&Waiter]) -> (String, Vec<Blocker>) {
         if let Some(name) = paused(need, self.policy) {
             let text = match name {
                 SLOTS => "the queue is paused: slots is set to 0".to_owned(),
@@ -389,39 +378,42 @@ impl<'a> Queue<'a> {
             };
             return (text, Vec::new());
         }
-        let running_with = |wanted: &Need| -> Vec<u64> {
-            let ids = self.running.iter().filter_map(|(record, need)| {
-                let is_in_the_way = compete(wanted, need);
-                is_in_the_way.then_some(record.id)
+        let running_with = |wanted: &Need| -> Vec<Blocker> {
+            let running = self.running.iter();
+            let in_the_way = running.filter(|(_, need)| compete(wanted, need));
+            let blockers = in_the_way.map(|(record, _)| Blocker {
+                id: record.id,
+                since: record.granted_at,
             });
-            ids.collect()
+            blockers.collect()
         };
-        if self.usage.exclusive {
+        if self.usage.exclusive && need.is_load() {
             let text = "a command runs alone on the machine";
             return (text.to_owned(), running_with(&Need::Exclusive));
         }
-        match need {
-            Need::Exclusive if self.usage.commands > 0 => {
-                let text = "needs the machine alone";
-                return (text.to_owned(), running_with(need));
-            }
-            Need::Exclusive => {}
-            Need::Use(amounts) => {
-                let mut texts = Vec::new();
-                let mut short = BTreeMap::new();
-                for (name, amount) in amounts {
-                    if let Some(text) = self.usage.shortage(name, amount, self.policy) {
-                        texts.push(text);
-                        short.insert(name.clone(), *amount);
-                    }
-                }
-                if !texts.is_empty() {
-                    return (texts.join("; "), running_with(&Need::Use(short)));
-                }
+        let mut texts = Vec::new();
+        let mut by = BTreeSet::new();
+        if need.is_exclusive() && self.usage.loading > 0 {
+            texts.push("needs the machine alone".to_owned());
+            by.extend(running_with(&Need::Exclusive));
+        }
+        for (name, amount) in need.parts() {
+            if let Some(text) = self.usage.shortage(name, amount, self.policy) {
+                texts.push(text);
+                by.extend(running_with(&Need::Use([(name.clone(), *amount)].into())));
             }
         }
+        if !texts.is_empty() {
+            return (texts.join("; "), by.into_iter().collect());
+        }
         match earlier.iter().find(|other| self.stops_later_ones(other)) {
-            Some(first) => ("others come first".to_owned(), vec![first.record.id]),
+            Some(first) => {
+                let first = Blocker {
+                    id: first.record.id,
+                    since: None,
+                };
+                ("others come first".to_owned(), vec![first])
+            }
             // Between the end of one command and the pass that follows it.
             None => ("starts in a moment".to_owned(), Vec::new()),
         }
@@ -553,8 +545,17 @@ mod tests {
                 "1 runs gpu=1\n 2 waits exclusive\n 3 waits slots=1", &[], ""),
             ("exclusive starts alone", "slots=2", "",
                 "1 waits exclusive\n 2 waits exclusive\n 3 waits slots=1", &[1], ""),
-            ("nobody starts beside it", "slots=2,new=1", "",
-                "1 runs exclusive\n 2 waits slots=1\n 3 waits new=1", &[], ""),
+            ("nobody who loads the machine starts beside it", "slots=2,gpu=1,port=1", "",
+                "1 runs exclusive\n 2 waits slots=1\n 3 waits gpu=1\n 4 waits port=1,slots=1\n 5 waits port=1",
+                &[], ""),
+            ("but who only takes something of another kind does", "slots=2,port=1", "",
+                "1 runs exclusive\n 2 waits slots=1\n 3 waits port=1", &[3], ""),
+            ("and exclusive does not wait for that", "slots=2,port=1", "",
+                "1 runs port=1\n 2 waits exclusive\n 3 waits slots=1", &[2], ""),
+            ("unless it needs that too", "slots=2,port=1", "",
+                "1 runs port=1\n 2 waits exclusive,port=1\n 3 waits slots=1", &[], ""),
+            ("and then it has both", "slots=2,gpu=1,port=1,db=1", "",
+                "1 runs exclusive,port=1\n 2 waits gpu=1\n 3 waits port=1\n 4 waits db=1", &[4], ""),
             ("all of one resource leaves the others alone", "slots=2,gpu=4", "",
                 "1 runs gpu=all\n 2 waits gpu=1\n 3 waits slots=1", &[3], ""),
             ("all waits until nobody has any of it", "gpu=4", "",
@@ -691,6 +692,10 @@ mod tests {
                 0, "needs cores=4, 0 of 4 free", &[1]),
             ("cores=8,gpu=1", "", "1 runs cores=6\n 2 runs gpu=1\n 3 waits exclusive",
                 0, "needs the machine alone", &[1, 2]),
+            ("cores=8,port=1", "", "1 runs cores=6\n 2 runs port=1\n 3 waits exclusive",
+                0, "needs the machine alone", &[1]),
+            ("cores=8,port=1", "", "1 runs cores=6\n 2 runs port=1\n 3 waits exclusive,port=1",
+                0, "needs the machine alone; needs port=1, 0 of 1 free", &[1, 2]),
             ("cores=8", "", "1 runs exclusive\n 2 waits cores=1",
                 0, "a command runs alone on the machine", &[1]),
             ("gpu=4", "", "1 runs gpu=all\n 2 waits gpu=1", 0, "all of gpu is taken", &[1]),
@@ -714,7 +719,13 @@ mod tests {
             let expected = Waiting {
                 ahead: *ahead,
                 blocked_on: why.to_string(),
-                blocked_by: by.to_vec(),
+                blocked_by: by
+                    .iter()
+                    .map(|id| Blocker {
+                        id: *id,
+                        since: None,
+                    })
+                    .collect(),
             };
             assert_eq!(state, &expected, "{commands}");
         }
@@ -733,15 +744,16 @@ mod tests {
         };
         let needs = [
             "--exclusive",
+            "--exclusive --use tape",
             "--all gpu",
             "--use cores=8",
             "--use cores=1",
             "--use cores=3,gpu=1",
-            "--use gpu=2",
+            "--use tape",
         ];
         for round in 0..200 {
             let settings = ["", "fair", "backfill", "fair backfill"][round % 4];
-            let policy = policy("cores=8,gpu=2", &format!("{settings} max=3"));
+            let policy = policy("cores=8,gpu=2,tape=1", &format!("{settings} max=3"));
             let mut commands: Vec<Record> = Vec::new();
             let mut arrived = 0;
             let mut ended = 0;
@@ -750,7 +762,7 @@ mod tests {
                 if arrived < 60 && random(3) > 0 {
                     arrived += 1;
                     let mut record = records(&format!("{arrived} waits exclusive")).remove(0);
-                    let options = Options::parse(needs[random(6) as usize]).unwrap();
+                    let options = Options::parse(needs[random(7) as usize]).unwrap();
                     record.need = options.need.unwrap();
                     record.priority = random(3) as i64;
                     record.project = ["a", "b", "c"][random(3) as usize].into();
@@ -778,15 +790,17 @@ mod tests {
                 }
                 let queue = Queue::new(&commands, &policy);
                 let usage = &queue.usage;
-                assert!(usage.used("cores") <= 8 && usage.used("gpu") <= 2);
-                assert!(!usage.exclusive || usage.commands == 1);
+                assert!(
+                    usage.used("cores") <= 8 && usage.used("gpu") <= 2 && usage.used("tape") <= 1
+                );
+                assert!(!usage.exclusive || usage.loading == 1);
                 assert!(!usage.whole.contains("gpu") || usage.used("gpu") == 0);
                 assert!(
                     queue.next().is_none(),
                     "a pass left something that may start"
                 );
                 assert!(
-                    commands.is_empty() || usage.commands > 0,
+                    commands.is_empty() || !queue.running.is_empty(),
                     "nothing runs although commands wait"
                 );
             }

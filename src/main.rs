@@ -1,6 +1,7 @@
 //! `machine-lock`: put it in front of a heavy command, and as many of them run at once on the
 //! machine as its owner allows, whichever project, terminal or agent started them.
 
+mod conditions;
 mod duration;
 mod files;
 mod job;
@@ -31,6 +32,7 @@ use run_unix as system;
 #[cfg(windows)]
 use run_windows as system;
 
+use conditions::Conditions;
 use job::record::Jobs;
 use options::{Given, Options, Until, split_args};
 use pool::{Held, Outcome, Pool, PriorityError};
@@ -48,7 +50,7 @@ there is room for. Put it in front of builds, tests and benchmarks.
   machine-lock run [options] <command>   run it as a job, and print a short result when it has ended
   machine-lock wait ID                   the result of a job, if the call of `run` was cut off
   machine-lock log ID [--tail N]         everything that a job printed, or its last lines
-  machine-lock cancel ID...              stop jobs
+  machine-lock cancel [--force] ID...    stop jobs; those of other sessions only with --force
   machine-lock status [--recent]         what runs, what waits and why, and which jobs have ended
   machine-lock [options] <command>       run it here, for programs that need a terminal or input
   machine-lock explain [run] [options] <command>    what it would ask for and wait for; runs nothing
@@ -66,8 +68,8 @@ Options, with or without `run`:
                         slot
   --all NAME            all there is of one resource
   --use none            no room at all, for a script whose parts ask with machine-lock themselves
-  --exclusive           the machine alone, for benchmarks. Without any of these the project's
-                        .machine-lock.toml or the settings decide; otherwise it is one slot
+  --exclusive           no other load on the machine, for benchmarks. Without any of these the
+                        project's .machine-lock.toml or the settings decide; otherwise it is one slot
   --priority N          go before waiting commands with a lower number; 0 if not given
   --timeout DURATION    give up after 90s, 5m or 1h in the queue
   --try                 do not wait in the queue: status 4 if there is no room now
@@ -107,6 +109,9 @@ is or who goes first. What a command asks for is settled when it joins the queue
   jobs.memory          the GB that one build job is thought to need; with a higher number fewer start
   jobs.variables       the variables that tell a command how many build jobs to start
   jobs.stop_after      how long a cancelled job has to end by itself before it is killed
+  jobs.keep_awake      true: the machine does not fall asleep while a command runs (not on Linux)
+  jobs.wrappers        more programs that only pass a call on, as `sh` and `env` do. A job ends with the
+                       first program behind those
   answer.lines         lines of output in the answer about a job that failed
   answer.keep_days     how long jobs that ended are kept, with their logs
   answer.keep_mb       how much their logs may take together; the oldest go first
@@ -265,26 +270,32 @@ fn run(options: &Options, words: &[OsString]) -> Result<End, String> {
         return Ok(system::run_without_lock(command));
     }
     // Only shown, so it does not matter if the system refuses to tell.
-    request.owner = owner::find().ok().flatten();
+    request.owner = owner::find(&pool.settings.wrappers).ok().flatten();
 
     let supervisor = Supervisor::new(requester)?;
     if request.need.is_nothing() {
         let held = pool.enter_for_nothing(&request)?;
-        return Ok(start(supervisor, command, held));
+        return Ok(start(&pool, supervisor, command, held));
     }
     if !request.only_now {
         return wait_and_run(&pool, &request, supervisor, command);
     }
     Ok(match pool.try_now(&request)? {
-        Ok(held) => start(supervisor, command, held),
-        Err(waiting) => End::Failed(4, format!("no room now · {}", report::why(&waiting))),
+        Ok(held) => start(&pool, supervisor, command, held),
+        Err(waiting) => {
+            let why = report::why(&waiting, &Jobs::of_pool(&pool));
+            End::Failed(4, format!("no room now · {why}"))
+        }
     })
 }
 
-fn start(supervisor: Supervisor, mut command: Command, held: Held) -> End {
+fn start(pool: &Pool, supervisor: Supervisor, mut command: Command, held: Held) -> End {
     if supervisor.requester_is_gone() {
         let text = "the process that asked for the command is gone";
         return End::Failed(129, text.to_owned());
+    }
+    if pool.settings.keep_awake {
+        system::keep_awake();
     }
     held.tell(&mut command);
     supervisor.run(command, held)
@@ -301,7 +312,8 @@ fn wait_and_run(
     let id = place.id();
     let had_to_wait = place.waiting().is_some();
     if let Some(waiting) = place.waiting() {
-        say(&format!("{id} waiting · {}", report::why(waiting)));
+        let why = report::why(waiting, &Jobs::of_pool(pool));
+        say(&format!("{id} waiting · {why}"));
     }
     let mut go_on = || system::pending_signal().is_none() && !supervisor.requester_is_gone();
     let outcome = place.wait(request.timeout, &mut go_on)?;
@@ -311,10 +323,10 @@ fn wait_and_run(
             if had_to_wait {
                 say(&format!("{id} running · waited {waited}"));
             }
-            start(supervisor, command, held)
+            start(pool, supervisor, command, held)
         }
         Outcome::GaveUp(waiting) => {
-            let why = report::why(&waiting);
+            let why = report::why(&waiting, &Jobs::of_pool(pool));
             End::Failed(124, format!("{id} gave up · waited {waited} · {why}"))
         }
         Outcome::Refused(reason) => {
@@ -357,7 +369,8 @@ fn explain(args: &[OsString]) -> Result<End, String> {
             true => "end at once with status 4",
             false => "wait",
         };
-        format!("it would {what} · {}", report::why(&waiting))
+        let why = report::why(&waiting, &Jobs::of_pool(&pool));
+        format!("it would {what} · {why}")
     } else {
         "it would start at once".to_owned()
     };
@@ -398,9 +411,12 @@ fn status(args: &[OsString]) -> Result<End, String> {
     let jobs = Jobs::of_pool(&pool);
     let recent = recent.then(|| job::recent(&jobs, &snapshot));
     let recent = recent.as_deref();
+    // Where the caller would start a command, if there is such a folder.
+    let folder = env::current_dir().unwrap_or(pool.directory().to_owned());
+    let machine = Conditions::now(&folder);
     Ok(print(&match json {
-        true => report::status_json(&pool, &snapshot, recent, &jobs).to_string(),
-        false => report::status(&pool, &snapshot, recent),
+        true => report::status_json(&pool, &snapshot, recent, &jobs, &machine).to_string(),
+        false => report::status(&pool, &snapshot, recent, &jobs, &machine),
     }))
 }
 

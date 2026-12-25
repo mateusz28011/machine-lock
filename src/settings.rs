@@ -7,9 +7,9 @@ use serde_json::{Value as Json, json};
 use toml_edit::{DocumentMut, Value, value};
 
 use crate::duration::{parse_limit, show_limit};
-use crate::options::{Amount, Need, is_resource_name, parse_need};
+use crate::options::{Amount, Need, SLOTS, is_resource_name, parse_need};
 use crate::project::Rule;
-use crate::schedule::{Order, Policy, SLOTS};
+use crate::schedule::{Order, Policy};
 
 /// The format that this program reads and writes, here and in the rest of the pool.
 pub const VERSION: i64 = 1;
@@ -18,7 +18,7 @@ const CORES: &str = "cores";
 const MEMORY: &str = "memory";
 
 /// The settings with a fixed name. Resources and commands have the names that people give them.
-const KNOWN: [(&str, &str); 14] = [
+const KNOWN: [(&str, &str); 16] = [
     ("queue", "order"),
     ("queue", "backfill"),
     ("queue", "max_passed"),
@@ -30,6 +30,8 @@ const KNOWN: [(&str, &str); 14] = [
     ("jobs", "memory"),
     ("jobs", "variables"),
     ("jobs", "stop_after"),
+    ("jobs", "keep_awake"),
+    ("jobs", "wrappers"),
     ("answer", "lines"),
     ("answer", "keep_days"),
     ("answer", "keep_mb"),
@@ -71,6 +73,10 @@ pub struct Settings {
     pub variables: Vec<String>,
     /// How long a cancelled job has to end by itself.
     pub stop_after: Duration,
+    /// Whether the machine must not fall asleep while a command runs.
+    pub keep_awake: bool,
+    /// Programs that only pass a call on, in lower case, besides those that are known (see `owner`).
+    pub wrappers: Vec<String>,
     /// Lines of output in the answer about a job that failed.
     pub lines: usize,
     pub keep_days: u64,
@@ -100,8 +106,8 @@ impl Settings {
             policy: Policy {
                 capacities: auto.iter().chain(&["gpu"]).map(|n| capacity(n)).collect(),
                 order: Order::Arrival,
-                backfill: false,
-                max_passed: Some(20),
+                backfill: true,
+                max_passed: Some(5),
             },
             need: Need::Use([(SLOTS.to_owned(), Amount::Units(1))].into()),
             timeout: None,
@@ -118,6 +124,8 @@ impl Settings {
             .map(str::to_owned)
             .to_vec(),
             stop_after: Duration::from_secs(10),
+            keep_awake: true,
+            wrappers: Vec::new(),
             lines: 20,
             keep_days: 7,
             keep_mb: 500,
@@ -202,6 +210,23 @@ impl Settings {
             }
             ("jobs", "stop_after") => {
                 self.stop_after = limit(value)?.ok_or("must be a duration, not \"none\"")?;
+            }
+            ("jobs", "keep_awake") => {
+                self.keep_awake = value.as_bool().ok_or("must be true or false")?;
+            }
+            ("jobs", "wrappers") => {
+                let names = list(value).ok_or("must be a list of names of programs")?;
+                if names
+                    .iter()
+                    .any(|name| name.is_empty() || name.contains(['/', '\\']))
+                {
+                    return Err("must have names of programs, without a path".to_owned());
+                }
+                let bare = |name: String| {
+                    let name = name.to_lowercase();
+                    name.strip_suffix(".exe").unwrap_or(&name).to_owned()
+                };
+                self.wrappers = names.into_iter().map(bare).collect();
             }
             ("answer", "lines") => self.lines = whole(value)? as usize,
             ("answer", "keep_days") => self.keep_days = whole(value)?,
@@ -353,6 +378,8 @@ impl Settings {
             json!(self.memory_of_a_job),
             json!(self.variables),
             json!(show_limit(Some(self.stop_after))),
+            json!(self.keep_awake),
+            json!(self.wrappers),
             json!(self.lines),
             json!(self.keep_days),
             json!(self.keep_mb),
@@ -429,16 +456,21 @@ fn whole(value: &Value) -> Result<u64, String> {
 }
 
 /// A list, or a text with commas, which is easier to give to `set`.
-fn names(value: &Value) -> Option<Vec<String>> {
-    let names: Vec<String> = match (value.as_array(), value.as_str()) {
+fn list(value: &Value) -> Option<Vec<String>> {
+    match (value.as_array(), value.as_str()) {
         (Some(array), _) => {
-            let names = array.iter().map(|name| name.as_str().map(str::to_owned));
-            names.collect::<Option<_>>()?
+            let texts = array.iter().map(|text| text.as_str().map(str::to_owned));
+            texts.collect()
         }
-        (_, Some("")) => Vec::new(),
-        (_, Some(text)) => text.split(',').map(str::to_owned).collect(),
-        _ => return None,
-    };
+        (_, Some("")) => Some(Vec::new()),
+        (_, Some(text)) => Some(text.split(',').map(str::to_owned).collect()),
+        _ => None,
+    }
+}
+
+/// The same, of names that a variable can have.
+fn names(value: &Value) -> Option<Vec<String>> {
+    let names = list(value)?;
     let is_name = |name: &String| {
         let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
         !name.is_empty() && name.bytes().all(allowed)
@@ -476,8 +508,8 @@ mod tests {
             ("resources.memory", "64"),
             ("resources.gpu", "1"),
             ("queue.order", "\"arrival\""),
-            ("queue.backfill", "false"),
-            ("queue.max_passed", "20"),
+            ("queue.backfill", "true"),
+            ("queue.max_passed", "5"),
             ("defaults.use", "\"slots=1\""),
             ("defaults.timeout", "\"none\""),
             ("defaults.answer_in", "\"none\""),
@@ -535,7 +567,7 @@ mod tests {
             ),
             ("resources.licenses", "3", "settings.toml"),
             ("queue.order", "\"fair\"", "settings.toml"),
-            ("queue.backfill", "false", "built in"),
+            ("queue.backfill", "true", "built in"),
             ("queue.max_passed", "\"none\"", "settings.toml"),
             ("defaults.use", "\"exclusive\"", "settings.toml"),
             ("defaults.timeout", "\"10m\"", "settings.toml"),

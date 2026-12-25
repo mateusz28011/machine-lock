@@ -13,6 +13,7 @@ use super::keep;
 use super::parse;
 use super::record::{Jobs, Own, Record, State};
 use super::system::{self, Group};
+use crate::conditions::Conditions;
 use crate::duration::show_limit;
 use crate::ledger::now;
 use crate::owner::Owner;
@@ -122,7 +123,10 @@ pub fn supervise(args: &[OsString]) {
     };
     let why = match &turn {
         Turn::Now(_) => None,
-        Turn::Later(place) => place.waiting().map(report::why),
+        Turn::Later(place) => {
+            let jobs = Jobs::of_pool(&job.pool);
+            place.waiting().map(|waiting| report::why(waiting, &jobs))
+        }
     };
     // Whoever hears the number can rely on the job, so this comes last of all that can fail.
     let word = match job.is_ready(&args[0]) {
@@ -173,7 +177,10 @@ fn submit(args: &[OsString]) -> Result<(Job, Turn), Word> {
     } else if request.only_now {
         match pool.try_now(&request)? {
             Ok(held) => Turn::Now(held),
-            Err(waiting) => return Err(Word::NoRoom(report::why(&waiting))),
+            Err(waiting) => {
+                let why = report::why(&waiting, &Jobs::of_pool(&pool));
+                return Err(Word::NoRoom(why));
+            }
         }
     } else {
         Turn::Later(pool.enqueue(&request)?)
@@ -256,7 +263,10 @@ impl Job {
         let (result, reason) = match outcome {
             Ok(Outcome::Granted(held)) => return self.carry_out(held),
             Ok(Outcome::Stopped) => (State::Cancelled, reason),
-            Ok(Outcome::GaveUp(waiting)) => (State::GaveUp, Some(report::why(&waiting))),
+            Ok(Outcome::GaveUp(waiting)) => {
+                let why = report::why(&waiting, &Jobs::of_pool(&self.pool));
+                (State::GaveUp, Some(why))
+            }
             Ok(Outcome::Refused(reason)) => {
                 let text = format!("it can never start any more: {reason}");
                 (State::Failed, Some(text))
@@ -340,6 +350,11 @@ impl Job {
             .stdout(self.own.log.try_clone()?)
             .stderr(self.own.log.try_clone()?);
         held.tell(&mut command);
+        if self.pool.settings.keep_awake {
+            crate::system::keep_awake();
+        }
+        let folder = std::env::current_dir().unwrap_or_default();
+        let mut worst = Conditions::now(&folder);
         let (mut child, group) = Group::start(&mut command, held)?;
         drop(command);
         let first = crate::system::process(child.id()).ok();
@@ -353,6 +368,7 @@ impl Job {
             let ran = started.elapsed();
             let left = self.run_limit.map(|(limit, _)| limit.saturating_sub(ran));
             let pause = look_after(ran);
+            worst = worst.or_worse(Conditions::now(&folder));
             match ended.recv_timeout(left.map_or(pause, |left| left.min(pause))) {
                 Ok(status) => break status.map(Ended::ByItself),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -372,6 +388,7 @@ impl Job {
             }
         };
         group.leave();
+        self.own.record.conditions = Some(worst.or_worse(Conditions::now(&folder)));
         result
     }
 }

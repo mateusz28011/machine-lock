@@ -4,14 +4,16 @@
 //! so a server that it left behind holds nothing. If the tool is killed instead, the inherited files
 //! keep the place until the command is gone.
 
+use std::ffi::CString;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions};
 use std::io;
 use std::mem::zeroed;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, exit};
+use std::process::{Command, Stdio, exit};
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 
 use crate::owner::{Process, Relative};
@@ -287,6 +289,37 @@ pub fn memory() -> Option<u64> {
 pub fn cores() -> u64 {
     let cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
     u64::try_from(cores).unwrap_or(1).max(1)
+}
+
+/// How many processes ran or wanted to run during the last minute, on average.
+pub fn load() -> Option<f64> {
+    let mut load = 0.0;
+    (unsafe { libc::getloadavg(&mut load, 1) } == 1).then_some(load)
+}
+
+/// Bytes that this user can still write into the folder.
+pub fn disk_free(folder: &Path) -> Option<u64> {
+    let folder = CString::new(folder.as_os_str().as_bytes()).ok()?;
+    let mut data = unsafe { zeroed::<libc::statvfs>() };
+    if unsafe { libc::statvfs(folder.as_ptr(), &mut data) } != 0 {
+        return None;
+    }
+    // Their types differ between systems.
+    #[allow(clippy::useless_conversion)]
+    Some(u64::from(data.f_bavail) * u64::from(data.f_frsize))
+}
+
+/// Keeps the machine from falling asleep until this process has ended. Closing a laptop still sends it
+/// to sleep. Linux has no way that is there on every machine.
+pub fn keep_awake() {
+    if cfg!(target_os = "macos") {
+        let _ = Command::new("/usr/bin/caffeinate")
+            .args(["-i", "-w", &std::process::id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
 }
 
 /// Why the system told nothing about a process. A sandbox may refuse in the same words whether there

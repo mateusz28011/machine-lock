@@ -33,7 +33,7 @@ input, with both its outputs in one log.
 command has ended. `--answer-in 9m` makes `run` and `wait` answer after that time at the latest, with status
 75, while the job goes on:
 
-    job 6 waiting · 1 ahead · needs cores=6, 4 of 12 free · in the way: 3, 4 · waiting 9m 0s
+    job 6 waiting · 1 ahead · needs cores=6, 4 of 12 free · in the way: 3 (31m, silent for 27m), 4 (9m) · waiting 9m 0s
     Continue: machine-lock wait 6
 
 `machine-lock set defaults.answer_in 9m` makes that the rule for everybody, and the variable
@@ -41,8 +41,10 @@ command has ended. `--answer-in 9m` makes `run` and `wait` answer after that tim
 job would take the early answer for a failure.
 
 **What the answer has.** For a command that failed, the last lines of the output, and before them the first
-ones that name an error. In a log of many megabytes only a part at both ends is searched. For a command
-that passed, only the last line. `machine-lock log 2` prints everything.
+ones that name an error. In a log of many megabytes only a part at both ends is searched. The line `While it
+ran` has the highest load of the machine and the least free disk of that time: with a load far above the
+number of cores, or with no disk left, a test can fail that is right. For a command that passed, only the
+last line. `machine-lock log 2` prints everything.
 
 **A call that is cut off** changes nothing. If `run` or `wait` is killed, whether by a time limit or with
 its whole process group, the job goes on, and `machine-lock wait` finds it. Ctrl-C is different: on `run` it
@@ -51,14 +53,16 @@ together with a job object that nobody may leave ends the job as well.
 
 **A job ends with the session that started it.** The session is the nearest program behind the call that is
 neither a shell nor a wrapper: the agent, the terminal, or a tool such as make. This is a guess from the
-processes, so ask `machine-lock explain run <command>` which one it is, and name another one in
-`MACHINE_LOCK_REQUESTER` if it is wrong, such as for a launcher that ends early. With `--outlive-session` the
+processes, so ask `machine-lock explain run <command>` which one it is. If it names a launcher that ends with
+each call, add that to the wrappers: `machine-lock set jobs.wrappers my-launcher`. For a single call,
+`MACHINE_LOCK_REQUESTER` names the process. With `--outlive-session` the
 job goes on by itself. A job inside another command ends with that command in any case.
 
 **Cancel.** `machine-lock cancel 6 7` stops jobs with the processes that they started. They are asked to end,
 and after 10 seconds (`jobs.stop_after`) they are killed. Then the jobs that were started inside of them end
 in the same way, and `cancel` answers when all have ended. If something does not end even so, `cancel` names
-it and ends with status 2. A process that has left the process group of the job lives on; on Windows none
+it and ends with status 2. A job of another session that is still there goes on, unless you say
+`cancel --force`: somebody waits for its result. A process that has left the process group of the job lives on; on Windows none
 can. `cancel` works only for jobs. It says which process runs any other command, and leaves it alone.
 
 **Twice the same.** The same command in the same folder can run twice. `run` says so when another one is
@@ -75,10 +79,11 @@ and keep its place; `machine-lock cancel` stops it then too, and ends with statu
 
 **For programs.** With `--json`, `run` and `wait` print one object on stdout, and everything else on stderr:
 
-    {"id":7,"state":"failed","exit_code":101,"signal":null,"waited_ms":0,"ran_ms":1022,"log":"/…/jobs/7/log","reason":null}
+    {"id":7,"state":"failed","exit_code":101,"signal":null,"waited_ms":0,"ran_ms":1022,"log":"/…/jobs/7/log","reason":null,"conditions":{"load":9.4,"cores":12,"disk_free":212000000000}}
 
 `state` is `waiting`, `running`, `passed`, `failed`, `cancelled`, `interrupted`, `gave_up`, `unknown`, or
-`refused` if no job was started.
+`refused` if no job was started. `conditions` is what the answer calls `While it ran`; on Windows there is
+no `load`.
 
 ## Options
 
@@ -89,7 +94,7 @@ With or without `run`:
 | `--use NAME[=N],...` | ask for this much of these resources, such as `cores=4,memory=8`; without a number, 1 |
 | `--all NAME` | ask for all of one resource |
 | `--use none` | ask for nothing, for a script that puts `machine-lock` in front of its own parts. It starts at once, and its parts queue like any other command |
-| `--exclusive` | run alone. It does not wait for commands with `--use none` |
+| `--exclusive` | run while nobody else loads the machine, that is, asks for slots, cores, memory or a GPU. Those who have only [things of their own names](#the-pool) stay. With `--use port=1` besides, it waits for that too |
 | `--priority N` | go before waiting commands with a lower number; 0 if not given, and it can be negative |
 | `--timeout DURATION` | give up waiting after `90s`, `5m` or `1h`; `none`: never |
 | `--try` | do not wait: end with status 4 if there is no room now |
@@ -122,34 +127,40 @@ To run a program that is named like one of the words of `machine-lock`, put `--`
 
     pool: /…/machine-lock
     in use: cores 8 of 12 · gpu 0 of 1 · memory 8 of 48 · slots 1 of 2
+    machine: load 9 on 12 cores · 212 GB of disk free
     running:
-      3  cores=2,slots=1   3m 40s  cargo doc  (/work/api, job of claude 4711)
+      3  cores=2,slots=1   3m 40s  cargo doc  (/work/api, job of claude 4711, silent for 2m)
       4  cores=6,memory=8   1m 5s  ./gradlew test  (/work/app, make 4733)
     waiting, first to last:
       5  exclusive            48s  nightly: cargo bench  (/work/api, job of claude 4711)
-         0 ahead · needs the machine alone · in the way: 3, 4
+         0 ahead · needs the machine alone · in the way: 3 (4m, silent for 2m), 4 (1m)
       6  cores=6              12s  npx vitest run  (/work/web, job of codex 4802)
-         1 ahead · needs cores=6, 4 of 12 free · in the way: 3, 4
+         1 ahead · needs cores=6, 4 of 12 free · in the way: 3 (4m, silent for 2m), 4 (1m)
 
 The numbers are those of the commands. They only go up and are never used again. At the end is who
-started the command, and `job` if it was with `run`. `--recent` adds the 20 jobs that ended last, with
+started the command, and `job` if it was with `run`. A job that prints nothing for a minute or more is
+`silent`: it may hang, or just say little. The line `machine` counts everything on it, so a load far above
+what is in use comes from commands that were started without `machine-lock`. `--recent` adds the 20 jobs that ended last, with
 their results and how long each waited and ran. `--json` has the same for programs.
 
 A command without `run` tells the same on stderr when it has to wait, and says when it starts:
 
-    machine-lock: 14 waiting · 1 ahead · needs cores=6, 4 of 12 free · in the way: 11, 12
+    machine-lock: 14 waiting · 1 ahead · needs cores=6, 4 of 12 free · in the way: 11 (3m), 12
     machine-lock: 14 running · waited 3m 18s
 
 `machine-lock priority 14 5` lets a waiting command go first. `machine-lock explain <command>` says what
 a command would ask for, who says so, and what it would wait for; `explain run <command>` also when
 `run` would answer and with whom the job would end. It runs nothing. Its first line has always this
 form, so that scripts can read it: `asks for`, spaces, what is asked for, such as `cores=6,slots=1`,
-`exclusive` or `none`, two spaces, and in brackets who says so, which is `(the default)` if nobody does.
+`exclusive`, `exclusive,port=1` or `none`, two spaces, and in brackets who says so, which is `(the default)` if nobody does.
 
 ## The pool
 
 All commands with the same pool share what there is. A command counts only against the resources that it
-names, and an exclusive one against everything.
+names, and an exclusive one against all that name `slots`, `cores`, `memory` or `gpu`. Every other name is
+a thing that only so many can use at a time: a port, a device, a licence. Who holds nothing but such a thing
+does not disturb a benchmark, and may hold it for hours. So for a command that also works hard ask for both,
+such as `--use simulator=1,cores=4`.
 
 Unless `MACHINE_LOCK_DIR` says otherwise, the pool is a directory of the user, with mode 0700 on macOS
 and Linux:
@@ -181,8 +192,8 @@ gpu = 1
 
 [queue]
 order = "arrival"    # or "fair": first the project with the fewest commands running
-backfill = false     # may a command that fits now pass an earlier one that does not fit yet?
-max_passed = 20      # after being passed so often a command is passed no more; "none": no limit
+backfill = true      # may a command that fits now pass an earlier one that does not fit yet?
+max_passed = 5       # after being passed so often a command is passed no more; "none": no limit
 
 [defaults]
 use = "slots=1"      # what a command asks for if nobody says more; or "exclusive"
@@ -195,6 +206,8 @@ overcommit = 2.0     # see "How many build jobs"
 memory = 2.0         # GB that one build job is thought to need
 variables = ["CMAKE_BUILD_PARALLEL_LEVEL", "CARGO_BUILD_JOBS", "PYTEST_XDIST_AUTO_NUM_WORKERS"]
 stop_after = "10s"   # how long a cancelled job has to end by itself before it is killed
+keep_awake = true    # the machine does not fall asleep while a command runs
+wrappers = []        # more programs that only pass a call on, as "sh" and "env" do
 
 [answer]
 lines = 20           # lines of output in the answer about a job that failed
@@ -221,11 +234,11 @@ A higher priority goes first. Among equals it is the order of arrival, or with `
 project with the fewest commands running. A project is a repository, or a folder outside of one, and
 a second worktree counts as a project of its own.
 
-A command that does not fit yet keeps its place: later ones that want the same resource, or the machine
-alone, wait behind it even if there is room for them. Commands that compete with it for nothing pass.
-`backfill = true` lets the others pass as well, which uses the machine better and makes big commands
-wait longer. A command that was passed `max_passed` times goes before everybody else, whatever their
-priority.
+A command that does not fit yet can be passed by later ones that do. That keeps the machine busy, and a big
+command waits a little longer: once it was passed `max_passed` times it goes before everybody else, whatever
+their priority, and those that want the same resource wait behind it even if there is room for them. With
+`backfill = false` they always do. Commands that compete with it for nothing pass in any case, and do not
+count.
 
 ### How many build jobs
 
@@ -236,7 +249,9 @@ than one job per 2 GB of memory (`jobs.memory`). Who asks for a number of cores 
 8 jobs, however little memory there is.
 
 The same number is in the variables that `jobs.variables` lists. One that you have set yourself stays
-as it is, and if you have set `MACHINE_LOCK_JOBS`, the others get your number. For other tools: `machine-lock run sh -c 'make -j"$MACHINE_LOCK_JOBS"'`.
+as it is, and if you have set `MACHINE_LOCK_JOBS`, the others get your number. Vitest 4 reads
+`VITEST_MAX_WORKERS`, but puts it above `maxWorkers` in the project's own configuration; add it to the list if
+that is what you want. For other tools: `machine-lock run sh -c 'make -j"$MACHINE_LOCK_JOBS"'`.
 
 ## Rules for commands
 
@@ -353,9 +368,14 @@ seconds and name the process, for you to continue or to end. Ctrl-Z cannot cause
 
 - It knows only the commands that were started with it. Others run whenever they like.
 - Work that a command leaves running in the background is not waited for.
+- While a command runs, macOS and Windows do not fall asleep by themselves. Closing a laptop still sends it to
+  sleep, and Linux is not kept awake.
 - The pool has to be on a local disk. Network file systems were not tested.
-- Two containers, or a container and its host, have different pools unless they share its directory.
-  Sharing it was not tested.
+- Two containers, a container and its host, or Windows and its Linux (WSL) have different pools, so they do
+  not wait for each other. Containers can share the directory, which was not tested; Windows and WSL cannot.
+- In a sandbox that forbids writing outside the project, no command can join the queue. Let it write to the
+  pool, which `machine-lock settings` names: for Codex, put the directory into `writable_roots` under
+  `[sandbox_workspace_write]` in its `config.toml`.
 - The command line is written to the pool, so keep passwords out of arguments.
 - The longer a command has waited, the less often it looks whether it may start: four times a second at
   first, once a second after a minute. It can start that much later than it could.
