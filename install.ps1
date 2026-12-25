@@ -32,14 +32,15 @@
         if (-not $said -or ($said -split ' ')[0] -ne $sum) { throw 'the package is not what the release says it is; nothing was installed' }
         Expand-Archive (Join-Path $work "$package.zip") $work
 
-        $new = & (Join-Path $work "$package\machine-lock.exe") --version
+        $unpacked = Join-Path $work "$package\machine-lock.exe"
+        $new = & $unpacked --version
         $old = if (Test-Path -LiteralPath $program) { & $program --version }
-        if ($new -eq $old) { "$new is the newest, in $folder" }
+        if ($old -and (Get-FileHash $program).Hash -eq (Get-FileHash $unpacked).Hash) { "$new is the newest, in $folder" }
         else {
             # A program that runs can be renamed, but not replaced. Those that have ended go now.
             Remove-Item (Join-Path $folder 'machine-lock.old-*.exe') -ErrorAction SilentlyContinue
             if ($old) { Move-Item -LiteralPath $program (Join-Path $folder "machine-lock.old-$([Guid]::NewGuid()).exe") }
-            Copy-Item (Join-Path $work "$package\machine-lock.exe") $program
+            Copy-Item $unpacked $program
             if ($old) { "$new replaces $($old -replace '^machine-lock ', ''), in $folder" } else { "$new is in $folder" }
         }
     }
