@@ -160,7 +160,7 @@ impl<'a> Search<'a> {
             None => None,
         };
         let root = project.as_ref().map_or(Path::new(""), |found| &found.root);
-        let of_pool = best(&self.settings.commands, &candidate, root);
+        let of_pool = best(&self.settings.commands, &candidate, root, false);
         let of_pool = of_pool.map(|rule| (rule, self.settings_file.as_path()));
         let rules: Vec<_> = of_project.into_iter().chain(of_pool).collect();
         let says = rules.iter().map(|(rule, file)| {

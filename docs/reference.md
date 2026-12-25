@@ -285,7 +285,8 @@ says the same for all projects:
   variables, and programs such as `env`, `nice -n 5` and `timeout 900` (`rules.wrappers`).
 - A script is the same file however you write it: with or without `./`, from another folder, with its whole
   path, or behind `bash` or `python3` (`rules.interpreters`). In a rule its path starts at the folder of the
-  file with the rule, and for a rule in the settings at the root of the repository.
+  file with the rule, and `./build.sh` typed in another folder is another script. A rule in the settings
+  starts at the root of the repository, and counts as well wherever somebody types the same words.
 - `sh -c '...'` has the rules of the commands in its text, also after a `cd` in it. If there are several, the
   job asks for the most of each resource that one of them asks for, and runs alone if one of them has to. Two
   things of a rule count only if there is no other command in the text besides `cd`: its `--run-limit`, which
