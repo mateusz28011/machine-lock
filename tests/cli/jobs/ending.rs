@@ -67,6 +67,14 @@ fn a_job_that_prints_nothing_for_long_is_shown_as_silent() {
         .unwrap();
     log.set_modified(SystemTime::now() - Duration::from_secs(25 * 60))
         .unwrap();
+    // It has only waited so long, and just begun.
+    assert!(!line().contains("silent"), "{}", line());
+    let path = place.pool.join("requests/1.json");
+    let record = std::fs::read_to_string(&path).unwrap();
+    let mut record: serde_json::Value = serde_json::from_str(&record).unwrap();
+    let hour = 60 * 60 * 1000;
+    record["granted_at"] = (record["granted_at"].as_u64().unwrap() - hour).into();
+    std::fs::write(&path, record.to_string()).unwrap();
     assert!(line().contains(", silent for 25m)"), "{}", line());
     place.release("job");
     job.finish().expect(0, "passed");

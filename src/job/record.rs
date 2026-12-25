@@ -143,11 +143,13 @@ impl Jobs {
         self.folder(id).join("log")
     }
 
-    /// How long ago the command printed something last, or started. In milliseconds.
-    pub fn silent_for(&self, id: u64) -> Option<u64> {
+    /// How long the command has printed nothing, in milliseconds. It has run since `since`, and its log
+    /// is older if it had to wait.
+    pub fn silent_for(&self, id: u64, since: u64) -> Option<u64> {
         let log = self.open_log(id).ok()?;
         let last = log.metadata().ok()?.modified().ok()?;
-        Some(last.elapsed().ok()?.as_millis() as u64)
+        let silent = last.elapsed().ok()?.as_millis() as u64;
+        Some(silent.min(now().saturating_sub(since)))
     }
 
     pub fn open_log(&self, id: u64) -> io::Result<File> {
