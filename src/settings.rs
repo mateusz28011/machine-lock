@@ -182,6 +182,9 @@ impl Settings {
             }
             ("jobs", "variables") => {
                 self.variables = names(value).ok_or("must be a list of names of variables")?;
+                if let Some(name) = self.variables.iter().find(|name| is_own_variable(name)) {
+                    return Err(format!("cannot have {name}: machine-lock uses it itself"));
+                }
             }
             ("answer", "lines") => self.lines = whole(value)?,
             ("answer", "keep_days") => self.keep_days = whole(value)?,
@@ -230,11 +233,13 @@ impl Settings {
             Ok(value) if !value.is_datetime() && !value.is_inline_table() => value,
             _ => new.into(),
         };
-        if let Some(old) = table.get(key).and_then(|item| item.as_value()) {
-            // A comment behind the value stays.
+        if let Some(old) = table.get_mut(key).and_then(|item| item.as_value_mut()) {
+            // A comment behind the value stays, and because this is no `insert`, one above it too.
             *new.decor_mut() = old.decor().clone();
+            *old = new;
+        } else {
+            table.insert(key, value(new));
         }
-        table.insert(key, value(new));
         let text = document.to_string();
         let full_name = format!("{section}.{key}");
         let changed = Settings::parse(&text, self.machine)?;
@@ -396,6 +401,12 @@ fn names(value: &Value) -> Option<Vec<String>> {
     names.iter().all(is_name).then_some(names)
 }
 
+/// Upper and lower case are the same in names of variables on Windows.
+fn is_own_variable(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    name == "MACHINE_LOCK" || name.starts_with("MACHINE_LOCK_")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,6 +521,14 @@ mod tests {
             ("jobs.overcommit = 0", "jobs.overcommit must be"),
             ("jobs.variables = [\"A=B\"]", "jobs.variables must be"),
             (
+                "jobs.variables = \"A,MACHINE_LOCK_HELD\"",
+                "jobs.variables cannot have MACHINE_LOCK_HELD",
+            ),
+            (
+                "jobs.variables = [\"Machine_Lock\"]",
+                "jobs.variables cannot have Machine_Lock",
+            ),
+            (
                 "commands.make = \"--fast\"",
                 "commands.make is wrong: unknown option",
             ),
@@ -569,6 +588,14 @@ mod tests {
             let error = settings.change(text, name, value).unwrap_err();
             assert!(error.contains(reason), "{name}: {error}");
         }
+    }
+
+    #[test]
+    fn a_comment_above_a_changed_setting_stays() {
+        let text = "[resources]\n# the big one needs two\nslots = 4\n";
+        let settings = Settings::parse(text, LAPTOP).unwrap();
+        let (new, _) = settings.change(text, "slots", "20").unwrap();
+        assert_eq!(new, text.replace("slots = 4", "slots = 20"));
     }
 
     #[test]

@@ -279,6 +279,16 @@ pub fn number(_data: &Metadata) -> u64 {
     0
 }
 
+/// Whether two paths lead to one directory. A path that leads nowhere is no directory.
+pub fn is_same_directory(a: &Path, b: &Path) -> bool {
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Not looked at here. On Unix this tells a file that was deleted or replaced from the one at `path`.
+pub fn is_still_at(_file: &File, _path: &Path) -> bool {
+    true
+}
+
 /// Somebody else has the file open in a way that keeps this process out, or it is being deleted.
 pub fn will_pass(error: &io::Error) -> bool {
     let errors = [

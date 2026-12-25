@@ -53,6 +53,61 @@ fn what_a_killed_command_left_is_cleared_by_the_next_one() {
 }
 
 #[test]
+fn a_pass_that_breaks_off_has_started_the_first_ones_first() {
+    let place = Place::with("slots 1");
+    let first = place.hold(&[], "first");
+    let (mut low, _) = place.queue_up(&[], "go", "low");
+    let (mut high, _) = place.queue_up(&["--priority", "1"], "go", "high");
+    // With this in its way nothing can be written about the one that came earlier.
+    let obstacle = place.requests().join("2.new");
+    fs::create_dir(&obstacle).unwrap();
+    place.set("slots", "3");
+    high.succeed();
+    assert!(!place.has("low", "started"));
+    fs::remove_dir(&obstacle).unwrap();
+    low.succeed();
+    place.let_go("first", first);
+}
+
+#[test]
+fn a_number_that_may_have_been_given_already_is_not_given() {
+    let place = Place::new();
+    place.start(&[], "go", "first").succeed();
+    let next = place.pool.join("next-id");
+    // It is there, and nobody can say what it says.
+    fs::rename(&next, place.root.join("moved")).unwrap();
+    fs::hard_link(place.root.join("moved"), &next).unwrap();
+    let errors = place.refused(&["some-program"], 2);
+    let expected = format!("{}: not a regular file", next.display());
+    assert!(errors.contains(&expected), "{errors}");
+
+    fs::remove_file(&next).unwrap();
+    fs::write(&next, u64::MAX.to_string()).unwrap();
+    let errors = place.refused(&["some-program"], 2);
+    assert!(errors.contains("no number is left"), "{errors}");
+
+    // What is no number at all says nothing, and the numbers that are still known do.
+    let running = record(41, "running", json!({ "use": { "gpu": 1 } })).to_string();
+    let _lease = plant(&place, 41, Some(&running));
+    fs::write(&next, [0xff, 0xfe, 0]).unwrap();
+    place.start(&[], "go", "second").succeed();
+    let held = place.told("second", "MACHINE_LOCK_HELD");
+    assert!(held.starts_with("42:"), "{held}");
+}
+
+#[test]
+fn a_refused_command_has_not_started() {
+    let place = Place::new();
+    let mut refused = record(1, "refused", json!({ "use": { "gpu": 3 } }));
+    refused["reason"] = json!("it asks for too much");
+    let _lease = plant(&place, 1, Some(&refused.to_string()));
+    place.pass();
+    let errors = place.refused(&["priority", "1", "5"], 2);
+    let expected = "1 can never start any more: it asks for too much";
+    assert!(errors.contains(expected), "{errors}");
+}
+
+#[test]
 fn a_live_record_that_cannot_be_read_lets_nobody_start() {
     for planted in [
         None,
@@ -235,6 +290,27 @@ mod stopped {
         next.succeed();
         assert!(!place.has("killed", "started"));
         place.assert_empty();
+    }
+
+    #[test]
+    fn a_command_does_not_take_the_place_of_another_one_in_a_new_pool() {
+        let place = Place::with("slots 1");
+        let first = place.hold(&[], "first");
+        let (mut asleep, _) = place.queue_up(&[], "go", "asleep");
+        suspend(asleep.child.id());
+        fs::remove_dir_all(&place.pool).unwrap();
+        // In the new pool there are at least two slots, and the numbers start again.
+        let others = ["one", "two"].map(|name| place.hold(&[], name));
+        assert_eq!(place.id("two"), "2");
+        send(asleep.child.id(), libc::SIGCONT);
+        asleep.exit_with(2);
+        let expected = "2 left the queue, because its files in the pool";
+        assert!(asleep.messages.contains(expected), "{}", asleep.messages);
+        assert!(!place.has("asleep", "started"));
+        for (name, job) in ["one", "two"].into_iter().zip(others) {
+            place.let_go(name, job);
+        }
+        place.let_go("first", first);
     }
 
     #[test]

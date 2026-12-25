@@ -17,13 +17,14 @@ use std::time::{Duration, Instant};
 
 use crate::files::Stamp;
 use crate::ledger::{Ledger, Mutex, PATIENCE, Passed, SHORT_PATIENCE, built_in_settings};
-use crate::options::{Need, Options};
+use crate::options::{Amount, Need, Options};
 use crate::record::{Record, State};
 use crate::request::Request;
 use crate::schedule::{self, Policy, Waiting};
 use crate::settings::Settings;
 use crate::system;
 
+const JOBS: &str = "MACHINE_LOCK_JOBS";
 const FIRST_LOOK_AFTER: Duration = Duration::from_millis(50);
 const LONGEST_LOOK_AFTER: Duration = Duration::from_millis(250);
 
@@ -99,9 +100,13 @@ impl Pool {
         // A server that outlived its build may carry the number of a command that is gone.
         let outer = held
             .split_once(':')
-            .filter(|(_, directory)| *directory == self.directory().to_string_lossy())
-            .and_then(|(id, _)| self.ledger.live(id.parse().ok()?))
+            .filter(|(_, directory)| self.is_in(directory))
+            .and_then(|(id, _)| id.parse().ok())
+            .map_or(Ok(None), |id| self.ledger.live(id))?
             .filter(|record| record.state == State::Running);
+        if let Some(outer) = outer.as_ref().filter(|_| request.own_need) {
+            self.check_inside(&outer.need, &request.need)?;
+        }
         match outer {
             Some(outer) if !request.fits_in(&outer.need) => Err(format!(
                 "this command asks for {} ({}), but it runs inside command {}, which has only {}; \
@@ -110,6 +115,23 @@ impl Pool {
             )),
             outer => Ok(outer),
         }
+    }
+
+    /// Whether this directory is the pool's, which may have several names.
+    fn is_in(&self, directory: &str) -> bool {
+        let own = self.directory();
+        // The second one is for a name that is no text and was changed in `MACHINE_LOCK_HELD`.
+        system::is_same_directory(Path::new(directory), own) || directory == own.to_string_lossy()
+    }
+
+    /// Nobody has more of a resource than there is, also who has all of it.
+    fn check_inside(&self, outer: &Need, need: &Need) -> Result<(), String> {
+        let mut need = need.clone();
+        if let (Need::Use(outer), Need::Use(amounts)) = (outer, &mut need) {
+            // Who got a number of something keeps it, even if there is less by now.
+            amounts.retain(|name, _| !matches!(outer.get(name), Some(Amount::Units(_))));
+        }
+        self.check(&need)
     }
 
     /// Puts a command into the queue. It may have its place already when this returns.
@@ -142,16 +164,18 @@ impl Pool {
 
     fn submit(&self, mutex: &Mutex, request: &Request) -> Result<Place, String> {
         let (id, lease) = self.ledger.add(mutex, |id| request.record(id))?;
-        let waiting = match self.ledger.pass(mutex) {
-            Ok(passed) => passed.why(id),
-            Err(problem) => Some(blocked_by_problem(problem)),
+        let mut entry = Entry {
+            ledger: self.ledger.clone(),
+            id,
+            lease: Some(lease),
         };
+        let decision = match self.ledger.pass(mutex) {
+            Ok(passed) => passed.decision(id),
+            Err(problem) => Ok(Some(blocked_by_problem(problem))),
+        };
+        let waiting = decision.inspect_err(|_| entry.leave(mutex))?;
         Ok(Place {
-            entry: Entry {
-                ledger: self.ledger.clone(),
-                id,
-                lease: Some(lease),
-            },
+            entry,
             need: request.need.clone(),
             waiting,
             seen: None,
@@ -192,8 +216,17 @@ impl Pool {
         let id = records.iter().map(|record| record.id).max().unwrap_or(0) + 1;
         records.push(request.record(id));
         let policy = &self.settings.policy;
-        if schedule::plan(&records, policy).grants.contains(&id) {
+        let plan = schedule::plan(&records, policy);
+        if plan.grants.contains(&id) {
             return Ok(None);
+        }
+        // A command may have ended without a pass, and then others would start first.
+        for record in &mut records {
+            if plan.grants.contains(&record.id) {
+                record.state = State::Running;
+            } else if plan.refused.contains_key(&record.id) {
+                record.state = State::Refused;
+            }
         }
         Ok(why(&records, policy, id))
     }
@@ -204,9 +237,19 @@ impl Pool {
             return Err(PriorityError::Unknown);
         }
         let mutex = self.ledger.lock(PATIENCE).map_err(PriorityError::Other)?;
-        let mut record = self.ledger.live(id).ok_or(PriorityError::Unknown)?;
-        if record.state != State::Waiting {
-            let text = format!("{id} has started already; a priority only matters in the queue");
+        let record = self.ledger.live(id).map_err(PriorityError::Other)?;
+        let mut record = record.ok_or(PriorityError::Unknown)?;
+        let text = match record.state {
+            State::Waiting => None,
+            State::Running => Some(format!(
+                "{id} has started already; a priority only matters in the queue"
+            )),
+            State::Refused => Some(format!(
+                "{id} can never start any more: {}",
+                record.reason.as_deref().unwrap_or_default()
+            )),
+        };
+        if let Some(text) = text {
             return Err(PriorityError::Other(text));
         }
         self.ledger
@@ -243,6 +286,18 @@ fn blocked_by_problem(problem: String) -> Waiting {
 }
 
 impl Passed {
+    /// Nothing if the command has its place, else why it waits. It is an error if it can never
+    /// start: the settings may have changed since this process read them.
+    fn decision(&self, id: u64) -> Result<Option<Waiting>, String> {
+        let record = self.records.iter().find(|record| record.id == id);
+        match record.map(|record| (record.state, &record.reason)) {
+            Some((State::Running, _)) => Ok(None),
+            Some((State::Waiting, _)) => Ok(Some(self.why(id).unwrap_or_default())),
+            Some((State::Refused, Some(reason))) => Err(reason.clone()),
+            _ => Err(format!("command {id} has lost its place in the queue")),
+        }
+    }
+
     fn why(&self, id: u64) -> Option<Waiting> {
         why(&self.records, &self.settings.policy, id)
     }
@@ -263,6 +318,12 @@ struct Entry {
 }
 
 impl Entry {
+    fn has_its_files(&self) -> bool {
+        let path = self.ledger.lease_file(self.id);
+        let lease = self.lease.as_ref();
+        lease.is_some_and(|lease| system::is_still_at(lease, &path))
+    }
+
     /// From here on the command is dead, whatever happens to its files, and also if a process that it
     /// left behind still has the lease open.
     fn unlock(&mut self) {
@@ -330,7 +391,11 @@ impl Place {
         go_on: &mut dyn FnMut() -> bool,
     ) -> Result<Outcome, String> {
         if self.waiting.is_none() {
-            return Ok(Outcome::Granted(self.held()));
+            // It may have waited for others who changed the pool.
+            return Ok(match go_on() {
+                true => Outcome::Granted(self.held()),
+                false => Outcome::Stopped,
+            });
         }
         let since = Instant::now();
         loop {
@@ -377,6 +442,13 @@ impl Place {
             return Ok(None);
         }
         let record = ledger.read_record(id).map_err(cannot)?;
+        // In a new pool in the same directory the number may be somebody else's.
+        if !self.entry.has_its_files() {
+            return Err(format!(
+                "{id} left the queue, because its files in the pool {} were deleted",
+                ledger.directory.display()
+            ));
+        }
         self.seen = Some(stamp);
         Ok(Some(record))
     }
@@ -445,16 +517,82 @@ impl Held {
     pub fn env(&self) -> Vec<(String, String)> {
         let directory = self.entry.ledger.directory.display();
         let held = format!("{}:{directory}", self.entry.id);
-        let mut env = vec![
-            ("MACHINE_LOCK_HELD".to_owned(), held),
-            ("MACHINE_LOCK_JOBS".to_owned(), self.jobs.to_string()),
-        ];
-        let is_free = |name: &&String| env::var_os(name).is_none_or(|value| value.is_empty());
-        let free = self.variables.iter().filter(is_free);
-        env.extend(free.map(|name| (name.clone(), self.jobs.to_string())));
+        let given = |name: &str| env::var_os(name).filter(|value| !value.is_empty());
+        // Whoever set this number means it for all of the variables.
+        let jobs = given(JOBS).and_then(|jobs| jobs.to_str()?.parse::<u64>().ok());
+        let jobs = jobs.unwrap_or(self.jobs).to_string();
+        let mut env = vec![("MACHINE_LOCK_HELD".to_owned(), held)];
+        let names = self.variables.iter().map(String::as_str);
+        let free = names.chain([JOBS]).filter(|name| given(name).is_none());
+        env.extend(free.map(|name| (name.to_owned(), jobs.clone())));
         env
     }
 
     /// Frees the place, even if a process that the command left behind still has the files open.
     pub fn release(self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// A pool in a directory of its own, which this process opened when it had these settings.
+    fn pool(name: &str, settings: &str) -> Pool {
+        let name = format!("machine-lock-{name}-{}", std::process::id());
+        let directory = env::temp_dir().join(name);
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("settings.toml"), settings).unwrap();
+        let ledger = Ledger { directory };
+        let settings = ledger.settings().unwrap();
+        Pool { ledger, settings }
+    }
+
+    fn request(pool: &Pool, options: &str) -> Request {
+        let options = Options::parse(options).unwrap();
+        let words = ["program".to_owned()];
+        pool.resolve(&options, &words, pool.directory()).unwrap()
+    }
+
+    #[test]
+    fn a_command_refused_by_newer_settings_gets_no_place() {
+        let pool = pool("refused", "resources.cores = 8");
+        let request = request(&pool, "--use cores=8");
+        // Somebody else changes them before the command comes.
+        fs::write(pool.settings_file(), "resources.cores = 4").unwrap();
+        let reason = "it asks for cores=8, and there are only 4";
+        assert_eq!(pool.enqueue(&request).err().as_deref(), Some(reason));
+        assert_eq!(pool.try_now(&request).err().as_deref(), Some(reason));
+        let left = fs::read_dir(pool.directory().join("requests")).unwrap();
+        assert_eq!(left.count(), 0);
+        fs::remove_dir_all(pool.directory()).unwrap();
+    }
+
+    #[test]
+    fn a_place_that_nobody_waits_for_any_more_is_not_taken() {
+        let pool = pool("unwanted", "resources.slots = 1");
+        let request = request(&pool, "--use slots=1");
+        let place = pool.enqueue(&request).ok().unwrap();
+        assert!(place.waiting().is_none());
+        let outcome = place.wait(None, &mut || false);
+        assert!(matches!(outcome, Ok(Outcome::Stopped)));
+        assert!(pool.try_now(&request).unwrap().is_ok(), "it is not free");
+        fs::remove_dir_all(pool.directory()).unwrap();
+    }
+
+    #[test]
+    fn explain_names_the_command_that_gets_the_free_place_first() {
+        let settings = "resources.slots = 1\nqueue.backfill = true";
+        let pool = pool("explained", settings);
+        let request = request(&pool, "--use slots=1");
+        let mut first = pool.enqueue(&request).ok().unwrap();
+        let second = pool.enqueue(&request).ok().unwrap();
+        // As if it was killed: nobody has made a pass since.
+        first.entry.unlock();
+        let waiting = pool.would_wait(&request).unwrap().unwrap();
+        assert_eq!(waiting.blocked_by, [second.id()]);
+        assert_eq!(waiting.blocked_on, "needs slots=1, 0 of 1 free");
+        drop(second);
+        fs::remove_dir_all(pool.directory()).unwrap();
+    }
 }

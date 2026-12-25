@@ -82,7 +82,7 @@ impl Ledger {
         self.requests().join(format!("{id}.json"))
     }
 
-    fn lease_file(&self, id: u64) -> PathBuf {
+    pub fn lease_file(&self, id: u64) -> PathBuf {
         self.requests().join(format!("{id}.lease"))
     }
 
@@ -223,18 +223,31 @@ impl Ledger {
     /// No number is ever given twice, so one means the same command for ever.
     fn take_id(&self, _mutex: &Mutex) -> io::Result<u64> {
         let path = self.directory.join("next-id");
-        let next = files::read(&path).ok();
-        let id = match next.and_then(|text| text.trim().parse().ok()) {
+        let last = || io::Error::other("no number is left");
+        let next = match files::read(&path) {
+            Ok(text) => text.trim().parse::<u64>().ok(),
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {
+                None
+            }
+            // What it says may well be more than what is known otherwise.
+            Err(error) => {
+                let text = format!("{}: {error}", path.display());
+                return Err(io::Error::other(text));
+            }
+        };
+        let id = match next {
             Some(id) => id,
-            // A new pool, or a file that was lost, for example when the power went: go on after the
-            // highest number that is still known.
+            // A new pool, or a file that was lost or damaged, for example when the power went: go on
+            // after the highest number that is still known.
             None => {
                 let known = numbers(&self.requests())?;
                 let kept = numbers(&self.directory.join("jobs"))?;
-                known.into_iter().chain(kept).max().unwrap_or(0) + 1
+                let highest = known.into_iter().chain(kept).max().unwrap_or(0);
+                highest.checked_add(1).ok_or_else(last)?
             }
         };
-        files::replace(&path, &format!("{}\n", id + 1))?;
+        let after = id.checked_add(1).ok_or_else(last)?;
+        files::replace(&path, &format!("{after}\n"))?;
         Ok(id)
     }
 
@@ -263,10 +276,28 @@ impl Ledger {
             .map_err(self.cannot("write to"))
     }
 
-    /// The record of a command that has not ended.
-    pub fn live(&self, id: u64) -> Option<Record> {
-        let is_live = files::is_locked(&self.lease_file(id)).unwrap_or(false);
-        is_live.then(|| self.read_record(id).ok()).flatten()
+    /// The record of a command, or nothing if it has ended. It is an error if nobody can say what a
+    /// command has that has not ended.
+    pub fn live(&self, id: u64) -> Result<Option<Record>, String> {
+        let cannot = |path: PathBuf| {
+            move |error| {
+                let path = path.display();
+                format!("command {id} has not ended, but {path} cannot be read: {error}")
+            }
+        };
+        let is_live = || {
+            let path = self.lease_file(id);
+            files::is_locked(&path).map_err(cannot(path))
+        };
+        if !is_live()? {
+            return Ok(None);
+        }
+        match self.read_record(id) {
+            Ok(record) => Ok(Some(record)),
+            // It can have ended just now.
+            Err(_) if !is_live()? => Ok(None),
+            Err(error) => Err(cannot(self.record_file(id))(error)),
+        }
     }
 
     /// Tells whether a record was written since.
@@ -339,8 +370,9 @@ impl Ledger {
                 })?;
             }
         }
-        for record in &mut records {
-            if plan.grants.contains(&record.id) {
+        // The first ones first, in case that it is killed in between.
+        for id in &plan.grants {
+            if let Some(record) = records.iter_mut().find(|record| record.id == *id) {
                 self.change(mutex, record, |record| {
                     record.state = State::Running;
                     record.granted_at = Some(now());
