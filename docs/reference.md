@@ -194,8 +194,9 @@ The numbers are those of the commands. They only go up and are never used again.
 the command, and `job` if it was with `run`. A job that prints nothing for a minute or more is `silent`: it
 may hang, or just say little. The line `machine` counts everything on it, the load as the average of the
 last minute. If that stays far above what is in use, commands take more than they ask for, or something was
-started without `machine-lock`. `--recent` adds the 20 jobs that ended last,
-with their results and how long each waited and ran. `--json` has the same for programs.
+started without `machine-lock`. `--recent` adds the 20 jobs that ended last, with their results and how long
+each waited and ran, and behind them up to 20 older ones of the repository in which you call it, with all its
+worktrees. `--json` has the same for programs.
 
 A command without `run` tells the same on stderr when it has to wait, and says when it starts:
 

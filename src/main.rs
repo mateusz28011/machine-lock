@@ -432,10 +432,10 @@ fn status(args: &[OsString]) -> Result<End, String> {
     let pool = open_for_control()?;
     let snapshot = pool.snapshot()?;
     let jobs = Jobs::of_pool(&pool);
-    let recent = recent.then(|| job::recent(&jobs, &snapshot));
-    let recent = recent.as_deref();
     // Where the caller would start a command, if there is such a folder.
     let folder = env::current_dir().unwrap_or(pool.directory().to_owned());
+    let recent = recent.then(|| job::recent(&jobs, &snapshot, &folder));
+    let recent = recent.as_deref();
     let machine = Conditions::now(&folder);
     Ok(print(&match json {
         true => report::status_json(&pool, &snapshot, recent, &jobs, &machine).to_string(),

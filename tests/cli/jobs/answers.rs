@@ -1,5 +1,8 @@
 //! What `run`, `wait`, `log` and `status` say, and their exit statuses.
 
+use std::fs;
+use std::path::Path;
+
 use serde_json::Value;
 
 use super::support::{Answer, Watcher};
@@ -326,9 +329,23 @@ fn status_lists_live_jobs_and_recent_ones_on_request() {
 fn the_job_that_ended_last_is_the_first_of_the_recent_ones() {
     let place = Place::for_jobs();
     let mut long = place.hold_job(&[], "long");
+    // One in a repository, one in another worktree of it, and then others elsewhere.
+    let [app, tree, other] = ["app", "tree", "other"].map(|name| place.root.join(name));
+    let link = format!("gitdir: {}/.git/worktrees/tree\n", app.display());
+    fs::create_dir_all(app.join(".git")).unwrap();
+    for folder in [&tree, &other] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(tree.join(".git"), link).unwrap();
+    for (folder, name) in [(&app, "app"), (&tree, "tree")] {
+        let mut command = place.run(&[], "go", name);
+        command.current_dir(folder);
+        Watcher::new(command).finish().expect(0, "passed");
+    }
     let short: Vec<_> = (0..20)
         .map(|number| {
-            let command = place.run(&["--use", "gpu"], "go", &format!("short{number}"));
+            let mut command = place.run(&["--use", "gpu"], "go", &format!("short{number}"));
+            command.current_dir(&other);
             (number, Watcher::new(command))
         })
         .collect();
@@ -337,13 +354,28 @@ fn the_job_that_ended_last_is_the_first_of_the_recent_ones() {
     }
     place.release("long");
     long.finish().expect(0, "passed");
-    let text = place.ask(&["status", "--recent"]);
-    let (_, list) = text.split_once("\nended, last first:\n").expect("a list");
-    let ids: Vec<u64> = list
-        .lines()
-        .map(|line| line.split_whitespace().next().unwrap().parse().unwrap())
-        .collect();
-    assert_eq!((ids[0], ids.len()), (1, 20), "{text}");
+    let ids_in = |folder: &Path| -> Vec<u64> {
+        let mut command = place.tool();
+        command
+            .current_dir(folder)
+            .args(["status", "--recent", "--json"]);
+        let json: Value = serde_json::from_slice(&command.output().unwrap().stdout).unwrap();
+        let ended = json["ended"].as_array().unwrap().iter();
+        ended.map(|job| job["id"].as_u64().unwrap()).collect()
+    };
+    let of_nobody = place.root.join("nobody");
+    fs::create_dir_all(&of_nobody).unwrap();
+    let ids = ids_in(&of_nobody);
+    assert_eq!((ids[0], ids.len()), (1, 20), "{ids:?}");
+    // The own ones are there however much the others do.
+    for folder in [&app, &tree] {
+        let ids = ids_in(folder);
+        assert_eq!((ids.len(), &ids[20..]), (22, &[3, 2][..]), "{ids:?}");
+    }
+    let mut command = place.tool();
+    command.current_dir(&app).args(["status", "--recent"]);
+    let text = String::from_utf8(command.output().unwrap().stdout).unwrap();
+    assert_eq!(text.matches(" passed ").count(), 22, "{text}");
 }
 
 #[test]
