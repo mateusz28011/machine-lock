@@ -187,7 +187,7 @@ pub fn advice(pool: &Pool, jobs: &Jobs, record: &Record) -> Option<String> {
 #[derive(Serialize)]
 pub struct Row {
     command: String,
-    /// Of the last job, where no rule is what the jobs have in common.
+    /// The one that all of these jobs have.
     label: Option<String>,
     /// The command as `machine-lock status` shows it.
     #[serde(skip)]
@@ -233,14 +233,18 @@ pub fn rows(pool: &Pool, jobs: &Jobs) -> Vec<Row> {
             .filter(|record| !kept.outer.contains(&record.id()));
         let usages: Vec<_> = measured.filter_map(|record| record.usage).collect();
         let cores = usages.iter().filter_map(|usage| usage.cores_peak);
-        let has_rule = last
-            .origin
-            .as_ref()
-            .is_some_and(|origin| origin.rule.is_some());
-        let (label, shown) = match has_rule {
-            true => (None, command.clone()),
-            false => (last.request.label.clone(), command_line(&last.request)),
+        let label = last.request.label.clone();
+        let label = label.filter(|label| {
+            let mut others = records.iter().map(|record| record.request.label.as_ref());
+            others.all(|other| other == Some(label))
+        });
+        let has_rule = last.origin.as_ref().is_some_and(|own| own.rule.is_some());
+        let of_rule: Vec<_> = command.split_whitespace().map(str::to_owned).collect();
+        let words = match has_rule {
+            true => &of_rule,
+            false => &last.request.words,
         };
+        let shown = command_line(label.as_deref(), words);
         Row {
             command,
             label,
