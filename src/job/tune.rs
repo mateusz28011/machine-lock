@@ -255,7 +255,10 @@ pub fn rows(pool: &Pool, jobs: &Jobs) -> Vec<Row> {
             scope,
             jobs: records.len(),
             ran_ms: mean(records.iter().map(|record| record.ran_ms)),
-            waited_ms: mean(records.iter().map(|record| record.waited_ms)),
+            waited_ms: mean(records.iter().map(|record| {
+                let of_parts = record.parts_waited_ms.unwrap_or(0);
+                record.waited_ms.map(|waited| waited + of_parts)
+            })),
             need: last.request.need.clone(),
             cores_peak: cores.max_by(f64::total_cmp),
             memory_peak: usages.iter().filter_map(|usage| usage.memory_peak).max(),

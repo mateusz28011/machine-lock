@@ -33,6 +33,8 @@ const PASS_EVERY: Duration = Duration::from_secs(1);
 pub const PATIENCE: Duration = Duration::from_secs(10);
 /// The same for those who can do without a pass: their command has ended, or they only look.
 pub const SHORT_PATIENCE: Duration = Duration::from_secs(1);
+/// In milliseconds. A command that starts sooner did not wait, it was only looked at.
+const SHORTEST_WAIT: u64 = 1000;
 
 /// The right to change the pool, until it is dropped.
 pub struct Mutex {
@@ -384,12 +386,29 @@ impl Ledger {
             }
         }
         // The first ones first, in case that it is killed in between.
+        let mut waits = Vec::new();
         for id in &plan.grants {
             if let Some(record) = records.iter_mut().find(|record| record.id == *id) {
+                let now = now();
                 self.change(mutex, record, |record| {
                     record.state = State::Running;
-                    record.granted_at = Some(now());
+                    record.granted_at = Some(now);
                 })?;
+                if now.saturating_sub(record.queued_at) >= SHORTEST_WAIT {
+                    waits.push((record.around.clone(), record.queued_at, now));
+                }
+            }
+        }
+        for (around, from, until) in waits {
+            for record in records
+                .iter_mut()
+                .filter(|record| around.contains(&record.id))
+            {
+                // Only for people, so it must not keep anybody from starting.
+                let _ = self.change(mutex, record, |record| {
+                    let waited = record.parts_waited.get_or_insert_default();
+                    waited.add(from, until);
+                });
             }
         }
         Ok(Passed { records, settings })

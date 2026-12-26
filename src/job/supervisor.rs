@@ -308,13 +308,18 @@ impl Job {
         self.own.record.starts();
         let started = Instant::now();
         let ended = self.run_command(&held);
+        let own = self.pool.command(self.own.record.id()).ok().flatten();
         // First the place and then the end: whoever hears of the end can have the place.
         match self.own.record.is_left {
             true => held.leave_to_the_heirs(),
             false => held.release(),
         }
         let record = &mut self.own.record;
-        record.ran_ms = Some(started.elapsed().as_millis() as u64);
+        let ran = started.elapsed().as_millis() as u64;
+        record.ran_ms = Some(ran);
+        // The clock may have been set meanwhile.
+        let parts_waited = own.and_then(|own| own.parts_waited);
+        record.parts_waited_ms = parts_waited.map(|waited| waited.milliseconds().min(ran));
         let result = match ended {
             Ok(Ended::Stopped(result)) => result,
             Ok(Ended::ByItself(status)) => {

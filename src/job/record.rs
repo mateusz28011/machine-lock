@@ -58,6 +58,9 @@ pub struct Record {
     /// These two are measured, so a clock that was set or a machine that slept does not change them.
     pub waited_ms: Option<u64>,
     pub ran_ms: Option<u64>,
+    /// How much of that at least one of the commands inside of it waited in the queue.
+    #[serde(default)]
+    pub parts_waited_ms: Option<u64>,
     /// The first process of the command.
     pub process: Option<Process>,
     /// Some of its processes were still there after they were killed.
@@ -89,6 +92,7 @@ impl Record {
             ended_at: None,
             waited_ms: None,
             ran_ms: None,
+            parts_waited_ms: None,
             process: None,
             is_left: false,
             conditions: None,
