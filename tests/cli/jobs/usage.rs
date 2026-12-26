@@ -298,7 +298,8 @@ fn a_job_that_had_the_machine_alone_hears_of_it_only_if_others_waited() {
         record["request"]["granted_at"] = (start + 60_000).into();
     });
     let expected = "It had the machine alone and used at most 1.1 cores, like the 2 before, while 1 job \
-                    waited: if no result is a time, start it with --use cores=2";
+                    waited: if no result is a time, start it with --use cores=2, and if a few are, \
+                    start those alone and the rest like that";
     assert_eq!(advice(&place, 3).as_deref(), Some(expected));
 }
 
