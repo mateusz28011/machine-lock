@@ -360,6 +360,17 @@ fn one_job_is_enough_if_the_call_itself_asked_for_the_whole_machine() {
         set(2, queued, granted);
         assert_eq!(advice(&place, 1), None, "{queued} to {granted}");
     }
+    // Since then a rule says it, and only a short job has shown how that goes.
+    set(2, 15, 60);
+    let mut short = Watcher::new(place.run(&["--exclusive"], "go", "job"));
+    short.finish();
+    assert!(place.ask(&["usage"]).contains(expected));
+    change(&place, short.id(), |record| {
+        record["origin"]["by_call"] = false.into()
+    });
+    assert!(!place.ask(&["usage"]).contains("machine alone"));
+
+    set(2, 70, 200);
     place.set("answer.advise_after", "0s");
     assert_eq!(advice(&place, 1), None);
     set(2, 59, 60);
