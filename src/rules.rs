@@ -18,6 +18,31 @@ const OF_CD: [&str; 3] = ["--", "-P", "-L"];
 /// The words of a shell among the wrappers: no other program can start them.
 const OF_SHELLS: [&str; 3] = ["time", "exec", "command"];
 
+/// Those wrappers that run a program of a project. It is known which of their options have a value, so the
+/// place of the program is certain, or nothing is found.
+const RUNNERS: [&str; 9] = [
+    "npx",
+    "bunx",
+    "pnpm exec",
+    "yarn exec",
+    "npm exec",
+    "uv run",
+    "poetry run",
+    "pipenv run",
+    "bundle exec",
+];
+#[rustfmt::skip]
+const WITH_A_VALUE: [&str; 13] = [
+    "-p", "--package", "-w", "--with", "--with-editable", "--with-requirements", "--extra", "--group",
+    "--only-group", "--no-group", "--python", "--env-file", "--filter",
+];
+#[rustfmt::skip]
+const WITHOUT_ONE: [&str; 19] = [
+    "-y", "--yes", "--no", "--no-install", "--bun", "-r", "--recursive", "--all-extras", "--all-groups",
+    "--dev", "--no-dev", "--frozen", "--locked", "--exact", "--isolated", "--active", "--no-sync",
+    "--no-project", "--no-env-file",
+];
+
 /// The rules that a command has.
 #[derive(Debug, Default)]
 pub struct Found {
@@ -154,11 +179,20 @@ impl<'a> Search<'a> {
             }
             let is_path = words[place].contains(std::path::is_separator);
             let mut found = self.look(&words[place..], is_path)?;
+            if found.is_none()
+                && is_path
+                && let Some(tool) = self.tool(&words[place])
+            {
+                let mut typed = words[place..].to_vec();
+                typed[0] = tool;
+                found = self.look(&typed, false)?;
+            }
             let is_interpreter = self.settings.interpreters.iter().any(|own| own == program);
             if found.is_none() && is_interpreter {
                 found = match interpreted(&words[place..]) {
                     Interpreted::Script(script) => self.look(script, true)?,
                     Interpreted::Text(text) => self.inner_text(text)?,
+                    Interpreted::Module(module) => self.look(module, false)?,
                     Interpreted::Other => None,
                 };
             }
@@ -187,6 +221,24 @@ impl<'a> Search<'a> {
         let first = before[staying..].iter().find(is_wrapper);
         found.place = *first.unwrap_or(last);
         found.is_behind_xargs = before[..staying].iter().any(is_xargs);
+    }
+
+    /// The name of a program that is installed for a project alone, by Node or in a virtual environment of
+    /// Python. Everywhere else a program with that name could be another one.
+    fn tool(&self, program: &str) -> Option<String> {
+        let folder = self.folder.clone().unwrap_or_default();
+        let file = shell::path(&folder, program)?;
+        let directory = file.parent()?;
+        let is_of_python = || {
+            directory
+                .parent()
+                .is_some_and(|parent| parent.join("pyvenv.cfg").is_file())
+        };
+        if !directory.ends_with("node_modules/.bin") && !is_of_python() {
+            return None;
+        }
+        let name = name(program);
+        Some(name.strip_suffix(".cmd").unwrap_or(name).to_owned())
     }
 
     /// The rules that begin with the first of these words, which can be a file.
@@ -319,10 +371,34 @@ fn places(words: &[String], start: usize, wrappers: &[String]) -> Vec<usize> {
         places.push(place);
         let wrapper = wrapper(&words[place..], wrappers);
         behind = place + wrapper.unwrap_or(1);
+        let called = format!("{} {}", name(word), words[place + 1..behind].join(" "));
+        if RUNNERS.contains(&called.trim_end()) {
+            match behind_the_options(words, behind) {
+                Some(program) => behind = program,
+                None => break,
+            }
+        }
         is_program_next = can_be_a_value || wrapper.is_some();
         can_be_a_value = false;
     }
     places
+}
+
+/// The place of the program that one of `RUNNERS` starts, whose options begin at `at`.
+fn behind_the_options(words: &[String], mut at: usize) -> Option<usize> {
+    loop {
+        let word = words.get(at)?.as_str();
+        at += match word {
+            "--" => return (at + 1 < words.len()).then_some(at + 1),
+            _ if !word.starts_with('-') => return Some(at),
+            _ if WITH_A_VALUE.contains(&word) => 2,
+            _ if WITHOUT_ONE.contains(&word) => 1,
+            _ => match word.split_once('=') {
+                Some((name, _)) if WITH_A_VALUE.contains(&name) => 1,
+                _ => return None,
+            },
+        };
+    }
 }
 
 /// The words that a new rule in the folder `root` would have for exactly this call, without what only
@@ -393,6 +469,8 @@ enum Interpreted<'a> {
     Script(&'a [String]),
     /// The commands of `sh -c TEXT`.
     Text(&'a str),
+    /// The name behind `python -m`, which is that of the program too, and the words behind it.
+    Module(&'a [String]),
     Other,
 }
 
@@ -412,6 +490,10 @@ fn interpreted(words: &[String]) -> Interpreted<'_> {
         if is_shell && option.contains('c') && !option.contains('n') {
             let text = words.get(place + 1);
             return text.map_or(Interpreted::Other, |text| Interpreted::Text(text));
+        }
+        let is_of_module = !is_shell && !option.contains('c') && option.ends_with('m');
+        if is_of_module && place + 1 < words.len() {
+            return Interpreted::Module(&words[place + 1..]);
         }
         // A shell that only checks a script or reads stdin, and Python with a text or a module.
         let runs_no_file = if is_shell { ['n', 's'] } else { ['c', 'm'] };
@@ -440,6 +522,7 @@ mod tests {
             ("env", "--use slots=2"),
             ("scripts/verify", "--use none"),
             ("make", "--label build"),
+            ("npx cargo bench", "--use cores=1"),
         ] {
             settings.commands.push(Rule::parse(key, options).unwrap());
         }
@@ -509,11 +592,56 @@ mod tests {
             #[cfg(unix)]
             ("/opt/tool x", Some("/opt/tool x")),
             ("python3 -m pytest", Some("python3 -m pytest")),
+            ("npx --yes vitest run", Some("vitest run")),
+            ("npx --what vitest run", None),
         ] {
             let words: Vec<_> = command.split(' ').map(str::to_owned).collect();
             let folder = Path::new("/work/app/web");
             let found = words_for_a_rule(&words, &settings, folder, Path::new("/work/app"));
             assert_eq!(found.as_deref(), expected, "{command}");
+        }
+    }
+
+    #[test]
+    fn a_program_is_the_same_whoever_of_a_project_starts_it() {
+        for (command, expected) in [
+            ("npx yarn test", Some("yarn test")),
+            ("npx --yes yarn test --all", Some("yarn test")),
+            ("npx -p make yarn test", Some("yarn test")),
+            ("npx --package=make -- yarn test", Some("yarn test")),
+            ("bunx --bun yarn test", Some("yarn test")),
+            ("pnpm exec -r yarn test", Some("yarn test")),
+            ("yarn exec yarn test", Some("yarn test")),
+            ("npm exec -- yarn test", Some("yarn test")),
+            ("uv run --with make --frozen yarn test", Some("yarn test")),
+            ("uv run python -m make -j8", Some("make")),
+            ("poetry run make", Some("make")),
+            ("pipenv run make", Some("make")),
+            ("CI=1 timeout 60 bundle exec make", Some("make")),
+            ("python -m make", Some("make")),
+            ("python3 -W error -um make all", Some("make")),
+            ("node_modules/.bin/yarn test", Some("yarn test")),
+            ("../node_modules/.bin/yarn test", Some("yarn test")),
+            // A rule with these words says more.
+            ("npx cargo bench", Some("npx cargo bench")),
+            // Nobody knows where the program is.
+            ("npx --what make", None),
+            ("npx --what=make yarn test", None),
+            ("npx -c make", None),
+            ("npx -p make", None),
+            ("npx --", None),
+            ("uv run -m make", None),
+            ("uv sync make", None),
+            ("pnpm add make", None),
+            ("bin/yarn test", None),
+            ("node_modules/yarn test", None),
+            ("python -c make", None),
+            ("python -m", None),
+            ("python -mmake", None),
+        ] {
+            let words: Vec<_> = command.split(' ').collect();
+            let keys = rules_for(&words).map(|(keys, ..)| keys);
+            assert_eq!(keys.as_deref(), expected, "{command}");
         }
     }
 

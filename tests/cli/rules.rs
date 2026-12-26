@@ -322,3 +322,26 @@ fn a_rule_that_asks_for_more_than_this_machine_has_takes_all_of_it() {
     assert!(never.messages.contains(reason), "{}", never.messages);
     assert!(!place.has("never", "started"));
 }
+
+#[test]
+fn the_program_of_a_virtual_environment_has_the_rule_of_its_name() {
+    let place = Place::new();
+    let rules = "pytest = \"--use cores=3\"\nvitest = \"--use cores=2\"\n";
+    write_rules(&place.root, rules);
+    let of = |program: &str| {
+        let answer = place.ask(&["explain", program, "tests"]);
+        answer.lines().next().unwrap().to_owned()
+    };
+    let bin = format!(
+        "env{}bin{}",
+        std::path::MAIN_SEPARATOR,
+        std::path::MAIN_SEPARATOR
+    );
+    fs::create_dir_all(place.root.join(&bin)).unwrap();
+    let program = format!("{bin}pytest");
+    assert!(of(&program).ends_with("(the default)"), "{}", of(&program));
+    fs::write(place.root.join("env/pyvenv.cfg"), "").unwrap();
+    assert!(of(&program).contains("cores=3"), "{}", of(&program));
+    let program = "node_modules/.bin/vitest".replace('/', std::path::MAIN_SEPARATOR_STR);
+    assert!(of(&program).contains("cores=2"), "{}", of(&program));
+}

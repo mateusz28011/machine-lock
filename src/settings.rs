@@ -154,6 +154,15 @@ impl Settings {
                 "xargs",
                 "rtk",
                 "rtk proxy",
+                "npx",
+                "bunx",
+                "pnpm exec",
+                "yarn exec",
+                "npm exec",
+                "uv run",
+                "poetry run",
+                "pipenv run",
+                "bundle exec",
             ]
             .map(str::to_owned)
             .to_vec(),
