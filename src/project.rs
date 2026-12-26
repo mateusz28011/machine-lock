@@ -33,32 +33,96 @@ impl Rule {
         })
     }
 
-    /// How many words of the command the rule names, and whether as they are typed. Nothing if it is
-    /// about others. See `best`.
+    /// How many words of the command the rule names that say something, whether these are all that were
+    /// typed so far, and whether the first one is as it was typed. Nothing if it is about others. See
+    /// `best`.
     fn matches(
         &self,
         command: &Candidate,
         folder: &Path,
         is_of_folder: bool,
-    ) -> Option<(usize, bool)> {
-        let words = || self.key.split_whitespace();
-        let count = words().count();
-        let first = words().next()?;
+    ) -> Option<(usize, bool, bool)> {
+        let key: Vec<_> = self.key.split_whitespace().collect();
+        let first = *key.first()?;
         let is_typed = first == command.words[0];
         let is_same_file = || command.file.is_some() && command.file == shell::path(folder, first);
         let is_other_file = || is_of_folder && command.file.is_some() && !is_same_file();
-        let is_same = count <= command.words.len()
-            && words().zip(command.words).skip(1).all(|(a, b)| a == b)
-            && (is_typed && !is_other_file() || is_same_file());
-        is_same.then_some((count, is_typed))
+        if !(is_typed && !is_other_file() || is_same_file()) {
+            return None;
+        }
+        let begin_with = |words: &[&String], key: &[&str]| {
+            key.len() <= words.len() && key.iter().zip(words).skip(1).all(|(a, b)| a == b)
+        };
+        let all: Vec<_> = command.words.iter().collect();
+        if begin_with(&all, &key) {
+            let idle = command.idle[..key.len()].iter();
+            return Some((idle.filter(|is_idle| !**is_idle).count(), true, is_typed));
+        }
+        let telling = command.words.iter().zip(&command.idle);
+        let telling = telling.filter(|(_, is_idle)| !**is_idle);
+        let telling: Vec<_> = telling.map(|(word, _)| word).collect();
+        let key = telling_words(&key);
+        begin_with(&telling, &key).then_some((key.len(), false, is_typed))
     }
+
+    /// Whether the command, which it matches, says no more than this.
+    pub fn is_whole(&self, command: &Candidate) -> bool {
+        let key: Vec<_> = self.key.split_whitespace().collect();
+        let is_typed = key.len() <= command.words.len()
+            && key.iter().zip(command.words).skip(1).all(|(a, b)| a == b);
+        if is_typed {
+            return command.idle[key.len()..].iter().all(|is_idle| *is_idle);
+        }
+        let telling = command.idle.iter().filter(|is_idle| !**is_idle).count();
+        telling_words(&key).len() == telling
+    }
+}
+
+/// The words of a rule without those that say nothing. A rule for another folder is for that folder.
+fn telling_words<'a>(key: &[&'a str]) -> Vec<&'a str> {
+    let idle = idle_words(key, |_| false);
+    let words = key.iter().zip(idle).filter(|(_, is_idle)| !is_idle);
+    words.map(|(word, _)| *word).collect()
 }
 
 /// A command as the rules are compared with it.
 pub struct Candidate<'a> {
     pub words: &'a [String],
+    /// Which of the words say nothing about what runs.
+    pub idle: Vec<bool>,
     /// The first word, if it is a path. Then it can be written in many ways.
     pub file: Option<PathBuf>,
+}
+
+/// Which words do not change what runs: `pnpm run test`, `pnpm -s test` and, if `is_own` says so of the
+/// folder, `pnpm -C web test` are all `pnpm test`, and `cargo +nightly test` is `cargo test`. Others,
+/// such as `-r` and `--filter`, change how much it is.
+pub fn idle_words(words: &[impl AsRef<str>], is_own: impl Fn(&str) -> bool) -> Vec<bool> {
+    let mut idle = vec![false; words.len()];
+    let word = |at: usize| words.get(at).map(AsRef::as_ref);
+    let program = word(0).map(shell::name);
+    if program == Some("cargo") && word(1).is_some_and(|word| word.starts_with('+')) {
+        idle[1] = true;
+    }
+    if !matches!(program, Some("npm" | "pnpm" | "yarn")) {
+        return idle;
+    }
+    let (mut at, mut has_run) = (1, false);
+    while let (Some(option), next) = (word(at), word(at + 1)) {
+        let count = match (option, option.split_once('=')) {
+            ("-s" | "--silent", _) => 1,
+            ("-C" | "--dir" | "--prefix" | "--cwd", _) if next.is_some_and(&is_own) => 2,
+            (_, Some(("--dir" | "--prefix" | "--cwd", folder))) if is_own(folder) => 1,
+            ("run" | "run-script", _) if next.is_some() && !has_run => {
+                has_run = true;
+                1
+            }
+            _ => break,
+        };
+        idle[at..at + count].fill(true);
+        at += count;
+    }
+    idle
 }
 
 /// The rule that names the most words of the command. The files that rules name are in `folder`. If the
@@ -193,10 +257,58 @@ mod tests {
             let words: Vec<_> = command.split(' ').map(str::to_owned).collect();
             let command = Candidate {
                 words: &words,
+                idle: idle_words(&words, |_| false),
                 file: None,
             };
             let rule = best(&rules, &command, Path::new(""), true).map(|rule| rule.key.as_str());
             assert_eq!(rule, expected, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn a_script_is_the_same_however_it_is_started() {
+        let rules = r#"
+            [commands]
+            "pnpm" = "--use cores=1"
+            "pnpm run" = "--use cores=2"
+            "pnpm test" = "--use cores=3"
+            "pnpm run test:e2e" = "--use cores=4"
+            "pnpm -C web build" = "--use cores=5"
+            "pnpm -r test" = "--use cores=6"
+            "cargo test" = "--use cores=7"
+        "#;
+        let rules = parse(rules).unwrap();
+        for (command, expected) in [
+            ("pnpm test", ("pnpm test", true)),
+            ("pnpm run test", ("pnpm test", true)),
+            ("pnpm -s run test --watch", ("pnpm test", false)),
+            ("pnpm run -s test", ("pnpm test", true)),
+            ("pnpm -C web test", ("pnpm test", true)),
+            ("pnpm --dir=web run test", ("pnpm test", true)),
+            ("pnpm test:e2e", ("pnpm run test:e2e", true)),
+            ("pnpm run test:e2e", ("pnpm run test:e2e", true)),
+            ("pnpm run lint", ("pnpm run", false)),
+            ("pnpm lint", ("pnpm", false)),
+            ("pnpm run", ("pnpm run", true)),
+            ("pnpm run run", ("pnpm run", false)),
+            // Another folder, and another amount.
+            ("pnpm -C web build", ("pnpm -C web build", true)),
+            ("pnpm build", ("pnpm", false)),
+            ("pnpm -C ../other test", ("pnpm", false)),
+            ("pnpm -r test", ("pnpm -r test", true)),
+            ("pnpm --filter web test", ("pnpm", false)),
+            ("cargo +nightly test", ("cargo test", true)),
+            ("cargo +nightly test -q", ("cargo test", false)),
+        ] {
+            let words: Vec<_> = command.split(' ').map(str::to_owned).collect();
+            let candidate = Candidate {
+                words: &words,
+                idle: idle_words(&words, |folder| folder == "web"),
+                file: None,
+            };
+            let rule = best(&rules, &candidate, Path::new(""), true).expect("a rule");
+            let found = (rule.key.as_str(), rule.is_whole(&candidate));
+            assert_eq!(found, expected, "{command}");
         }
     }
 
@@ -226,6 +338,7 @@ mod tests {
             words.extend(more.split_whitespace().map(str::to_owned));
             let command = Candidate {
                 words: &words,
+                idle: vec![false; words.len()],
                 file: shell::path(&root, path),
             };
             let rule = best(&rules, &command, &root, true).map_or("", |rule| &rule.key);
@@ -235,6 +348,7 @@ mod tests {
         let words = ["./gradlew".to_owned()];
         let command = Candidate {
             words: &words,
+            idle: vec![false],
             file: shell::path(&root.join("api"), &words[0]),
         };
         assert!(best(&rules, &command, &root, true).is_none());
