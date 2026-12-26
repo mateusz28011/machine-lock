@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::system;
 
 /// Programs that only stand between a session and its command, and that end with a single call.
-const BETWEEN: [&str; 37] = [
+const BETWEEN: [&str; 38] = [
     "sh",
     "bash",
     "zsh",
@@ -47,6 +47,7 @@ const BETWEEN: [&str; 37] = [
     "codex-linux-sandbox",
     // Of a long name Linux keeps 15 characters.
     "codex-linux-san",
+    "codex-command-runner",
 ];
 /// Programs that start commands on their own. No session stands behind those.
 const NOBODY: [&str; 6] = ["launchd", "systemd", "init", "cron", "crond", "atd"];
@@ -111,6 +112,11 @@ impl Relative {
             // A login shell has a dash in front.
             let name = name.trim_start_matches('-').to_lowercase();
             let name = name.strip_suffix(".exe").unwrap_or(&name);
+            // As in `codex-command-runner-0.180.0`.
+            let name = match name.rsplit_once('-') {
+                Some((name, version)) if version.starts_with(|c: char| c.is_ascii_digit()) => name,
+                _ => name,
+            };
             programs
                 .iter()
                 .any(|program| program.as_ref().eq_ignore_ascii_case(name))
@@ -227,7 +233,7 @@ mod tests {
     #[test]
     fn the_nearest_ancestor_that_is_no_shell_owns_the_job() {
         let run = ("machine-lock", 90);
-        let cases: [(Chain, Option<&str>); 18] = [
+        let cases: [(Chain, Option<&str>); 20] = [
             (&[("init", 0), ("agent", 5), ("zsh", 9), run], Some("agent")),
             (&[("init", 0), ("agent", 5), run], Some("agent")),
             (
@@ -263,6 +269,16 @@ mod tests {
             (
                 &[
                     ("init", 0),
+                    ("agent.exe", 5),
+                    ("codex-command-runner-0.180.0.exe", 9),
+                    ("pwsh.exe", 9),
+                    run,
+                ],
+                Some("agent.exe"),
+            ),
+            (
+                &[
+                    ("init", 0),
                     ("agent", 5),
                     ("sandbox-exec", 9),
                     ("sh", 9),
@@ -293,6 +309,10 @@ mod tests {
             (
                 &[("init", 0), ("agent", 5), ("bashful", 9), run],
                 Some("bashful"),
+            ),
+            (
+                &[("init", 0), ("agent", 5), ("time-tracker", 9), run],
+                Some("time-tracker"),
             ),
             (&[("init", 0), ("cron", 5), ("sh", 9), run], None),
             (
