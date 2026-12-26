@@ -17,8 +17,10 @@ pub mod usage;
 mod windows;
 
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, BufReader, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
@@ -36,6 +38,7 @@ use crate::ledger::now;
 use crate::options::{self, Given, Until, split_args};
 use crate::owner::{self, Owner};
 use crate::pool::{Pool, Snapshot, look_after};
+use crate::project::Project;
 use crate::request::Request;
 use crate::settings::Settings;
 use crate::{
@@ -742,18 +745,37 @@ pub fn usage(args: &[OsString]) -> Result<End, String> {
     }))
 }
 
-/// The jobs that ended last, newest first. A command that has lost its supervisor and still runs is
-/// in the snapshot.
-pub fn recent(jobs: &Jobs, snapshot: &Snapshot) -> Vec<Record> {
+/// The jobs that ended last, newest first, and behind those of everybody more of the repository of `folder`,
+/// which others would have pushed out. A command that has lost its supervisor and still runs is in the
+/// snapshot.
+pub fn recent(jobs: &Jobs, snapshot: &Snapshot, folder: &Path) -> Vec<Record> {
     let running = snapshot.running.iter().map(|record| record.id);
     let live: Vec<u64> = running
         .chain(snapshot.waiting.iter().map(|(record, _)| record.id))
         .collect();
     let numbers = jobs.by_last_word().into_iter().map(|(_, id)| id);
-    numbers
+    let mut ended = numbers
         .filter(|id| !live.contains(id))
         .filter_map(|id| jobs.look(id))
-        .filter(Record::is_over)
-        .take(RECENT)
-        .collect()
+        .filter(Record::is_over);
+    let mut recent: Vec<_> = ended.by_ref().take(RECENT).collect();
+    let repository = |folder: &Path| {
+        let project = Project::of(folder);
+        project.common_name(&project.root)
+    };
+    let own = repository(folder);
+    let mut known = BTreeMap::new();
+    let mut is_own = |record: &Record| {
+        let project = &record.request.project;
+        let of = || {
+            let root = Path::new(project);
+            // A worktree that is gone cannot say any more to which repository it belonged.
+            let origin = record.origin.as_ref().filter(|_| !root.exists());
+            repository(root) == own
+                || origin.is_some_and(|origin| Path::new(&origin.scope).starts_with(&own))
+        };
+        *known.entry(project.clone()).or_insert_with(of)
+    };
+    recent.extend(ended.filter(|record| is_own(record)).take(RECENT));
+    recent
 }
