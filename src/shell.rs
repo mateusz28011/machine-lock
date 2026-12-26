@@ -34,6 +34,8 @@ const SEARCHERS: [&str; 9] = [
 ];
 /// Where nothing comes from, and where nobody reads what goes there.
 const NOTHING: [&str; 2] = ["/dev/null", "$null"];
+/// Stands for where the output goes if nobody says it, such as the next `|`.
+const ONWARDS: &str = "|";
 
 #[derive(Debug, PartialEq)]
 pub struct Word {
@@ -58,6 +60,8 @@ pub struct Call {
     pub is_data: Option<bool>,
     /// Whether that is a program that searches it.
     pub is_searched: bool,
+    /// The pipelines that it is in, each with the number of its part there.
+    pub pipelines: Vec<(usize, usize)>,
 }
 
 impl Call {
@@ -95,6 +99,7 @@ pub fn read(text: &str, language: Language) -> Option<Vec<Step>> {
         steps: Vec::new(),
         depth: 0,
         is_captured: false,
+        pipelines: 0,
     };
     reader.list(false)?;
     Some(reader.steps)
@@ -154,6 +159,8 @@ struct Reader {
     steps: Vec<Step>,
     depth: usize,
     is_captured: bool,
+    /// How many there were up to here.
+    pipelines: usize,
 }
 
 /// One part of a pipeline: a command, or several in brackets or in a loop.
@@ -180,6 +187,10 @@ impl Part {
     fn is_data(&self) -> Option<bool> {
         let output = self.output.as_deref()?;
         let errors = self.errors.as_deref();
+        // In `2>&1 >/dev/null | grep` the errors go on alone.
+        if output == ONWARDS || (errors == Some(ONWARDS) && NOTHING.contains(&output)) {
+            return None;
+        }
         let is_mixed = errors == Some(output) || errors == Some("&1");
         Some(!is_mixed && !NOTHING.contains(&output))
     }
@@ -283,6 +294,7 @@ impl Reader {
                 has_input: None,
                 is_data: None,
                 is_searched: false,
+                pipelines: Vec::new(),
             }));
         }
     }
@@ -308,7 +320,9 @@ impl Reader {
     fn end_pipeline(&mut self, draft: &mut Draft) {
         let mut end = self.steps.len();
         let (mut next, mut is_searched) = (None, false);
-        for part in draft.parts.drain(..).rev() {
+        let is_pipeline = draft.parts.len() > 1;
+        self.pipelines += usize::from(is_pipeline);
+        for (number, part) in draft.parts.drain(..).enumerate().rev() {
             let is_data = part.is_data().or(next);
             // A block of PowerShell gets it as a variable.
             let is_block = part.is_group && self.language == Language::PowerShell;
@@ -321,6 +335,9 @@ impl Reader {
                     call.has_input = call.has_input.or(has_input);
                     call.is_data = call.is_data.or(is_data);
                     call.is_searched |= is_searched;
+                    if is_pipeline {
+                        call.pipelines.push((self.pipelines, number));
+                    }
                 }
             }
             // What such a program gets goes on to where its own output goes.
@@ -631,8 +648,10 @@ impl Reader {
             steps: vec![Step::Open],
             depth: self.depth,
             is_captured: true,
+            pipelines: self.pipelines,
         };
         reader.list(false)?;
+        self.pipelines = reader.pipelines;
         self.steps.append(&mut reader.steps);
         self.steps.push(Step::Close);
         Some(self.text[start..self.at].iter().collect())
@@ -706,7 +725,9 @@ impl Reader {
             }
             // In PowerShell the errors go with the output wherever that goes later.
             ("2", Some("1")) if self.is_powershell() => part.errors = Some("&1".to_owned()),
-            ("2", Some("1")) => part.errors = part.output.clone(),
+            ("2", Some("1")) => {
+                part.errors = part.output.clone().or(Some(ONWARDS.to_owned()));
+            }
             ("" | "1", Some("2")) => {
                 part.output = Some(part.errors.get_or_insert_with(|| "&2".to_owned()).clone());
             }

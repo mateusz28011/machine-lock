@@ -50,6 +50,11 @@ impl Quantity {
     pub fn as_f64(self) -> f64 {
         self.parts as f64 / self.per_unit as f64
     }
+
+    pub fn rounded_up(self) -> u64 {
+        let units = self.parts.div_ceil(self.per_unit);
+        units.try_into().unwrap_or(u64::MAX)
+    }
 }
 
 /// With two digits at most, and never less than it is.

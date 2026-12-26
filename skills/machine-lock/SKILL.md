@@ -38,7 +38,8 @@ Everything light you run directly. So does a server that stays up, which would k
   answer. That is about twenty lines: the ID, the lines that name the error, and the exit status is that of
   the job. All the rest is kept, so search it with `machine-lock log ID | grep …` instead of running the
   command again. If a file or another program needs the whole output, leave out `run`:
-  `machine-lock pg_dump app > app.sql`.
+  `machine-lock pg_dump app > app.sql`. In a pipeline put it in front of one command only, or two of them can
+  wait for each other forever.
 - **Build jobs.** Write no number of your own. Cargo, `cmake --build` and `pytest -n auto` find theirs in the
   environment, as a share of the machine. Others, such as make, Ninja, Jest, Vitest, Playwright and Gradle, need
   it as an argument: `machine-lock run sh -c 'make -j"$MACHINE_LOCK_JOBS"'`.

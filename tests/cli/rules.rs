@@ -343,6 +343,27 @@ fn the_program_of_a_virtual_environment_has_the_rule_of_its_name() {
     assert!(of(&program).ends_with("(the default)"), "{}", of(&program));
     fs::write(place.root.join("env/pyvenv.cfg"), "").unwrap();
     assert!(of(&program).contains("cores=3"), "{}", of(&program));
+    let example = program.replace("bin", "examples");
+    assert!(of(&example).ends_with("(the default)"), "{}", of(&example));
     let program = "node_modules/.bin/vitest".replace('/', std::path::MAIN_SEPARATOR_STR);
     assert!(of(&program).contains("cores=2"), "{}", of(&program));
+}
+
+#[test]
+fn commands_of_one_text_keep_the_cores_that_go_with_a_slot() {
+    let place = Place::with("resources.cores 12\nslots 2");
+    let rules =
+        "[commands]\nmake = '--use slots=1'\nlint = '--use cores=1'\nbig = '--use cores=9'\n";
+    fs::write(place.root.join(".machine-lock.toml"), rules).unwrap();
+    for (text, expected) in [
+        ("make && lint", "cores=6,slots=1 "),
+        ("lint; make", "cores=6,slots=1 "),
+        ("make && big", "cores=9,slots=1 "),
+        ("make && make", " slots=1 "),
+        ("lint && big", " cores=9 "),
+    ] {
+        let answer = place.ask(&["explain", "sh", "-c", text]);
+        let need = answer.lines().next().unwrap();
+        assert!(need.contains(expected), "{text}: {need}");
+    }
 }

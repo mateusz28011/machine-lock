@@ -259,10 +259,12 @@ fn says_it_passed(line: &str) -> bool {
     let without_progress = line
         .rsplit_once(" [")
         .map_or(line, |(front, _)| front.trim_end());
+    let first = line.split_whitespace().next();
+    let names_a_test_of_python = first.is_some_and(|first| first.contains("::"));
     ENDS.iter().any(|end| line.ends_with(end))
         || STARTS.iter().any(|start| line.starts_with(start))
         || line.strip_prefix("ok ").is_some_and(is_counted)
-        || without_progress.ends_with(" PASSED")
+        || (without_progress.ends_with(" PASSED") && names_a_test_of_python)
         // CTest.
         || (line.contains(" Test ") && line.contains(" Passed ") && line.ends_with(" sec"))
 }
@@ -706,6 +708,8 @@ mod tests {
             "PASSWORD: x",
             "test result: ok. 1 passed",
             "ok then",
+            "ERROR: expected status PASSED",
+            "ERROR: a::b is not PASSED",
         ] {
             assert_eq!(
                 excerpt(&format!("a\n{other}\nb\n"), 20, 4000),

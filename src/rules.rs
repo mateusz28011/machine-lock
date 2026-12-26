@@ -1,13 +1,15 @@
 //! Which rule a command has. `run`, `explain` and the hook for agents all ask here, so that they find the
 //! same one.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::options::{Need, Options};
+use crate::options::{Amount, CORES, Need, Options, SLOTS};
 use crate::project::{Candidate, Project, best};
+use crate::schedule;
 use crate::settings::Settings;
-use crate::shell::{self, Call, Language, Step};
+use crate::shell::{self, Call, Language, Step, Word};
 
 /// So deep is `sh -c` looked into.
 const DEEPEST: usize = 5;
@@ -206,6 +208,20 @@ impl<'a> Search<'a> {
         Ok(None)
     }
 
+    /// Whether the command goes through the queue already, itself or in the text of a `sh -c`.
+    pub fn is_queued(&self, words: &[Word]) -> bool {
+        let words: Vec<_> = words.iter().map(|word| word.text.clone()).collect();
+        let is_assignment = |word: &&String| shell::assignment(word).is_some();
+        let start = words.iter().take_while(is_assignment).count();
+        let places = places(&words, start, &self.settings.wrappers);
+        places.into_iter().any(|place| {
+            let program = name(&words[place]);
+            program == "machine-lock"
+                || self.settings.interpreters.iter().any(|own| own == program)
+                    && matches!(interpreted(&words[place..]), Interpreted::Text(text) if text.contains("machine-lock"))
+        })
+    }
+
     /// Finds the place for `machine-lock` before the last of these programs, each of which starts the
     /// next one. It is in front of all of them: a `timeout` is then one for the job and not for the
     /// caller, and `sudo` does not lead to the pool of another user. Only what belongs to the shell, and
@@ -230,9 +246,11 @@ impl<'a> Search<'a> {
         let file = shell::path(&folder, program)?;
         let directory = file.parent()?;
         let is_of_python = || {
-            directory
-                .parent()
-                .is_some_and(|parent| parent.join("pyvenv.cfg").is_file())
+            let programs = directory
+                .file_name()
+                .is_some_and(|name| name == "bin" || name.eq_ignore_ascii_case("Scripts"));
+            let environment = directory.parent().filter(|_| programs);
+            environment.is_some_and(|folder| folder.join("pyvenv.cfg").is_file())
         };
         if !directory.ends_with("node_modules/.bin") && !is_of_python() {
             return None;
@@ -284,13 +302,13 @@ impl<'a> Search<'a> {
         self.depth -= 1;
         (self.folder, self.is_off) = around;
         let commands = commands?.into_iter().map(|(found, _)| found).collect();
-        Ok(together(commands))
+        Ok(together(commands, &self.settings.policy.capacities))
     }
 }
 
 /// The rules of a text with these commands, which run one after the other. It needs the most of each
-/// resource that one of them needs.
-fn together(commands: Vec<Option<Found>>) -> Option<Found> {
+/// resource that one of them needs, and of the cores also what goes with the slots of one.
+fn together(commands: Vec<Option<Found>>, capacities: &BTreeMap<String, u64>) -> Option<Found> {
     let count = commands.len();
     let found: Vec<Found> = commands.into_iter().flatten().collect();
     if found.is_empty() {
@@ -300,14 +318,31 @@ fn together(commands: Vec<Option<Found>>) -> Option<Found> {
     let is_alone = count == 1;
     let (mut keys, mut sources) = (Vec::new(), Vec::new());
     let mut most: Option<Need> = None;
+    let mut shares = Vec::new();
     for found in &found {
         add_new(&mut keys, &found.keys);
         if let Some((source, need)) = found.need() {
             add_new(&mut sources, std::slice::from_ref(source));
+            shares.extend(schedule::share_of_cores(need, capacities).map(|share| {
+                match need.has_all(SLOTS) {
+                    true => Amount::All,
+                    false => Amount::Units(share.rounded_up()),
+                }
+            }));
             most = Some(match most {
                 Some(most) => most.or_more(need),
                 None => need.clone(),
             });
+        }
+    }
+    // Who names cores gets no others, so those of a slot have to be named too.
+    if most
+        .as_ref()
+        .is_some_and(|most| most.amount(CORES).is_some())
+    {
+        for share in shares {
+            let share = Need::Use(BTreeMap::from([(CORES.to_owned(), share)]));
+            most = most.map(|most| most.or_more(&share));
         }
     }
     // That one command asks for nothing says nothing about the others.

@@ -129,6 +129,21 @@ fn a_slot_has_its_share_of_the_cores_also_for_what_runs_inside() {
 }
 
 #[test]
+fn more_than_there_is_is_refused_inside_too() {
+    let place = Place::with("resources.cores 8");
+    let mut inner = nested(
+        &place,
+        &["--use", "cores=8"],
+        &["--use", "cores=100"],
+        "never",
+    );
+    inner.exit_with(2);
+    let expected = "it asks for cores=100, and there are only 8";
+    assert!(inner.messages.contains(expected), "{}", inner.messages);
+    assert!(!place.has("never", "started"));
+}
+
+#[test]
 fn a_slot_and_cores_are_the_same_machine() {
     let place = Place::with("resources.cores 12\nslots 2");
     let ordinary = place.hold(&[], "ordinary");

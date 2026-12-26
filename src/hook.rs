@@ -3,14 +3,15 @@
 //!
 //! It is never in the way: whatever it does not understand, or cannot read, passes.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
 use crate::pool::Pool;
-use crate::rules::{Found, Search};
-use crate::shell::{Call, Language, Word};
+use crate::rules::{Commands, Found, Search};
+use crate::shell::{Call, Language};
 
 /// A longer text passes unread, because everybody waits for this.
 const LONGEST_TEXT: usize = 100_000;
@@ -79,9 +80,13 @@ fn find(text: &str, language: Language, mut search: Search) -> Result<Vec<Heavy>
     let last = commands.last().map(|(_, call)| call);
     let end = last.and_then(|last| only_the_end(text, last));
     let count = commands.len();
+    let queued = one_of_each_pipeline(&commands, &search);
     for (index, (found, call)) in commands.into_iter().enumerate() {
         // A script that asks for nothing puts its own parts into the queue.
-        let is_heavy = |found: &Found| found.need().is_none_or(|(_, need)| !need.is_nothing());
+        let is_heavy = |found: &Found| {
+            found.need().is_none_or(|(_, need)| !need.is_nothing())
+                && call.pipelines.iter().all(|(id, part)| queued[id] == *part)
+        };
         if let Some(found) = found.filter(is_heavy) {
             let words = &call.words[found.place..];
             let written: Vec<_> = words.iter().map(|word| word.written.as_str()).collect();
@@ -103,21 +108,37 @@ fn find(text: &str, language: Language, mut search: Search) -> Result<Vec<Heavy>
     Ok(all)
 }
 
+/// The part of each pipeline that goes through the queue: one that is there already, or else the first that
+/// has a rule. The others pass, because the parts run together: one that has its place and one that waits for
+/// its own could wait for each other forever.
+fn one_of_each_pipeline(commands: &Commands, search: &Search) -> BTreeMap<usize, usize> {
+    let mut parts = BTreeMap::new();
+    let is_queued = |(_, call): &&(Option<Found>, Call)| search.is_queued(&call.words);
+    let has_rule = |(found, _): &&(Option<Found>, Call)| found.is_some();
+    let first = commands.iter().filter(is_queued);
+    for (_, call) in first.chain(commands.iter().filter(has_rule)) {
+        for (id, part) in &call.pipelines {
+            parts.entry(*id).or_insert(*part);
+        }
+    }
+    parts
+}
+
 /// Where ` | tail -20` begins, if the text ends with that and `last` is it. It is of no use behind `run`, and
 /// hides the exit status.
 fn only_the_end(text: &str, last: &Call) -> Option<usize> {
     let [program, options @ ..] = &*last.words else {
         return None;
     };
-    // Without a file, whose name would be another word.
-    let is_option = |word: &Word| {
-        let name = word.text.strip_prefix('-').unwrap_or_default();
-        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric())
-    };
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|c| c.is_ascii_digit());
+    // `-n 20`, `-c 100`, `-n20` and `-20`. Anything else can be a file, or do more.
     let is_plain = match options {
         [] => true,
-        [option] => is_option(option),
-        [option, number] => is_option(option) && number.text.parse::<u32>().is_ok(),
+        [option] => {
+            let number = option.text.strip_prefix('-');
+            number.is_some_and(|number| is_number(number.strip_prefix('n').unwrap_or(number)))
+        }
+        [option, number] => ["-n", "-c"].contains(&&*option.text) && is_number(&number.text),
         _ => false,
     };
     if !is_plain || !["tail", "head"].contains(&&*program.written) {
@@ -398,7 +419,14 @@ mod tests {
             // A file or another program needs all of it.
             "ML pg_dump app > backup.sql",
             "ML pg_dump app 2> errors >> backup.sql",
-            "ML pg_dump app | ML psql other",
+            // One of a pipeline: two that wait for each other's place would wait forever.
+            "ML pg_dump app | psql other",
+            "ML pg_dump app |& (cd api; make | psql other)",
+            "{ ML make && ML cargo test; } | psql app",
+            "cat a | ML psql app | make; RUN make",
+            // Only the errors go on.
+            "ML make 2>&1 >/dev/null | grep error",
+            "RUN make > /dev/null 2>&1 | less",
             "ML pg_dump app | grep -v '^--' | gzip > a.gz",
             "ML pg_dump app | grep -v '^--' > backup.sql",
             "(cd db && ML pg_dump app) | gzip",
@@ -445,8 +473,12 @@ mod tests {
             ("make | tail -5 > /dev/null", ""),
             ("make | tail -5 log", ""),
             ("make | tail log", ""),
-            ("make | tail -f", "ML make"),
-            ("make | tail -n +5", "ML make"),
+            ("make | tail -f", ""),
+            ("make | tail -f 123", ""),
+            ("make | tail -c5", ""),
+            ("make | tail -n +5", ""),
+            ("make | head -n", ""),
+            ("make | head -5", "ML make"),
             ("make | tail -5 | cat", ""),
             ("make | cat | tail -5", ""),
             ("make; echo a | tail", ""),
@@ -488,6 +520,9 @@ mod tests {
             "caffeinate -i machine-lock make",
             "machine-lock run sh -c 'make && cargo test'",
             "sh -c 'machine-lock run make'",
+            // Another one of the pipeline is in the queue.
+            "make | machine-lock psql app",
+            "sh -c 'machine-lock pg_dump a' | timeout 60 psql app",
             "machine-lock explain cargo test",
             // The way out.
             "MACHINE_LOCK=off cargo test",

@@ -43,9 +43,10 @@ job would take the early answer for a failure.
 
 **What the answer has.** For a command that failed, the last lines of the output, and before them the first
 ones that name an error, each with the lines that say more about it. Lines that only say that a test passed
-are left out. In a log of many megabytes only a part at both ends is searched. The line `While it ran` has
-the highest load of the machine and the least free disk of that time: with a load far above the number of
-cores, or with no disk left, a test can fail that is right. For a command that passed, only the last line. `machine-lock log 2` prints everything.
+are left out. In a log of many megabytes only a part at both ends is searched. The line `While it ran` has the
+highest load of the machine and the least free disk of that time: with a load far above the number of cores,
+or with no disk left, a test can fail that is right. For a command that passed, only the last line.
+`machine-lock log 2` prints everything.
 
 **A call that is cut off** changes nothing. If `run` or `wait` is killed, whether by a time limit or with
 its whole process group, the job goes on, and `machine-lock wait` finds it. Ctrl-C is different: on `run` it
@@ -57,8 +58,9 @@ neither a shell nor a wrapper: the agent, the terminal, or a tool such as make. 
 processes, so ask `machine-lock explain run <command>` which one it is. If it names a launcher that ends with
 each call, add the name of that program to the list in `rules.wrappers`, which `machine-lock settings` shows.
 For a single call, `MACHINE_LOCK_REQUESTER` names the process. With `--outlive-session` the job goes on by
-itself, and the answer of a job that ended with its session says so. An `ssh` call is a session too: `ssh host
-'machine-lock run --answer-in 0s make'` ends the job with the connection, unless it has that option. A job inside another command ends with that command in any case.
+itself, and the answer of a job that ended with its session says so. An `ssh` call is a session too:
+`ssh host 'machine-lock run --answer-in 0s make'` ends the job with the connection, unless it has that option.
+A job inside another command ends with that command in any case.
 
 **Cancel.** `machine-lock cancel 6 7` stops jobs with the processes that they started. They are asked to
 end, and after 10 seconds (`jobs.stop_after`) they are killed. Then the jobs that were started inside of
@@ -217,10 +219,10 @@ takes its share of those too: one of two slots on twelve cores is six cores, one
 ordinary build and one with `cores=8` are not counted as if each had the machine for itself. With both named,
 as in `cores=6,slots=1`, it is what it says. While `slots` or `cores` is set to 0 there are no shares.
 
-Otherwise a command counts only against the resources that it names, and an exclusive one against all that name `slots`, `cores`, `memory` or `gpu`. Every other name is
-a thing that only so many can use at a time: a port, a device, a licence. Who holds nothing but such a thing
-does not disturb a benchmark, and may hold it for hours. So for a command that also works hard ask for both,
-such as `--use simulator=1,cores=4`.
+Otherwise a command counts only against the resources that it names, and an exclusive one against all that
+name `slots`, `cores`, `memory` or `gpu`. Every other name is a thing that only so many can use at a time: a
+port, a device, a licence. Who holds nothing but such a thing does not disturb a benchmark, and may hold it
+for hours. So for a command that also works hard ask for both, such as `--use simulator=1,cores=4`.
 
 Unless `MACHINE_LOCK_DIR` says otherwise, the pool is a directory of the user, with mode 0700 on macOS
 and Linux:
@@ -366,9 +368,10 @@ says the same for all projects:
   file with the rule, and `./build.sh` typed in another folder is another script. A rule in the settings
   starts at the root of the repository, and counts as well wherever somebody types the same words.
 - `sh -c '...'` has the rules of the commands in its text, also after a `cd` in it. If there are several, the
-  job asks for the most of each resource that one of them asks for, and runs alone if one of them has to. Two
-  things of a rule count only if there is no other command in the text besides `cd`: its `--run-limit`, which
-  would be too short for all of them, and its `--use none`, because the others do not queue for themselves.
+  job asks for the most of each resource that one of them asks for, the cores that go with a slot included,
+  and runs alone if one of them has to. Two things of a rule count only if there is no other command in the
+  text besides `cd`: its `--run-limit`, which would be too short for all of them, and its `--use none`,
+  because the others do not queue for themselves.
 - `machine-lock explain <command>` names the rules that count. They are the same for `run` and for
   [the hook](#the-hook).
 - A repository can come to a machine that has less than its rules ask for. A rule for `cores=12` then takes all
@@ -399,6 +402,9 @@ stdin, and refuses a command that has a rule and does not go through the queue. 
   behind `|`, in front of `|` unless that program only shows what it gets (`tail`, `less`), and with `> file`
   unless the errors go there too, as in `> log 2>&1`. `grep` and `tee` need the whole output too. To search
   it more than once, use `run`, and then `machine-lock log ID | grep ...`.
+- **In a pipeline** only the first command that has a rule goes through the queue, and the others pass, as in
+  `machine-lock pg_dump a | psql b`. They run together, so two that each need a place could wait for each other
+  forever. Keep to that where you write `machine-lock` yourself.
 - **A `| tail` or `| head` at the very end** is left out of that call: the answer of `run` is short, and
   behind a `|` the shell forgets that the command failed.
 - **What passes:** everything without a rule, a rule that asks for nothing (`--use none`), and words that
