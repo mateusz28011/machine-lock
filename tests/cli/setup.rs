@@ -116,7 +116,7 @@ fn setup_can_be_for_one_agent() {
 fn setup_says_what_the_sandbox_of_codex_needs_and_does_not_do_it() {
     let place = Place::new();
     agent(&place, "codex", "[]", "nothing");
-    let config = place.root.join("codex/config.toml");
+    let config = place.root.join("codex").join("config.toml");
     let (status, text) = setup(&place, &[]);
     assert_eq!(status, Some(0), "{text}");
     assert!(text.contains(&*config.to_string_lossy()), "{text}");

@@ -275,7 +275,8 @@ fn a_command_in_a_folder_that_is_gone_still_runs() {
 
 #[test]
 fn a_rule_that_asks_for_more_than_this_machine_has_takes_all_of_it() {
-    let place = Place::with("resources.cores 8\nresources.memory 64");
+    // The number of jobs must not depend on the memory of the machine that runs this.
+    let place = Place::with("resources.cores 8\nresources.memory 64\njobs.memory 0.01");
     let program = place.helper("go", "ruled").remove(0);
     let rule = |need: &str| {
         let rule = format!("[commands]\n'{}' = '--use {need}'\n", program.display());
