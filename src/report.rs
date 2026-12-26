@@ -95,13 +95,10 @@ fn who(record: &Record) -> String {
 type Line = [String; 4];
 
 /// `review: codex exec "Read the diff..."`, for a command with the label `review`.
-pub fn command_line(record: &Record) -> String {
-    let label = record.label.as_ref();
-    let label = label
-        .map(|label| shortened(label) + ": ")
-        .unwrap_or_default();
-    let words: Vec<_> = record.words.iter().map(|word| shortened(word)).collect();
-    label + &one_line(&words.join(" "), LONGEST_COMMAND)
+pub fn command_line(label: Option<&str>, words: &[String]) -> String {
+    let label = label.map(|label| shortened(label) + ": ");
+    let words: Vec<_> = words.iter().map(|word| shortened(word)).collect();
+    label.unwrap_or_default() + &one_line(&words.join(" "), LONGEST_COMMAND)
 }
 
 pub fn folder(path: &str) -> String {
@@ -110,7 +107,10 @@ pub fn folder(path: &str) -> String {
 
 /// `more` is what else there is to say about it.
 fn line(record: &Record, what: &str, time: String, more: Option<String>) -> Line {
-    let (command, folder) = (command_line(record), folder(&record.folder));
+    let (command, folder) = (
+        command_line(record.label.as_deref(), &record.words),
+        folder(&record.folder),
+    );
     let mut rest = format!("{command}  ({folder}, {}", who(record));
     if record.priority != 0 {
         rest += &format!(", priority {}", record.priority);

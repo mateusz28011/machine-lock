@@ -375,7 +375,7 @@ fn the_list_has_a_line_for_each_command() {
     );
     let program = place.helper("go", "job")[0].to_string_lossy().into_owned();
     write_rule(&place, &program, "--use cores=6");
-    after(&place, &[], &[1.9, 1.2, 0.8]);
+    after(&place, &["--label", "by day"], &[1.9, 1.2, 0.8]);
     for id in 1..=3 {
         change(&place, id, |record| {
             record["origin"]["is_whole"] = true.into()
@@ -412,6 +412,8 @@ fn the_list_has_a_line_for_each_command() {
     let labelled: Vec<_> = labelled.collect();
     assert_eq!(labelled.len(), 1, "{text}");
     assert!(labelled[0].ends_with(&format!("  ({folder})")), "{text}");
+    assert!(lines[ruled].contains("  by day: "), "{text}");
+    assert!(lines[ruled].ends_with(&format!("  ({folder})")), "{text}");
 
     let rows = parsed(&place.ask(&["usage", "--json"]));
     let row = rows
@@ -427,7 +429,7 @@ fn the_list_has_a_line_for_each_command() {
     );
     assert_eq!(row["need"], json!({ "use": { "cores": 6 } }));
     assert!(row["advice"].is_string());
-    assert_eq!(row["label"], Value::Null);
+    assert_eq!(row["label"], "by day");
     let labels = rows.as_array().unwrap().iter().map(|row| &row["label"]);
     assert!(labels.into_iter().any(|label| label == "the nightly"));
 }
