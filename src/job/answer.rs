@@ -77,6 +77,15 @@ pub fn ran(record: &Record, now: u64) -> Option<u64> {
     record.ran_ms.or(record.request.granted_at.and_then(so_far))
 }
 
+/// `3m 18s (2m 5s of it in the queue)`, for a job with parts that waited.
+pub fn ran_text(record: &Record, now: u64, show: impl Fn(u64) -> String) -> Option<String> {
+    let ran = show(ran(record, now)?);
+    Some(match record.parts_waited_ms {
+        Some(waited) => format!("{ran} ({} of it in the queue)", show(waited)),
+        None => ran,
+    })
+}
+
 /// `job 12 waiting`, for a job that is not over, and why it waits.
 pub fn begins(id: u64, why: Option<&str>) -> String {
     match why {
@@ -118,7 +127,7 @@ pub fn headline(record: &Record, note: Option<&str>, now: u64) -> String {
     let id = record.id();
     let waited = precisely(waited(record, now));
     let ran = ran(record, now);
-    let ran_text = precisely(ran.unwrap_or_default());
+    let ran_text = ran_text(record, now, precisely).unwrap_or_else(|| precisely(0));
     let reason = record.request.reason.as_deref();
     let left = match record.is_left {
         true => " · some of its processes did not end",
@@ -234,6 +243,8 @@ pub struct Fields<'a> {
     signal: Option<i32>,
     waited_ms: u64,
     ran_ms: Option<u64>,
+    /// How much of `ran_ms` its parts waited in the queue.
+    parts_waited_ms: u64,
     /// Nothing once it was removed.
     log: Option<String>,
     reason: Option<&'a str>,
@@ -258,6 +269,7 @@ pub fn fields(record: &Record, log: Option<String>, now: u64) -> Fields<'_> {
         signal: record.signal,
         waited_ms: waited(record, now),
         ran_ms: ran(record, now),
+        parts_waited_ms: record.parts_waited_ms.unwrap_or(0),
         log,
         reason: record.request.reason.as_deref(),
         conditions: record.conditions,

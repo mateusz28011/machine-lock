@@ -46,6 +46,7 @@ ones that name an error, each with the lines that say more about it. Lines that 
 are left out. In a log of many megabytes only a part at both ends is searched. The line `While it ran` has the
 highest load of the machine and the least free disk of that time: with a load far above the number of cores,
 or with no disk left, a test can fail that is right. For a command that passed, only the last line.
+`ran 14m 5s (5m 37s of it in the queue)` is a script whose own parts had to wait.
 `machine-lock log 2` prints everything.
 
 **A call that is cut off** changes nothing. If `run` or `wait` is killed, whether by a time limit or with
@@ -85,7 +86,7 @@ command has left before you start it again. On macOS and Linux the command may r
 
 **For programs.** With `--json`, `run` and `wait` print one object on stdout, and everything else on stderr:
 
-    {"id":7,"state":"failed","exit_code":101,"signal":null,"waited_ms":0,"ran_ms":1022,"log":"/…/jobs/7/log","reason":null,"conditions":{"load":9.4,"cores":12,"disk_free":212000000000},"usage":{"cores_mean":2.1,"cores_peak":2.8,"memory_peak":910000000},"advice":null}
+    {"id":7,"state":"failed","exit_code":101,"signal":null,"waited_ms":0,"ran_ms":1022,"parts_waited_ms":0,"log":"/…/jobs/7/log","reason":null,"conditions":{"load":9.4,"cores":12,"disk_free":212000000000},"usage":{"cores_mean":2.1,"cores_peak":2.8,"memory_peak":910000000},"advice":null}
 
 `state` is `waiting`, `running`, `passed`, `failed`, `cancelled`, `interrupted`, `gave_up`, `unknown`, or
 `refused` if no job was started. `conditions` is what the answer calls `While it ran`; on Windows there is
@@ -126,7 +127,8 @@ A build that starts as many jobs as `MACHINE_LOCK_JOBS` says is never told to as
 hears only that others waited for it, because its result may be a time.
 
 **The list** of `machine-lock usage` has each rule, or the label and words of a command without one, with
-the jobs that are kept and passed. The times are means:
+the jobs that are kept and passed. The times are means. `waited` has also the time that parts of a
+script waited before they started, which is in `ran` too:
 
     jobs  ran  waited  asks for  used at most       command
        5   2m      4m  cores=6   1.9 cores, 1.1 GB  npm test  (/work/web)

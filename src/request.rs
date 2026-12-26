@@ -153,6 +153,7 @@ impl Request {
             without_place: None,
             inside: None,
             around: self.numbers_around(),
+            parts_waited: None,
             queued_at: now(),
             granted_at: None,
             reason: None,

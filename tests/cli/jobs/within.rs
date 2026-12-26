@@ -132,3 +132,39 @@ fn cancel_does_not_say_that_all_is_well_when_nobody_can_tell() {
     drop(lease);
     place.answer(&["cancel", "1"]).expect(0, "job 1 passed");
 }
+
+#[test]
+fn a_job_says_how_long_its_parts_waited() {
+    let place = Place::with("slots 1");
+    let mut first = Watcher::new(place.run(&[], "hold", "first"));
+    place.wait_for("first", "started");
+    let part = place.run(&[], "go", "part");
+    let mut script = Watcher::new(around(
+        place.run(&["--use", "none"], "launch", "script"),
+        &part,
+    ));
+    wait_until("the part waits", || {
+        let status = place.ask(&["status"]);
+        status.contains("\nwaiting, ").then_some(())
+    });
+    // Less than a second is no wait.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    place.release("first");
+    first.finish().expect(0, "passed");
+    let answer = script.finish();
+    answer.expect(0, " of it in the queue)");
+    let id = script.id();
+    let json = place.ask(&["wait", &id.to_string(), "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let waited = json["parts_waited_ms"].as_u64().unwrap();
+    assert!(
+        (1000..=json["ran_ms"].as_u64().unwrap()).contains(&waited),
+        "{json}"
+    );
+    let recent = place.ask(&["status", "--recent"]);
+    assert_eq!(
+        recent.matches(" of it in the queue)").count(),
+        1,
+        "{recent}"
+    );
+}

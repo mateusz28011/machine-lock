@@ -101,7 +101,7 @@ fn json_is_one_object_with_fields_that_stay() {
     assert!(usage["cores_mean"].is_f64(), "{usage}");
     let log = place.pool.join("jobs").join("1").join("log");
     let expected = serde_json::json!({
-        "id": 1, "state": "failed", "exit_code": 3, "signal": null, "reason": null, "log": log, "advice": null,
+        "id": 1, "state": "failed", "exit_code": 3, "signal": null, "parts_waited_ms": 0, "reason": null, "log": log, "advice": null,
     });
     assert_eq!(json, expected);
     let later: Value = serde_json::from_str(&place.answer(&["wait", "1", "--json"]).text).unwrap();

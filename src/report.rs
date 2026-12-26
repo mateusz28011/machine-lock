@@ -131,8 +131,8 @@ fn live_line(record: &Record, since_when: u64, more: Option<String>) -> Line {
 
 fn ended_line(record: &job::Record) -> Line {
     let mut times = format!("waited {}", answer::roughly(answer::waited(record, now())));
-    if let Some(ran) = answer::ran(record, now()) {
-        times += &format!(" · ran {}", answer::roughly(ran));
+    if let Some(ran) = answer::ran_text(record, now(), answer::roughly) {
+        times += &format!(" · ran {ran}");
     }
     let ended_at = record.ended_at;
     let ago = ended_at.map(|time| answer::roughly(now().saturating_sub(time)) + " ago");

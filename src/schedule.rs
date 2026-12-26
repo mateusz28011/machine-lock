@@ -693,6 +693,7 @@ mod tests {
                 without_place: None,
                 inside: None,
                 around: Vec::new(),
+                parts_waited: None,
                 queued_at: 0,
                 granted_at: None,
                 reason: None,

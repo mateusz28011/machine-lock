@@ -38,6 +38,29 @@ pub struct Origin {
     pub is_whole: bool,
 }
 
+/// When commands inside of another one waited in the queue, without overlaps: two that wait at once do
+/// not count twice.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PartsWaited(Vec<(u64, u64)>);
+
+impl PartsWaited {
+    pub fn add(&mut self, from: u64, until: u64) {
+        let mut wait = (from, until);
+        self.0.retain(|other| {
+            let is_apart = other.1 < wait.0 || wait.1 < other.0;
+            if !is_apart {
+                wait = (wait.0.min(other.0), wait.1.max(other.1));
+            }
+            is_apart
+        });
+        self.0.push(wait);
+    }
+
+    pub fn milliseconds(&self) -> u64 {
+        self.0.iter().map(|(from, until)| until - from).sum()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
     pub id: u64,
@@ -69,6 +92,8 @@ pub struct Record {
     /// not. A job ends with the first of them that ends.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub around: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts_waited: Option<PartsWaited>,
     /// Times are in milliseconds since 1970 and only for people: nothing is decided by them.
     pub queued_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,4 +103,24 @@ pub struct Record {
     /// What a newer version wrote, kept when this one writes the record again.
     #[serde(flatten)]
     pub other: Map<String, Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_that_wait_at_once_count_once() {
+        let mut waited = PartsWaited::default();
+        let mut after = |from, until| {
+            waited.add(from, until);
+            waited.milliseconds()
+        };
+        assert_eq!(after(2_000, 3_000), 1_000);
+        assert_eq!(after(6_000, 7_000), 2_000);
+        // One that came first can start last.
+        assert_eq!(after(1_000, 4_000), 4_000);
+        assert_eq!(after(3_500, 6_500), 6_000);
+        assert_eq!(after(1_500, 2_000), 6_000);
+    }
 }
