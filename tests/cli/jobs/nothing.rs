@@ -159,9 +159,7 @@ fn end_all(place: &Place, mut scripts: Vec<Watcher>, end: impl Fn(&mut Watcher))
     end(&mut first);
     wait_for_the_end_of_all_but(place, 0);
     #[cfg(unix)]
-    assert!(super::signals::is_gone(
-        place.wait_for("runs", "started").pid
-    ));
+    super::signals::assert_ends("runs", place.wait_for("runs", "started").pid);
     for name in ["waits", "job"] {
         assert!(!place.has(name, "started"), "{name} started");
     }

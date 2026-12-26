@@ -24,8 +24,7 @@ fn cancel_ends_every_process_of_a_job_and_frees_its_place() {
     assert!(!place.has("job", "done") && !place.has("job-child", "done"));
     #[cfg(unix)]
     for name in ["job", "job-child"] {
-        let pid = place.wait_for(name, "started").pid;
-        assert!(super::signals::is_gone(pid), "{name} lives");
+        super::signals::assert_ends(name, place.wait_for(name, "started").pid);
     }
 }
 

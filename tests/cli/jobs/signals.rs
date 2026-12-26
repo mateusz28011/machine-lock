@@ -19,6 +19,11 @@ pub fn is_gone(pid: u32) -> bool {
     unsafe { libc::kill(pid as i32, 0) != 0 }
 }
 
+/// Of a process whose parent has ended. For a moment after its end the system still finds it.
+pub fn assert_ends(name: &str, pid: u32) {
+    wait_until(&format!("the end of {name}"), || is_gone(pid).then_some(()));
+}
+
 #[test]
 fn whatever_kills_run_or_its_group_the_job_goes_on_and_wait_answers() {
     let place = Place::for_jobs();
@@ -214,7 +219,7 @@ fn a_supervisor_killed_while_it_is_asked_to_cancel_leaves_nothing_behind() {
     let answer = canceller.finish();
     answer.expect(0, "job 2 cancelled");
     assert!(answer.text.contains("job 1 interrupted"), "{answer:?}");
-    assert!(is_gone(place.wait_for("job", "started").pid));
+    assert_ends("job", place.wait_for("job", "started").pid);
     watcher.finish().expect(125, "interrupted");
     other.finish().expect(130, "cancelled");
 }

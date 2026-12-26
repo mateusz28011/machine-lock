@@ -106,10 +106,7 @@ fn a_job_ends_with_the_session_that_started_it() {
     );
     #[cfg(unix)]
     for name in ["job", "job-child"] {
-        assert!(
-            super::signals::is_gone(place.wait_for(name, "started").pid),
-            "{name} lives"
-        );
+        super::signals::assert_ends(name, place.wait_for(name, "started").pid);
     }
     assert!(!place.has("never", "started"));
     let owner = format!(" {})", session.child.id());
