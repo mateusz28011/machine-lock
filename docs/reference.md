@@ -123,8 +123,12 @@ either:
 - A job that ran while the load was more than 1.5 for each core, and so may have got less than it wanted.
 
 Windows has no load, so the last two are not noticed there.
-A build that starts as many jobs as `MACHINE_LOCK_JOBS` says is never told to ask for more. An exclusive job
-hears only that others waited for it, because its result may be a time.
+A build that starts as many jobs as `MACHINE_LOCK_JOBS` says is never told to ask for more.
+
+An exclusive job is told only if another one waited for it, for `answer.advise_after` or longer, because its
+result may be a time. If `--exclusive` comes from the call and not from a rule, the first such job is enough:
+
+    It had the machine alone and used at most 4.6 cores, while 2 jobs waited: if no result is a time, start it with --use cores=5, and if a few are, start those alone and the rest like that
 
 **The list** of `machine-lock usage` has each rule, or the label and words of a command without one, with
 the jobs that are kept and passed. The times are means. `waited` has also the time that parts of a

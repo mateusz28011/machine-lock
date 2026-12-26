@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use super::advice::{Advice, Kind, Run, advise};
+use super::advice::{Advice, ENOUGH, Kind, Run, advise};
 use super::answer::roughly;
 use super::record::{Jobs, Record, State};
 use crate::options::Need;
@@ -83,6 +83,7 @@ impl Kept {
         });
         Some(Run {
             asked: request.need.clone(),
+            by_rule: record.origin.as_ref()?.rule.is_some(),
             told: record.build_jobs?,
             cores,
             memory: usage.memory_peak.map(|bytes| bytes as f64 / GB),
@@ -90,14 +91,17 @@ impl Kept {
         })
     }
 
-    /// How many jobs waited while this one ran.
-    fn waited_for(&self, record: &Record) -> usize {
+    /// How many jobs waited for so long while this one ran.
+    fn waited_for(&self, record: &Record, at_least: Duration) -> usize {
         let (Some(start), Some(end)) = (record.request.granted_at, record.ended_at) else {
             return 0;
         };
         let waited = |other: &&Record| {
-            let until = other.request.granted_at.or(other.ended_at);
-            other.request.queued_at < end && until.is_none_or(|until| until > start)
+            let until = other.request.granted_at.or(other.ended_at).unwrap_or(end);
+            let waited = until
+                .min(end)
+                .saturating_sub(other.request.queued_at.max(start));
+            Duration::from_millis(waited) >= at_least
         };
         let others = self
             .records
@@ -131,7 +135,11 @@ fn line(advice: &Advice, record: &Record, folder: &str, waited: usize) -> String
         kind,
     } = advice;
     let write = what_to_write(need, record, folder);
-    let used = format!("used {used}, like the {earlier} before");
+    let used = match earlier {
+        0 => format!("used {used}"),
+        1 => format!("used {used}, like the one before"),
+        _ => format!("used {used}, like the {earlier} before"),
+    };
     match kind {
         Kind::AsksForMore | Kind::AsksForLess => {
             format!("It asked for {asked} and {used}: {write}")
@@ -174,7 +182,7 @@ pub fn advice(pool: &Pool, jobs: &Jobs, record: &Record) -> Option<String> {
         .filter_map(|other| kept.run(other, at_least))
         .collect();
     let advice = advise(&runs, &pool.settings.policy.capacities)?;
-    let waited = kept.waited_for(record);
+    let waited = kept.waited_for(record, at_least);
     match advice.kind {
         // Nothing was lost, and a benchmark is right to do it.
         Kind::Alone if waited == 0 => None,
@@ -230,7 +238,11 @@ pub fn rows(pool: &Pool, jobs: &Jobs) -> Vec<Row> {
             .first()
             .is_some_and(|run| run.asked == last.request.need);
         let advice = is_as_now.then(|| advise(&runs, &pool.settings.policy.capacities));
-        let advice = advice.flatten();
+        let waited = kept.waited_for(last, at_least);
+        // One job alone is only worth a word if it was in somebody's way.
+        let advice = advice.flatten().filter(|advice| {
+            advice.kind != Kind::Alone || waited > 0 || advice.earlier + 1 >= ENOUGH
+        });
         let measured = records
             .iter()
             .filter(|record| !kept.outer.contains(&record.id()));
@@ -262,7 +274,7 @@ pub fn rows(pool: &Pool, jobs: &Jobs) -> Vec<Row> {
             need: last.request.need.clone(),
             cores_peak: cores.max_by(f64::total_cmp),
             memory_peak: usages.iter().filter_map(|usage| usage.memory_peak).max(),
-            advice: advice.map(|advice| line(&advice, last, "", kept.waited_for(last))),
+            advice: advice.map(|advice| line(&advice, last, "", waited)),
         }
     };
     let mut rows: Vec<_> = kept.passed().into_iter().map(row).collect();

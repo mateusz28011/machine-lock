@@ -1,7 +1,7 @@
 //! Whether a command asks for far more or far less than it uses, and what it should ask for.
 //!
 //! A doubtful line does harm: agents do what they read. So nothing is said unless several jobs in a
-//! row show the same, and what is said goes by the most that a command ever used, or by the least if
+//! row show the same, or one that somebody let run alone by hand, and what is said goes by the most that a command ever used, or by the least if
 //! it uses too much. After such a change the same jobs never lead to the opposite.
 
 use std::collections::BTreeMap;
@@ -11,7 +11,7 @@ use crate::options::{Amount, Need, SLOTS};
 const CORES: &str = "cores";
 const MEMORY: &str = "memory";
 /// So many jobs in a row have to show the same.
-const ENOUGH: usize = 3;
+pub const ENOUGH: usize = 3;
 /// Who asks for this many times what it uses, asks for far too much.
 const FAR_LESS: f64 = 2.0;
 /// Who uses this many times what it was told to, uses far too much.
@@ -23,6 +23,8 @@ const HARDLY_ANY: f64 = 0.5;
 #[derive(Clone, Debug)]
 pub struct Run {
     pub asked: Need,
+    /// Whether a rule asks for that, which somebody thought about, and not the call.
+    pub by_rule: bool,
     /// How many build jobs it was told to start.
     pub told: u64,
     pub cores: f64,
@@ -91,10 +93,15 @@ pub fn advise(runs: &[Run], capacities: &BTreeMap<String, u64>) -> Option<Advice
         return None;
     }
     let same: Vec<_> = runs.iter().filter(|run| run.asked == *asked).collect();
-    if same.len() < ENOUGH {
+    // It stops the work of everybody, often for a command that nobody calls in the same way again.
+    let enough = match asked.is_exclusive() && !runs[0].by_rule {
+        true => 1,
+        false => ENOUGH,
+    };
+    let shows_all = same.iter().filter(|run| run.shows_all).count() >= enough;
+    if same.len() < enough {
         return None;
     }
-    let shows_all = same.iter().filter(|run| run.shows_all).count() >= ENOUGH;
     let capacity = |name: &str| capacities.get(name).copied().unwrap_or(0) as f64;
     // While the queue is paused nobody knows what a slot stands for.
     if capacity(SLOTS) == 0.0 || capacity(CORES) == 0.0 {
@@ -126,6 +133,13 @@ pub fn advise(runs: &[Run], capacities: &BTreeMap<String, u64>) -> Option<Advice
     if asked.is_exclusive() {
         advice.need = with(asked, CORES, room_for(used));
         advice.kind = Kind::Alone;
+        let memory = most(runs.iter().filter_map(|run| run.memory));
+        // Then two of these would not fit side by side.
+        if capacity(MEMORY) > 0.0 && memory > capacity(MEMORY) / 2.0 {
+            let units = room_for(memory).min(capacity(MEMORY) as u64);
+            advice.need = with(&advice.need, MEMORY, units);
+            advice.used += &format!(" and at most {memory:.1} GB of memory");
+        }
         return (is_less && used >= HARDLY_ANY).then_some(advice);
     }
     if used < HARDLY_ANY && shows_all && kept >= 1.0 {
@@ -214,6 +228,7 @@ mod tests {
         Run {
             told: told(&asked),
             asked,
+            by_rule: true,
             cores,
             memory: Some(memory),
             shows_all: true,
@@ -244,6 +259,8 @@ mod tests {
             ("simulator=1", [4.0, 3.9, 5.0], 1.0, "cores=4,simulator=1", "at least 3.9 cores", AsksForLess),
             ("exclusive", [1.1, 1.0, 1.0], 1.0, "cores=2", "at most 1.1 cores", Alone),
             ("exclusive,port=1", [1.1, 1.0, 1.0], 1.0, "cores=2,port=1", "at most 1.1 cores", Alone),
+            ("exclusive", [1.0; 3], 30.0, "cores=1,memory=30",
+             "at most 1.0 cores and at most 30.0 GB of memory", Alone),
             ("cores=2", [0.1, 0.0, 0.1], 0.1, "none", "at most 0.1 cores", HardlyWorks),
             ("slots=1,port=1", [0.1, 0.0, 0.1], 0.1, "port=1", "at most 0.1 cores", HardlyWorks),
             // It may hold them all the same.
@@ -280,6 +297,28 @@ mod tests {
         for (why, asked, cores) in cases {
             assert_eq!(advice(asked, &cores, 1.0), None, "{why}");
         }
+    }
+
+    #[test]
+    fn one_job_that_ran_alone_by_hand_is_enough() {
+        let by_hand = |cores| Run {
+            by_rule: false,
+            ..run("exclusive", cores, 1.0)
+        };
+        let advice = advise(&[by_hand(4.6)], &capacities()).expect("advice");
+        assert_eq!(
+            (advice.need.to_string(), advice.earlier),
+            ("cores=5".into(), 0)
+        );
+        for cores in [0.1, 6.5, 11.0] {
+            assert_eq!(advise(&[by_hand(cores)], &capacities()), None, "{cores}");
+        }
+        assert_eq!(advise(&[by_hand(1.0), by_hand(9.0)], &capacities()), None);
+        let mut others = [by_hand(1.0), by_hand(1.0)];
+        others[0].shows_all = false;
+        assert!(advise(&others, &capacities()).is_some());
+        assert_eq!(advise(&others[..1], &capacities()), None);
+        assert_eq!(advise(&[run("exclusive", 1.0, 1.0)], &capacities()), None);
     }
 
     #[test]
@@ -352,6 +391,7 @@ mod tests {
                     let told = told(&asked);
                     let next = Run {
                         asked: asked.clone(),
+                        by_rule: false,
                         told,
                         cores: cores(told as f64, n),
                         memory: None,

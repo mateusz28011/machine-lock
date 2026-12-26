@@ -303,6 +303,45 @@ fn a_job_that_had_the_machine_alone_hears_of_it_only_if_others_waited() {
     assert_eq!(advice(&place, 3).as_deref(), Some(expected));
 }
 
+/// Nobody may ever call it with the same words again, so there is no waiting for the third time.
+#[test]
+fn one_job_is_enough_if_the_call_itself_asked_for_the_whole_machine() {
+    let place = twelve_cores();
+    let set_times = |id, queued: u64, granted: u64| {
+        change(&place, id, |record| {
+            record["request"]["queued_at"] = (1_000_000 + queued).into();
+            record["request"]["granted_at"] = (1_000_000 + granted).into();
+            record["ended_at"] = (1_000_000 + granted + 60_000).into();
+        });
+    };
+    let run_alone = |waited: u64| {
+        let mut job = Watcher::new(place.run(&["--exclusive"], "go", "job"));
+        job.finish();
+        let mut other = Watcher::new(place.run(&[], "go", "other"));
+        other.finish();
+        as_if_for_a_minute(&place, job.id(), 4.6);
+        set_times(job.id(), 0, 0);
+        set_times(other.id(), 60_000 - waited, 60_000);
+        job.id()
+    };
+    let id = run_alone(45_000);
+    let expected = "It had the machine alone and used at most 4.6 cores, while 1 job waited: if no result \
+                    is a time, start it with --use cores=5, and if a few are, start those alone and the \
+                    rest like that";
+    assert_eq!(advice(&place, id).as_deref(), Some(expected));
+    assert!(place.ask(&["usage"]).contains(expected));
+    // One that came at its end lost nothing.
+    set_times(id + 1, 55_000, 60_000);
+    assert_eq!(advice(&place, id), None);
+    assert!(!place.ask(&["usage"]).contains("machine alone"));
+    // Whoever wrote the rule thought about it.
+    set_times(id + 1, 15_000, 60_000);
+    change(&place, id, |record| {
+        record["origin"]["rule"] = json!(["cargo bench", "rules.toml"])
+    });
+    assert_eq!(advice(&place, id), None);
+}
+
 #[test]
 fn what_proves_nothing_is_left_out() {
     let place = twelve_cores();

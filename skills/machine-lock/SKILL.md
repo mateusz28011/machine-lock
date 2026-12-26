@@ -51,7 +51,10 @@ Everything light you run directly. So does a server that stays up, which would k
 - **A script that calls `machine-lock` for its own parts** asks for nothing itself:
   `machine-lock run --use none scripts/verify`.
 - **A result that is a time**, such as a benchmark, needs the machine alone, however short it is:
-  `machine-lock run --exclusive cargo bench`.
+  `machine-lock run --exclusive cargo bench`. Meanwhile everybody else waits, so builds and ordinary tests
+  leave that option out.
+- **A script or batch file of your own** hides from the rules what it starts, so say what that needs:
+  `machine-lock run --use cores=4 sh /tmp/build.sh`.
 - **A command that waits for a service**, such as a review by another model, does not load the machine:
   `machine-lock run --use none --run-limit 20m codex exec …`. You still get one answer at its end.
 - **A command that may hang**, such as a test that waits for a server, gets a limit, or it keeps its place
