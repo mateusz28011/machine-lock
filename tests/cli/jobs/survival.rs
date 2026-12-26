@@ -99,6 +99,11 @@ fn a_job_ends_with_the_session_that_started_it() {
     let reason = "cancelled · because its session ended · after ";
     place.wait(1).expect(130, reason);
     place.wait(2).expect(130, reason);
+    let answer = place.wait(1).text;
+    assert!(
+        answer.contains("machine-lock run --outlive-session"),
+        "{answer}"
+    );
     #[cfg(unix)]
     for name in ["job", "job-child"] {
         assert!(
