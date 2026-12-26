@@ -222,7 +222,7 @@ impl Pool {
             state: State::Running,
             granted_at: Some(now()),
             without_place: Some(reason.to_owned()),
-            inside,
+            inside: inside.clone(),
             ..request.record(id)
         };
         let (id, lease) = self.ledger.add(mutex, running)?;
@@ -235,6 +235,8 @@ impl Pool {
             },
             jobs: has_a_share.then(|| self.settings.jobs(&request.need)),
             variables: Vec::new(),
+            without_place: Some(reason.to_owned()),
+            inside,
         })
     }
 
@@ -645,6 +647,8 @@ impl Place {
             jobs: Some(settings.jobs(&self.need)),
             variables: settings.variables,
             entry: self.entry,
+            without_place: None,
+            inside: None,
         }
     }
 }
@@ -656,6 +660,9 @@ pub struct Held {
     /// How many jobs the command should start, if it has a share of the machine.
     jobs: Option<u64>,
     variables: Vec<String>,
+    /// These two are as in its record.
+    pub without_place: Option<String>,
+    pub inside: Option<Outer>,
 }
 
 impl Held {

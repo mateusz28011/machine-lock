@@ -195,6 +195,10 @@ fn submit(args: &[OsString]) -> Result<(Job, Turn), Word> {
     let run_limit = request.limit_of_the_run();
     record.origin = Some(request.origin);
     record.request.words = request.words;
+    if let Turn::Now(held) = &turn {
+        record.request.without_place = held.without_place.clone();
+        record.request.inside = held.inside.clone();
+    }
     if has_its_place {
         record.starts();
     }
@@ -357,13 +361,14 @@ impl Job {
         if self.pool.settings.keep_awake {
             crate::system::keep_awake();
         }
+        // Before the command, so that it cannot take more time than there was.
+        let started = Instant::now();
         let (mut child, group) = Group::start(&mut command, held)?;
         drop(command);
         let first = crate::system::process(child.id()).ok();
         self.own.record.process = first.map(|found| found.process);
         // If this fails the job may be shown as waiting until its end, which is written with more care.
         let _ = self.own.save();
-        let started = Instant::now();
         let (sender, ended) = channel();
         thread::spawn(move || sender.send(child.wait()));
         let group = Arc::new(group);

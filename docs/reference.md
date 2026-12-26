@@ -90,16 +90,17 @@ no `load`. `usage` and `advice` are explained [below](#what-a-command-uses).
 
 ## What a command uses
 
-While a job runs, `machine-lock` looks once a second at what its processes take:
+While a job runs, `machine-lock` looks again and again at what its processes take: every second, or up to
+every five seconds if there are so many processes that a look takes long.
 
 - `cores_mean`: how many cores they kept busy, on average over the whole time.
 - `cores_peak`: the same over the busiest ten seconds, because a build that compiles on eight cores and then
   links on one needs its eight.
 - `memory_peak`: the most bytes that all of them had together. Memory that several processes share can
-  count more than once, and on macOS and Linux a peak shorter than a second can be missed.
+  count more than once, and a peak between two looks is missed.
 
-What the system does not tell is null. Work that other programs do for the job is not in these numbers: a
-compiler server, a build daemon, Docker or a GPU.
+What the system does not tell is null, and so is `usage` if nobody could look at the end of the job. Work
+that other programs do for the job is not in these numbers: a compiler server, a build daemon, Docker or a GPU.
 
 **The answer** of a job that passed has one more line if its command asks for at least twice what it uses,
 or uses one and a half times what it was told to:
@@ -109,7 +110,8 @@ or uses one and a half times what it was told to:
 The line comes after three such jobs with the same request, each of 30 seconds or more
 (`answer.advise_after`; `none` turns it off). To ask for less, the most that any kept job of this command ever
 used has to fit. Jobs that did not pass count for nothing, and neither do those with other jobs inside or
-those inside others. Whether less would do, these do not show either:
+those inside others, with `--use none` or with `MACHINE_LOCK=off`. Whether less would do, these do not show
+either:
 
 - A call with more words than the rule. `npm test -- one.test.ts` may do only a part of the work, so it never
   lowers the rule for `npm test`. It can raise it, because the whole takes at least as much.
@@ -127,9 +129,9 @@ jobs that are kept and passed. The times are means:
        5   2m      4m  cores=6   1.9 cores, 1.1 GB  npm test  (/work/web)
           It asked for cores=6 and used at most 1.9 cores, like the 4 before: write --use cores=2 for "npm test" in /work/web/.machine-lock.toml
 
-All worktrees of a repository count together. For a command that hardly used a core the line says so only
-here, because the numbers cannot tell whether it waits or something else works for it. `--json` has the
-same as a list of objects.
+All worktrees of a repository count together, but each file with rules counts for itself. For a command that
+hardly used a core the line says so only here, because the numbers cannot tell whether it waits or something
+else works for it. `--json` has the same as a list of objects.
 
 ## Options
 

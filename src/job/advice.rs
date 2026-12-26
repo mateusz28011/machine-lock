@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::options::{Amount, Need, SLOTS, is_load};
+use crate::options::{Amount, Need, SLOTS};
 
 const CORES: &str = "cores";
 const MEMORY: &str = "memory";
@@ -47,8 +47,9 @@ pub struct Advice {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     AsksForMore,
-    /// It started more than it was told to.
     AsksForLess,
+    /// It asks for less, and started more than it was told to.
+    StartsTooMuch,
     /// It had the machine alone, which may be right.
     Alone,
     /// It may only wait, or something else works for it.
@@ -128,7 +129,10 @@ pub fn advise(runs: &[Run], capacities: &BTreeMap<String, u64>) -> Option<Advice
         return (is_less && used >= HARDLY_ANY).then_some(advice);
     }
     if used < HARDLY_ANY && shows_all && kept >= 1.0 {
-        let own = asked.parts().filter(|(name, _)| !is_load(name));
+        // It can still hold memory or a GPU.
+        let own = asked
+            .parts()
+            .filter(|(name, _)| *name != CORES && *name != SLOTS);
         advice.need = Need::Use(own.map(|(name, n)| (name.clone(), *n)).collect());
         advice.kind = Kind::HardlyWorks;
         return Some(advice);
@@ -149,7 +153,10 @@ pub fn advise(runs: &[Run], capacities: &BTreeMap<String, u64>) -> Option<Advice
     } else if last.iter().all(is_too_wide) && wide as f64 > kept {
         facts.push(format!("at least {used_by_all:.1} cores"));
         advice.need = with(&advice.need, CORES, wide);
-        advice.kind = Kind::AsksForLess;
+        advice.kind = match kept > 0.0 {
+            true => Kind::StartsTooMuch,
+            false => Kind::AsksForLess,
+        };
     }
 
     let of_memory = |runs: &mut dyn Iterator<Item = &Run>| -> Option<Vec<f64>> {
@@ -172,6 +179,9 @@ pub fn advise(runs: &[Run], capacities: &BTreeMap<String, u64>) -> Option<Advice
             facts.push(format!("at most {used:.1} GB of memory"));
             advice.need = with(&advice.need, MEMORY, room_for(used));
         } else if is_too_much && wide as f64 > amount(MEMORY).unwrap_or(0.0) {
+            if facts.is_empty() {
+                advice.kind = Kind::AsksForLess;
+            }
             facts.push(format!("at least {used_by_all:.1} GB of memory"));
             advice.need = with(&advice.need, MEMORY, wide);
         }
@@ -230,15 +240,17 @@ mod tests {
             ("slots=1", [1.0, 1.0, 1.0], 1.0, "cores=1", "at most 1.0 cores", AsksForMore),
             ("slots=1,simulator=1", [2.0; 3], 1.0, "cores=2,simulator=1", "at most 2.0 cores", AsksForMore),
             ("cores=6,slots=1", [2.0; 3], 1.0, "cores=2,slots=1", "at most 2.0 cores", AsksForMore),
-            ("cores=1", [8.0, 7.6, 9.1], 1.0, "cores=8", "at least 7.6 cores", AsksForLess),
+            ("cores=1", [8.0, 7.6, 9.1], 1.0, "cores=8", "at least 7.6 cores", StartsTooMuch),
             ("simulator=1", [4.0, 3.9, 5.0], 1.0, "cores=4,simulator=1", "at least 3.9 cores", AsksForLess),
             ("exclusive", [1.1, 1.0, 1.0], 1.0, "cores=2", "at most 1.1 cores", Alone),
             ("exclusive,port=1", [1.1, 1.0, 1.0], 1.0, "cores=2,port=1", "at most 1.1 cores", Alone),
             ("cores=2", [0.1, 0.0, 0.1], 0.1, "none", "at most 0.1 cores", HardlyWorks),
             ("slots=1,port=1", [0.1, 0.0, 0.1], 0.1, "port=1", "at most 0.1 cores", HardlyWorks),
+            // It may hold them all the same.
+            ("cores=2,memory=16,gpu=1", [0.1; 3], 15.0, "gpu=1,memory=16", "at most 0.1 cores", HardlyWorks),
             ("cores=4,memory=16", [3.9; 3], 2.5, "cores=4,memory=3", "at most 2.5 GB of memory", AsksForMore),
-            ("cores=4,memory=4", [3.9; 3], 9.5, "cores=4,memory=10", "at least 9.5 GB of memory", AsksForMore),
-            ("cores=4", [3.9; 3], 30.0, "cores=4,memory=30", "at least 30.0 GB of memory", AsksForMore),
+            ("cores=4,memory=4", [3.9; 3], 9.5, "cores=4,memory=10", "at least 9.5 GB of memory", AsksForLess),
+            ("cores=4", [3.9; 3], 30.0, "cores=4,memory=30", "at least 30.0 GB of memory", AsksForLess),
             ("cores=8,memory=8", [1.0; 3], 1.0, "cores=1,memory=1",
              "at most 1.0 cores and at most 1.0 GB of memory", AsksForMore),
         ];
@@ -348,7 +360,10 @@ mod tests {
                     runs.insert(0, next);
                     if let Some(advice) = advise(&runs, &capacities()) {
                         asked = advice.need;
-                        kinds.push(advice.kind == Kind::AsksForLess);
+                        kinds.push(matches!(
+                            advice.kind,
+                            Kind::AsksForLess | Kind::StartsTooMuch
+                        ));
                     }
                 }
                 assert!(kinds.len() <= 2, "{name} from {start}: {kinds:?}");

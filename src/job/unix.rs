@@ -114,12 +114,14 @@ pub fn write_to(log: &File) -> io::Result<()> {
 
 /// No process has more of them above it.
 const DEEPEST: usize = 1000;
+/// After so many looks it is found out again which processes belong to others.
+const FORGET_AFTER: u32 = 10;
 
 /// The processes of a job's command.
 pub struct Group {
     number: i32,
-    /// The processes that belonged to others at the last look, and so always do.
-    foreign: Mutex<HashSet<i32>>,
+    /// How often somebody looked, and the processes that belonged to others at the last look.
+    foreign: Mutex<(u32, HashSet<i32>)>,
 }
 
 impl Group {
@@ -167,8 +169,16 @@ impl Group {
     /// Of the processes of the group and all below them. The system counts the time of one that has
     /// ended for its parent, so nothing is lost of those that start and end between two looks.
     pub fn spent(&self) -> Option<Spent> {
+        // First, so that a command which ends now is not counted twice.
+        let ended = spent_by_the_ended();
         let mut foreign = self.foreign.lock().expect("nobody fails with it");
-        let relatives: HashMap<i32, (i32, i32)> = processes(&foreign)
+        let (looks, foreign) = &mut *foreign;
+        // They stay with the others, but a number can get a new process.
+        if looks.is_multiple_of(FORGET_AFTER) {
+            foreign.clear();
+        }
+        *looks += 1;
+        let relatives: HashMap<i32, (i32, i32)> = processes(foreign)
             .into_iter()
             .map(|[pid, parent, group]| (pid, (parent, group)))
             .collect();
@@ -193,18 +203,13 @@ impl Group {
         // Parents first: the other way round, one that ends in between would be counted twice.
         ours.sort_unstable();
         let living: Vec<Spent> = ours.iter().filter_map(|(_, pid)| spent_by(*pid)).collect();
-        // Once the command itself has ended, all of it is counted for this process.
-        let ended = spent_by_the_ended();
+        // The command itself is one or the other. What it left behind lives on.
         if living.is_empty() && ended.is_zero() {
             return None;
         }
         let memory: u64 = living.iter().filter_map(|spent| spent.memory).sum();
         Some(Spent {
-            time: living
-                .iter()
-                .map(|spent| spent.time)
-                .sum::<Duration>()
-                .max(ended),
+            time: ended + living.iter().map(|spent| spent.time).sum::<Duration>(),
             memory: (memory > 0).then_some(memory),
         })
     }
@@ -285,4 +290,23 @@ pub fn check_own_directory(path: &Path) -> io::Result<()> {
         return Ok(());
     }
     Err(io::Error::other("not a directory of this user"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only Linux is asked about each process. This starts none: a new process has all files of this one
+    /// for a moment, and with them the locks of the other tests.
+    #[test]
+    fn a_process_with_the_number_of_another_one_is_found() {
+        let own = std::process::id() as i32;
+        let group = Group::new(unsafe { libc::getpgrp() });
+        group.spent();
+        group.foreign.lock().unwrap().1.insert(own);
+        for _ in 0..FORGET_AFTER {
+            group.spent();
+        }
+        assert!(!group.foreign.lock().unwrap().1.contains(&own));
+    }
 }

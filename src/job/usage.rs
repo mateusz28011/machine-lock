@@ -68,9 +68,10 @@ impl Meter {
         self.memory = self.memory.max(spent.memory);
     }
 
-    /// Nothing if there was no look.
-    pub fn usage(&self) -> Option<Usage> {
-        let (time, spent) = *self.looks.back()?;
+    /// Of a command that ended this long after its start. Nothing if nobody has looked since then:
+    /// much can have happened after the last look.
+    pub fn usage(&self, end: Duration) -> Option<Usage> {
+        let (time, spent) = *self.looks.back().filter(|(time, _)| *time >= end)?;
         let in_all = mean((Duration::ZERO, Duration::ZERO), (time, spent));
         let rounded = |cores: f64| (cores * 100.0).round() / 100.0;
         Some(Usage {
@@ -97,7 +98,7 @@ mod tests {
             };
             meter.look(Duration::from_secs(second as u64 + 1), spent);
         }
-        meter.usage().unwrap()
+        meter.usage(Duration::ZERO).unwrap()
     }
 
     #[test]
@@ -125,18 +126,21 @@ mod tests {
             meter.look(Duration::from_secs(second), Spent { time, memory: None });
         }
         // Only what was spent since the look before is counted later.
-        assert_eq!(meter.usage().unwrap().cores_peak, Some(1.1));
+        assert_eq!(
+            meter.usage(Duration::from_secs(30)).unwrap().cores_peak,
+            Some(1.1)
+        );
     }
 
     #[test]
     fn who_did_not_look_knows_no_peak() {
-        assert_eq!(Meter::default().usage(), None);
+        assert_eq!(Meter::default().usage(Duration::ZERO), None);
         let mut meter = Meter::default();
         for second in [1, 2, 40] {
             let time = Duration::from_secs(second);
             meter.look(time, Spent { time, memory: None });
         }
-        let usage = meter.usage().unwrap();
+        let usage = meter.usage(Duration::from_secs(30)).unwrap();
         assert_eq!((usage.cores_mean, usage.cores_peak), (1.0, None));
     }
 }
