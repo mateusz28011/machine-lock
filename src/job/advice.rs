@@ -1,8 +1,9 @@
 //! Whether a command asks for far more or far less than it uses, and what it should ask for.
 //!
 //! A doubtful line does harm: agents do what they read. So nothing is said unless several jobs in a
-//! row show the same, or one that somebody let run alone by hand, and what is said goes by the most that a command ever used, or by the least if
-//! it uses too much. After such a change the same jobs never lead to the opposite.
+//! row show the same, or one that somebody let run alone by hand. What is said goes by the most that a
+//! command ever used, or by the least if it uses too much. After such a change the same jobs never lead
+//! to the opposite.
 
 use std::collections::BTreeMap;
 
