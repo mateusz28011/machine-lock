@@ -120,7 +120,8 @@ A file `.machine-lock.toml` in the repository says it once, for everybody who wo
 ```
 
 The words are the first ones of the command, as you type them. The rule also counts if something else only
-starts the command, as in `CI=true cargo bench`, `timeout 900 cargo bench` or `sh -c 'cd api && cargo bench'`.
+starts the command, as in `CI=true cargo bench`, `timeout 900 cargo bench` or `sh -c 'cd api && cargo bench'`,
+and one for `vitest` or `pytest` also for `npx vitest` and `uv run pytest`.
 A script has its rule by its path in the repository, however you call it. On a machine that has less than a
 rule asks for, the command takes all there is.
 [How rules are compared](docs/reference.md#rules-for-commands)

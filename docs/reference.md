@@ -105,7 +105,7 @@ that other programs do for the job is not in these numbers: a compiler server, a
 **The answer** of a job that passed has one more line if its command asks for at least twice what it uses,
 or uses one and a half times what it was told to:
 
-    It asked for cores=1 and used at least 7.6 cores, like the 2 before: let it start no more than $MACHINE_LOCK_JOBS processes, or write --use cores=8 for "npx vitest" in .machine-lock.toml
+    It asked for cores=1 and used at least 7.6 cores, like the 2 before: let it start no more than $MACHINE_LOCK_JOBS processes, or write --use cores=8 for "vitest run" in .machine-lock.toml
 
 The line comes after three such jobs with the same request, each of 30 seconds or more
 (`answer.advise_after`; `none` turns it off). To ask for less, the most that any kept job of this command ever
@@ -276,6 +276,8 @@ advise_after = "30s" # how long a job has to run to show what its command needs;
 wrappers = [         # the programs that only start another one
   "env", "time", "timeout", "gtimeout", "nohup", "nice", "ionice", "stdbuf", "setsid", "caffeinate",
   "exec", "command", "sudo", "doas", "xargs", "rtk", "rtk proxy",
+  "npx", "bunx", "pnpm exec", "yarn exec", "npm exec",
+  "uv run", "poetry run", "pipenv run", "bundle exec",
 ]
 interpreters = ["sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3"]   # those that run a script
 
@@ -334,7 +336,10 @@ says the same for all projects:
 - A name stands for the first words of a command, whole and as you type them. The longest one
   that fits counts.
 - If there is no rule for the words as you type them, it is looked for behind what only starts the command:
-  variables, and programs such as `env`, `nice -n 5` and `timeout 900` (`rules.wrappers`).
+  variables, and programs such as `env`, `timeout 900`, `npx` and `uv run` (`rules.wrappers`). So a rule for
+  `vitest` counts for `npx vitest` and for `node_modules/.bin/vitest`, and one for `pytest` for `uv run pytest`,
+  `python -m pytest` and the `pytest` of a virtual environment, as in `.venv/bin/pytest`. Behind `npx` or
+  `uv run` with an option that `machine-lock` does not know, no rule is found; write one with those words.
 - A script is the same file however you write it: with or without `./`, from another folder, with its whole
   path, or behind `bash` or `python3` (`rules.interpreters`). In a rule its path starts at the folder of the
   file with the rule, and `./build.sh` typed in another folder is another script. A rule in the settings
