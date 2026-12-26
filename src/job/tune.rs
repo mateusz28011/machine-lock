@@ -240,10 +240,11 @@ pub fn rows(pool: &Pool, jobs: &Jobs) -> Vec<Row> {
             .iter()
             .filter_map(|record| Some((*record, kept.run(record, at_least)?)));
         let (measured, runs): (Vec<&Record>, Vec<_>) = runs.unzip();
-        // If it asks for something else by now, nobody knows yet how that goes.
+        let by_call = last.origin.as_ref().is_some_and(|own| own.by_call);
+        // If it asks for something else by now, or a rule does, nobody knows yet how that goes.
         let is_as_now = runs
             .first()
-            .is_some_and(|run| run.asked == last.request.need);
+            .is_some_and(|run| run.asked == last.request.need && run.by_call == by_call);
         let advice = is_as_now.then(|| advise(&runs, &pool.settings.policy.capacities));
         let waited = measured
             .first()
