@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::options::{Amount, CORES, Need, Options, SLOTS};
-use crate::project::{Candidate, Project, best};
+use crate::project::{Candidate, Project, best, idle_words};
 use crate::schedule;
 use crate::settings::Settings;
-use crate::shell::{self, Call, Language, Step, Word};
+use crate::shell::{self, Call, Language, Step, Word, name};
 
 /// So deep is `sh -c` looked into.
 const DEEPEST: usize = 5;
@@ -263,8 +263,15 @@ impl<'a> Search<'a> {
     fn look(&mut self, words: &[String], is_file: bool) -> Result<Option<Found>, String> {
         let project = self.project();
         let folder = self.folder.clone().unwrap_or_default();
+        let is_own = |other: &str| {
+            let root = project.as_ref().map(|project| &project.root);
+            let other = shell::path(&folder, other);
+            root.zip(other)
+                .is_some_and(|(root, other)| other.starts_with(root))
+        };
         let candidate = Candidate {
             words,
+            idle: idle_words(words, is_own),
             file: shell::path(&folder, &words[0]).filter(|_| is_file),
         };
         let of_project = match &project {
@@ -284,8 +291,7 @@ impl<'a> Search<'a> {
         Ok(rules.first().map(|(first, _)| Found {
             keys: vec![first.key.clone()],
             is_of_project: rule.is_some_and(|(_, file)| *file != self.settings_file),
-            is_whole: rule
-                .is_some_and(|(rule, _)| rule.key.split_whitespace().count() == words.len()),
+            is_whole: rule.is_some_and(|(rule, _)| rule.is_whole(&candidate)),
             rule: rule.map(|(rule, file)| (rule.key.clone(), file.to_path_buf())),
             says: says.collect(),
             ..Found::default()
@@ -489,13 +495,6 @@ fn wrapper(words: &[String], wrappers: &[String]) -> Option<usize> {
 fn switch(assignment: &str) -> Option<bool> {
     let (name, value) = shell::assignment(assignment)?;
     (name == "MACHINE_LOCK").then_some(value == "off")
-}
-
-/// The name of a program without its folder.
-fn name(program: &str) -> &str {
-    let name = program.rsplit(std::path::is_separator).next();
-    let name = name.unwrap_or(program);
-    name.strip_suffix(".exe").unwrap_or(name)
 }
 
 /// What an interpreter gets to run.

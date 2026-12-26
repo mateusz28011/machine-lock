@@ -105,6 +105,13 @@ pub fn read(text: &str, language: Language) -> Option<Vec<Step>> {
     Some(reader.steps)
 }
 
+/// The name of a program without its folder.
+pub fn name(program: &str) -> &str {
+    let name = program.rsplit(std::path::is_separator).next();
+    let name = name.unwrap_or(program);
+    name.strip_suffix(".exe").unwrap_or(name)
+}
+
 /// The name and the value in `NAME=value`, which in front of a command sets a variable for it.
 pub fn assignment(word: &str) -> Option<(&str, &str)> {
     let (name, value) = word.split_once('=')?;
