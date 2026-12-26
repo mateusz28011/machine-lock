@@ -73,7 +73,7 @@ Options, with or without `run`:
   --all NAME            all there is of one resource
   --use none            no room at all, for a script whose parts ask with machine-lock themselves
   --exclusive           no other load on the machine, for benchmarks. Without any of these the
-                        project's .machine-lock.toml or the settings decide; else it is one slot and its cores
+                        project's .machine-lock.toml or the settings decide; else one slot with its cores
   --priority N          go before waiting commands with a lower number; 0 if not given
   --timeout DURATION    give up after 90s, 5m or 1h in the queue
   --try                 do not wait in the queue: status 4 if there is no room now

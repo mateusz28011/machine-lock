@@ -120,15 +120,14 @@ A file `.machine-lock.toml` in the repository says it once, for everybody who wo
 
 The words are the first ones of the command, as you type them. The rule also counts if something else only
 starts the command, as in `CI=true cargo bench`, `timeout 900 cargo bench` or `sh -c 'cd api && cargo bench'`,
-and one for `vitest` or `pytest` also for `npx vitest` and `uv run pytest`.
-A script has its rule by its path in the repository, however you call it. On a machine that has less than a
-rule asks for, the command takes all there is.
-[How rules are compared](docs/reference.md#rules-for-commands)
+and one for `vitest` or `pytest` also for `npx vitest` and `uv run pytest`. A script has its rule by its path
+in the repository, however you call it. On a machine that has less than a rule asks for, the command takes all
+there is. [How rules are compared](docs/reference.md#rules-for-commands)
 
 A command that nobody says anything about asks for one slot, and with it takes that share of the cores: one of
 two slots on twelve cores is six of them. One that asks for `cores=6` takes six cores and no slot; for both,
-write `--use cores=6,slots=1`. A script that puts `machine-lock` in front of its own
-parts asks for nothing itself: `"scripts/verify" = "--use none"`.
+write `--use cores=6,slots=1`. A script that puts `machine-lock` in front of its own parts asks for nothing
+itself: `"scripts/verify" = "--use none"`.
 
 These are budgets: `machine-lock` adds them up and does not limit what a command really takes. But it
 measures that, and if a job asks for far more or far less than it uses, time and again, its answer says what
@@ -151,7 +150,8 @@ A setting holds for everybody, at once. Without any, there is one slot per six c
 the order in which they came, except that up to five that fit may pass one that does not fit yet. While a
 command runs, macOS and Windows do not fall asleep by themselves. Each command finds in
 `MACHINE_LOCK_JOBS`, `CARGO_BUILD_JOBS` and `CMAKE_BUILD_PARALLEL_LEVEL` how many jobs to start: the cores that
-it asked for by number, or else twice its share of them, because builds seldom keep all their jobs busy. [All settings](docs/reference.md#settings)
+it asked for by number, or else twice its share of them, because builds seldom keep all their jobs busy.
+[All settings](docs/reference.md#settings)
 
 ## In the foreground
 

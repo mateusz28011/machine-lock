@@ -188,7 +188,11 @@ impl Pool {
         let mut need = request.need.clone();
         if let (Need::Use(outer), Need::Use(amounts)) = (outer, &mut need) {
             // Who got a number of something keeps it, even if there is less by now.
-            amounts.retain(|name, _| !matches!(outer.get(name), Some(Amount::Units(_))));
+            amounts.retain(|name, asked| match (outer.get(name), asked) {
+                (Some(Amount::Units(has)), Amount::Units(asked)) => *asked > *has,
+                (Some(Amount::Units(_)), Amount::All) => false,
+                _ => true,
+            });
         }
         self.check(&need, request)
     }
