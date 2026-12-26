@@ -18,14 +18,14 @@ fn cancel_ends_every_process_of_a_job_and_frees_its_place() {
     place.wait(1).expect(130, "cancelled");
     let next = Watcher::new(place.run(&["--try"], "go", "next")).finish();
     next.expect(0, "passed");
-    // Neither of the two ended by itself.
-    place.release("job");
-    place.release("job-child");
-    assert!(!place.has("job", "done") && !place.has("job-child", "done"));
     #[cfg(unix)]
     for name in ["job", "job-child"] {
         super::signals::assert_ends(name, place.wait_for(name, "started").pid);
     }
+    // Neither of the two ended by itself.
+    place.release("job");
+    place.release("job-child");
+    assert!(!place.has("job", "done") && !place.has("job-child", "done"));
 }
 
 #[cfg(unix)]
