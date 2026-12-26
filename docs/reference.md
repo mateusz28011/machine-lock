@@ -359,12 +359,12 @@ says the same for all projects:
   `vitest` counts for `npx vitest` and for `node_modules/.bin/vitest`, and one for `pytest` for `uv run pytest`,
   `python -m pytest` and the `pytest` of a virtual environment, as in `.venv/bin/pytest`. Behind `npx` or
   `uv run` with an option that `machine-lock` does not know, no rule is found; write one with those words.
-- `pnpm run test`, `pnpm -s test` and `pnpm -C web test` have the rule for `pnpm test`, and the other way
-  round for `run`. The same goes for `npm` and `yarn`, also with `--dir`, `--prefix` or `--cwd` for a folder of
-  the same repository, and `cargo +nightly test` has the rule for `cargo test`. All other options are words:
-  `pnpm -r test` and `pnpm --filter web test` are more or less work and need a line each. A rule for
-  `pytest tests/timing` does not count for `pytest -x tests/timing`, so add a line for that too, or keep the
-  options behind the path.
+- `pnpm run test` and `pnpm -s test` have the rule for `pnpm test`, and the other way round. The same goes for
+  `npm` and `yarn`, and `cargo +nightly test` has the rule for `cargo test`. `npm ci` is no script, so it is
+  another command than `npm run ci`.
+- All other options are words. In a repository with several packages, `pnpm test`, `pnpm -r test`,
+  `pnpm -C web test` and `pnpm --filter web test` need a line each. A rule for `pytest tests/timing` does not
+  count for `pytest -x tests/timing`, so add a line for that too, or keep the options behind the path.
 - A script is the same file however you write it: with or without `./`, from another folder, with its whole
   path, or behind `bash` or `python3` (`rules.interpreters`). In a rule its path starts at the folder of the
   file with the rule, and `./build.sh` typed in another folder is another script. A rule in the settings
