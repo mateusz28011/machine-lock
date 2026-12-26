@@ -65,9 +65,7 @@ can: it answers when the job has ended. If the call is cut off or ends with stat
        Compiling api v0.1.0
         Finished test profile in 1.02s
     running 3 tests
-    test parses_a_date ... ok
     test parses_a_time ... FAILED
-    test rejects_an_empty_text ... ok
     ---- parses_a_time stdout ----
     thread 'parses_a_time' panicked at src/lib.rs:41:5:
     assertion `left == right` failed
