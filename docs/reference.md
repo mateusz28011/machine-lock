@@ -42,10 +42,10 @@ command has ended. `--answer-in 9m` makes `run` and `wait` answer after that tim
 job would take the early answer for a failure.
 
 **What the answer has.** For a command that failed, the last lines of the output, and before them the first
-ones that name an error. In a log of many megabytes only a part at both ends is searched. The line `While it
-ran` has the highest load of the machine and the least free disk of that time: with a load far above the
-number of cores, or with no disk left, a test can fail that is right. For a command that passed, only the
-last line. `machine-lock log 2` prints everything.
+ones that name an error, each with the lines that say more about it. Lines that only say that a test passed
+are left out. In a log of many megabytes only a part at both ends is searched. The line `While it ran` has
+the highest load of the machine and the least free disk of that time: with a load far above the number of
+cores, or with no disk left, a test can fail that is right. For a command that passed, only the last line. `machine-lock log 2` prints everything.
 
 **A call that is cut off** changes nothing. If `run` or `wait` is killed, whether by a time limit or with
 its whole process group, the job goes on, and `machine-lock wait` finds it. Ctrl-C is different: on `run` it

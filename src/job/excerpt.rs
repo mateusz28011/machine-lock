@@ -38,9 +38,9 @@ struct Line {
 }
 
 impl Line {
-    /// Not empty, and more than marks such as the bar in front of a quoted line.
+    /// Not empty, and more than marks such as the bar in front of a quoted line, or that a test passed.
     fn says_something(&self) -> bool {
-        self.text.contains(char::is_alphanumeric)
+        self.text.contains(char::is_alphanumeric) && !says_it_passed(&self.text)
     }
 }
 
@@ -238,8 +238,40 @@ fn is_a_place_with_a_message(line: &str) -> bool {
     is_a_place && !harmless.iter().any(|word| message.starts_with(word))
 }
 
+/// Whether the line only says that a test passed or was left out. The name of a test can have any words.
+fn says_it_passed(line: &str) -> bool {
+    const ENDS: [&str; 2] = [" ... ok", " ... ignored"];
+    const STARTS: [&str; 7] = [
+        "✓",
+        "✔",
+        "√",
+        "PASS ",
+        "PASS: ",
+        "--- PASS: ",
+        "[       OK ]",
+    ];
+    let line = line.trim();
+    // `ok 12 - …` of TAP, and `ok  	example.com/app	0.2s` of Go.
+    let is_counted = |rest: &str| {
+        rest.starts_with([' ', '\t']) || rest.starts_with(|c: char| c.is_ascii_digit())
+    };
+    // pytest puts its progress behind the result: `PASSED   [ 50%]`.
+    let without_progress = line
+        .rsplit_once(" [")
+        .map_or(line, |(front, _)| front.trim_end());
+    ENDS.iter().any(|end| line.ends_with(end))
+        || STARTS.iter().any(|start| line.starts_with(start))
+        || line.strip_prefix("ok ").is_some_and(is_counted)
+        || without_progress.ends_with(" PASSED")
+        // CTest.
+        || (line.contains(" Test ") && line.contains(" Passed ") && line.ends_with(" sec"))
+}
+
 /// Whether the line says that something went wrong, in the words of the usual tools.
 fn names_an_error(line: &str) -> bool {
+    if says_it_passed(line) {
+        return false;
+    }
     const PHRASES: [&str; 14] = [
         "panicked at",
         "Traceback (most recent call last)",
@@ -292,12 +324,20 @@ fn continues(line: &str, next: &str) -> bool {
     line.ends_with(':') || next.starts_with([' ', '\t'])
 }
 
+/// Whether the reason of a failure follows, in lines of any kind.
+fn begins_a_reason(line: &str) -> bool {
+    line.contains("panicked at") && line.ends_with(':')
+}
+
 /// The first lines that name an error, each with what continues it, up to `lines` and `bytes`. The
 /// marks for what is left out between them count too.
 fn errors(log: Lines<impl Read + Seek>, lines: usize, bytes: usize) -> Vec<Line> {
     let mut found: Vec<Line> = Vec::new();
     let (mut count, mut size) = (0, 0);
     let mut continued = CONTINUED;
+    let mut is_reason = false;
+    // Rust says what it compared behind the text of the failure, however long that is.
+    let mut has_sides = false;
     let mut is_after_a_gap = false;
     let mut end = 0;
     for mut line in log {
@@ -306,13 +346,23 @@ fn errors(log: Lines<impl Read + Seek>, lines: usize, bytes: usize) -> Vec<Line>
             is_after_a_gap = true;
         }
         end = line.end;
-        if names_an_error(&line.text) {
-            continued = 0;
+        is_reason &= !line.text.is_empty() && !line.text.starts_with("note: ");
+        has_sides |= line.text.starts_with("assertion `left ");
+        let is_side = has_sides
+            && ["  left: ", " right: "]
+                .iter()
+                .any(|side| line.text.starts_with(side));
+        has_sides &= !line.text.starts_with(" right: ");
+        if is_side || names_an_error(&line.text) {
+            // What is in the reason may look like an error too, and does not make it longer.
+            continued = if is_reason { continued + 1 } else { 0 };
+            is_reason |= begins_a_reason(&line.text);
         } else if continued < CONTINUED
             && !line.text.is_empty()
-            && found
-                .last()
-                .is_some_and(|last| continues(&last.text, &line.text))
+            && (is_reason
+                || found
+                    .last()
+                    .is_some_and(|last| continues(&last.text, &line.text)))
         {
             continued += 1;
             if !line.says_something() {
@@ -351,7 +401,7 @@ fn both_ends<R: Read + Seek>(mut log: R, beginning: u64, end: u64) -> io::Result
 }
 
 /// The last lines that are not empty, up to `lines`.
-fn last(log: Lines<impl Read + Seek>, lines: usize) -> VecDeque<Line> {
+fn last(log: impl Iterator<Item = Line>, lines: usize) -> VecDeque<Line> {
     let mut last = VecDeque::new();
     for mut line in log.filter(|line| !line.text.is_empty()) {
         if last.len() == lines {
@@ -417,7 +467,12 @@ pub fn of_failure(
     let size = log.seek(SeekFrom::End(0))?;
     let searched = both_ends(&mut log, BEGINNING, SEARCHED)?;
     let first = errors(searched, lines / 2, bytes / 2);
-    let mut last = end_of(&mut log, size, lines)?;
+    // What passed is not shown, unless there is nothing else.
+    let end = Lines::from_whole_line(&mut log, size.saturating_sub(END))?;
+    let mut last = last(end.filter(|line| !says_it_passed(&line.text)), lines);
+    if last.is_empty() {
+        last = end_of(&mut log, size, lines)?;
+    }
     // The end gives way to the errors in front of it.
     loop {
         let begin = last.front().map_or(size, |line| line.at);
@@ -621,6 +676,71 @@ mod tests {
         assert_eq!(excerpt(&log, 2, 4000), ["...", "the end"]);
         assert_eq!(excerpt(&log, 1, 4000), ["the end"]);
         assert!(excerpt(&log, 0, 4000).is_empty());
+    }
+
+    #[test]
+    fn what_passed_is_no_failure_and_takes_no_room() {
+        for passed in [
+            "test a_job_that_was_killed ... FAILED: is said ... ok",
+            "test ERROR ... ignored",
+            "test_FAILED (tests.A.test_FAILED) ... ok",
+            "  ✓ TypeError: is caught (3 ms)",
+            "  ✔ ERROR is shown",
+            "PASS src/ERROR.test.ts",
+            "ok 12 - says FAILED: when it stops",
+            "ok  \texample.com/app\t0.2s",
+            "    --- PASS: TestError: (0.00s)",
+            "tests/a.py::test[ERROR] PASSED      [ 50%]",
+            "[       OK ] Error.FATAL (0 ms)",
+            "12/80 Test #12: ERROR .......   Passed    0.01 sec",
+        ] {
+            assert!(!names_an_error(passed), "{passed}");
+            let log = format!("a.c:3:5: error: x\n{passed}\nit failed\n{passed}\n");
+            assert_eq!(excerpt(&log, 20, 4000), ["a.c:3:5: error: x", "it failed"]);
+            // Nothing else is there to be shown.
+            assert_eq!(excerpt(passed, 20, 4000), [passed]);
+        }
+        for other in [
+            "not ok 3 - a",
+            "okay",
+            "PASSWORD: x",
+            "test result: ok. 1 passed",
+            "ok then",
+        ] {
+            assert_eq!(
+                excerpt(&format!("a\n{other}\nb\n"), 20, 4000),
+                ["a", other, "b"]
+            );
+        }
+    }
+
+    #[test]
+    fn a_failure_with_a_long_text_shows_where_it_is_and_how_the_text_begins() {
+        let long = "a line of the text\n  left: 10px\n".repeat(50);
+        let log = format!(
+            "---- a stdout ----\n\nthread 'a' panicked at src/lib.rs:3:5:\nassertion `left == right` failed: \
+             the first line\nthe second\nthe third\n{long}\nmore\n  left: 1\n right: 2\nnote: run with \
+             `RUST_BACKTRACE=1`\n\n{long}"
+        );
+        let expected = [
+            "...",
+            "thread 'a' panicked at src/lib.rs:3:5:",
+            "assertion `left == right` failed: the first line",
+            "the second",
+            "the third",
+            "...",
+        ];
+        assert_eq!(excerpt(&log, 20, 4000)[..6], expected);
+        // The two sides are behind the text.
+        let short = log.replacen(&long, "a line of the text\n", 1);
+        let sides = ["...", "  left: 1", " right: 2", "..."];
+        assert_eq!(excerpt(&short, 20, 4000)[5..9], sides);
+        // Only the reason is taken as it is, and an error behind it has what continues it.
+        let log = format!("thread 'a' panicked at a.rs:3:5:\nshort\nnote: run with x\nb\n{long}");
+        assert_eq!(
+            excerpt(&log, 20, 4000)[..3],
+            ["thread 'a' panicked at a.rs:3:5:", "short", "..."]
+        );
     }
 
     #[test]
