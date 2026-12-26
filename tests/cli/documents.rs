@@ -118,13 +118,16 @@ fn the_documents_name_only_options_that_there_are() {
     let foreign = [
         "--help",
         "--build",
+        "--filter",
         "--git",
         "--global",
         "--interactive",
         "--locked",
+        "--max-workers",
         "--maxWorkers",
         "--parallel",
         "--test-dir",
+        "--workers",
     ];
     for document in DOCUMENTS {
         let text = read(document);
