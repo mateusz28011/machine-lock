@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::system;
 
 /// Programs that only stand between a session and its command, and that end with a single call.
-const BETWEEN: [&str; 38] = [
+const BETWEEN: [&str; 37] = [
     "sh",
     "bash",
     "zsh",
@@ -47,8 +47,9 @@ const BETWEEN: [&str; 38] = [
     "codex-linux-sandbox",
     // Of a long name Linux keeps 15 characters.
     "codex-linux-san",
-    "codex-command-runner",
 ];
+/// The same on Windows. Its version stands behind it, as in `codex-command-runner-0.180.0.exe`.
+const BETWEEN_WITH_VERSION: &str = "codex-command-runner-";
 /// Programs that start commands on their own. No session stands behind those.
 const NOBODY: [&str; 6] = ["launchd", "systemd", "init", "cron", "crond", "atd"];
 
@@ -107,16 +108,16 @@ pub struct Relative {
 }
 
 impl Relative {
+    fn is_between(&self) -> bool {
+        self.is_one_of(&BETWEEN)
+            || (self.names.iter()).any(|name| name.starts_with(BETWEEN_WITH_VERSION))
+    }
+
     fn is_one_of(&self, programs: &[impl AsRef<str>]) -> bool {
         self.names.iter().any(|name| {
             // A login shell has a dash in front.
             let name = name.trim_start_matches('-').to_lowercase();
             let name = name.strip_suffix(".exe").unwrap_or(&name);
-            // As in `codex-command-runner-0.180.0`.
-            let name = match name.rsplit_once('-') {
-                Some((name, version)) if version.starts_with(|c: char| c.is_ascii_digit()) => name,
-                _ => name,
-            };
             programs
                 .iter()
                 .any(|program| program.as_ref().eq_ignore_ascii_case(name))
@@ -181,7 +182,7 @@ fn find_from(
         if parent.process.start > child.process.start || parent.is_one_of(&NOBODY) {
             break;
         }
-        if !parent.is_one_of(&BETWEEN) && !parent.is_one_of(wrappers) {
+        if !parent.is_between() && !parent.is_one_of(wrappers) {
             return Ok(Some(parent));
         }
         child = parent;
@@ -311,8 +312,8 @@ mod tests {
                 Some("bashful"),
             ),
             (
-                &[("init", 0), ("agent", 5), ("time-tracker", 9), run],
-                Some("time-tracker"),
+                &[("init", 0), ("agent", 5), ("launcher-3", 9), run],
+                Some("launcher-3"),
             ),
             (&[("init", 0), ("cron", 5), ("sh", 9), run], None),
             (
