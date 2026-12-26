@@ -14,12 +14,16 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Command, exit};
 use std::ptr::{null, null_mut};
+use std::slice::from_raw_parts;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
+use windows_sys::Wdk::System::SystemInformation::{
+    NtQuerySystemInformation, SystemProcessInformation,
+};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_DELETE_PENDING, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
-    ERROR_SHARING_VIOLATION, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
-    WAIT_OBJECT_0,
+    ERROR_SHARING_VIOLATION, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, RtlNtStatusToDosError,
+    STATUS_INFO_LENGTH_MISMATCH, STATUS_SUCCESS, SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, GetDiskFreeSpaceExW, GetFileInformationByHandle,
@@ -45,6 +49,7 @@ use windows_sys::Win32::System::Threading::{
     ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess, GetProcessTimes, OpenProcess,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
+use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 use windows_sys::core::BOOL;
 
 use crate::owner::{Process, Relative};
@@ -137,10 +142,64 @@ fn start_time(process: HANDLE) -> Option<u64> {
     Some(u64::from(start.dwHighDateTime) << 32 | u64::from(start.dwLowDateTime))
 }
 
+fn nobody() -> io::Error {
+    io::ErrorKind::NotFound.into()
+}
+
+/// What `process` says, from the list of all processes. It is for everybody, while a process of another
+/// user can only be opened by an administrator.
+fn process_of_anybody(pid: u32) -> io::Result<Relative> {
+    // The entries begin at multiples of eight bytes.
+    let mut list: Vec<u64> = Vec::new();
+    let mut needed = 0;
+    loop {
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SystemProcessInformation,
+                list.as_mut_ptr().cast(),
+                size_of_val(&list[..]) as u32,
+                &mut needed,
+            )
+        };
+        match status {
+            STATUS_SUCCESS => break,
+            // With room for the processes that start meanwhile.
+            STATUS_INFO_LENGTH_MISMATCH => list.resize(needed as usize / 8 + 8192, 0),
+            _ => {
+                let code = unsafe { RtlNtStatusToDosError(status) };
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+        }
+    }
+    let mut entry: *const SYSTEM_PROCESS_INFORMATION = list.as_ptr().cast();
+    loop {
+        let found = unsafe { &*entry };
+        // One that has ended has no threads, and stays while somebody has a handle of it.
+        if found.UniqueProcessId as usize == pid as usize && found.NumberOfThreads > 0 {
+            let name = found.ImageName;
+            let units = match name.Buffer.is_null() {
+                true => &[],
+                false => unsafe { from_raw_parts(name.Buffer, name.Length as usize / 2) },
+            };
+            // `windows-sys` has no name for it. It is what `start_time` says.
+            let start = found.Reserved1[24..32].try_into().unwrap();
+            let start = u64::from_ne_bytes(start);
+            return Ok(Relative {
+                process: Process { pid, start },
+                parent: found.Reserved2 as usize as u32,
+                names: vec![String::from_utf16_lossy(units)],
+            });
+        }
+        if found.NextEntryOffset == 0 {
+            return Err(nobody());
+        }
+        entry = unsafe { entry.byte_add(found.NextEntryOffset as usize) };
+    }
+}
+
 /// A process that has not ended. When there is none the error is `NotFound`, and another one when the
 /// system refuses to tell.
 pub fn process(pid: u32) -> io::Result<Relative> {
-    let nobody = || io::Error::from(io::ErrorKind::NotFound);
     // Any other error is about the asking and says nothing about the process.
     let nobody_if = |code: u32| {
         move |error: io::Error| match error.raw_os_error() == Some(code as i32) {
@@ -149,7 +208,12 @@ pub fn process(pid: u32) -> io::Result<Relative> {
         }
     };
     // What the system says about a number that no process has.
-    let process = open_process(pid).map_err(nobody_if(ERROR_INVALID_PARAMETER))?;
+    let process = match open_process(pid).map_err(nobody_if(ERROR_INVALID_PARAMETER)) {
+        Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+            return process_of_anybody(pid);
+        }
+        result => result?,
+    };
     // Somebody may still have a handle of one that has ended.
     if unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_OBJECT_0 {
         return Err(nobody());
@@ -439,4 +503,21 @@ pub fn disk_free(folder: &Path) -> Option<u64> {
 /// Keeps the machine from falling asleep until this process has ended.
 pub fn keep_awake() {
     unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The one may write down whose job it is, and the other look for it later.
+    #[test]
+    fn both_ways_say_the_same_about_a_process() {
+        let own = std::process::id();
+        let (one, other) = (process(own).unwrap(), process_of_anybody(own).unwrap());
+        assert_eq!((one.process, one.parent), (other.process, other.parent));
+        assert_eq!(one.names, other.names);
+        // All numbers of processes are multiples of four.
+        let error = process_of_anybody(own + 1).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
 }
