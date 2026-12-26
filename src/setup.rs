@@ -3,15 +3,13 @@
 //! expect it and their users can remove it as any other plugin.
 
 use std::ffi::OsString;
-use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::mpsc::channel;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::limited::output_within;
 use crate::pool::Pool;
 use crate::{End, say, shell, system, wrong_usage};
 
@@ -171,53 +169,6 @@ impl Agent {
     }
 }
 
-/// What the command prints, or an error and its end when it takes longer. What it leaves running may keep its
-/// streams open, and nobody waits for that either.
-fn output_within(limit: Duration, command: &mut Command) -> io::Result<Output> {
-    let end = Instant::now() + limit;
-    let command = command.stdin(Stdio::null());
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let read = |mut stream: Box<dyn Read + Send>| {
-        let (sender, all) = channel();
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let read = stream.read_to_end(&mut bytes);
-            sender.send(read.map(|_| bytes))
-        });
-        all
-    };
-    let stdout = read(Box::new(child.stdout.take().expect("a pipe")));
-    let stderr = read(Box::new(child.stderr.take().expect("a pipe")));
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= end {
-            child.kill()?;
-            child.wait()?;
-            return Err(io::Error::other(format!(
-                "no answer in {} seconds",
-                limit.as_secs()
-            )));
-        }
-        thread::sleep(Duration::from_millis(20));
-    };
-    let grace = || end.saturating_duration_since(Instant::now());
-    let bytes =
-        |all: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>| match all.recv_timeout(grace()) {
-            Ok(read) => read,
-            Err(_) => Err(io::Error::other("it ended and left its output open")),
-        };
-    Ok(Output {
-        status,
-        stdout: bytes(stdout)?,
-        stderr: bytes(stderr)?,
-    })
-}
-
 /// Those that have the plugin already, for `update`: the new program knows best who can have it.
 const INSTALLED: &str = "--installed";
 
@@ -330,40 +281,4 @@ fn installer() -> Command {
     );
     command.env("MACHINE_LOCK_INSTALLER", include_str!("../install.ps1"));
     command
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_command_that_does_not_end_is_ended() {
-        let words: &[&str] = match cfg!(windows) {
-            true => &["ping", "-n", "60", "127.0.0.1"],
-            false => &["sleep", "60"],
-        };
-        let start = Instant::now();
-        let limit = Duration::from_millis(1100);
-        let result = output_within(limit, Command::new(words[0]).args(&words[1..]));
-        assert_eq!(result.unwrap_err().to_string(), "no answer in 1 seconds");
-        assert!(start.elapsed() < Duration::from_secs(20));
-    }
-
-    #[test]
-    fn what_a_command_prints_is_there_even_if_it_is_much() {
-        let many = "x".repeat(300_000);
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        // This program again, which prints the variable in the test below.
-        command.args(["--exact", "setup::tests::prints_much", "--nocapture"]);
-        let output = output_within(LIMIT, command.env("PRINT_MUCH", many.len().to_string()));
-        let text = String::from_utf8(output.unwrap().stdout).unwrap();
-        assert!(text.contains(&many));
-    }
-
-    #[test]
-    fn prints_much() {
-        if let Ok(length) = std::env::var("PRINT_MUCH") {
-            println!("{}", "x".repeat(length.parse().unwrap()));
-        }
-    }
 }
