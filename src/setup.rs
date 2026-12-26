@@ -4,18 +4,64 @@
 
 use std::ffi::OsString;
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::channel;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::{End, say, system, wrong_usage};
+use crate::pool::Pool;
+use crate::{End, say, shell, system, wrong_usage};
 
 /// The plugin, with the marketplace that this repository is for it.
 const PLUGIN: &str = "machine-lock@machine-lock";
+
+/// What Codex needs in its `config.toml` so that a command in its sandbox can write to the pool.
+fn for_codex(pool: &Path) -> String {
+    let pool = toml_edit::Value::from(pool.to_string_lossy().into_owned());
+    format!("    [sandbox_workspace_write]\n    writable_roots = [{pool}]")
+}
+
+/// For an agent that cannot write to the pool. It can do nothing about that itself.
+pub fn how_to_open_the_sandbox(pool: &Path) -> String {
+    let of_claude = json!({"sandbox": {"filesystem": {"allowWrite": [pool.to_string_lossy()]}}});
+    format!(
+        "If this is a sandbox, ask your user to let it write there. For Codex, in its config.toml:\n{}\n\
+         For Claude Code, in its settings.json:\n    {of_claude}\n\
+         Until then `MACHINE_LOCK=off <command>`, without machine-lock, runs it beside the queue.",
+        for_codex(pool)
+    )
+}
+
+/// What to tell the user of Codex if its sandbox keeps commands from the pool.
+fn about_the_sandbox_of_codex() -> Option<String> {
+    let home = std::env::var_os("CODEX_HOME").filter(|home| !home.is_empty());
+    let home = home.map(PathBuf::from);
+    let file = home.or(std::env::home_dir().map(|home| home.join(".codex")))?;
+    let file = file.join("config.toml");
+    let pool = Pool::open_with_any_settings().ok()?;
+    let pool = pool.directory();
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let config: toml_edit::DocumentMut = text.parse().unwrap_or_default();
+    let mode = config.get("sandbox_mode").and_then(|mode| mode.as_str());
+    let section = config.get("sandbox_workspace_write");
+    let roots = section.and_then(|section| section.get("writable_roots"));
+    let roots = roots
+        .and_then(|roots| roots.as_array())
+        .into_iter()
+        .flatten();
+    let mut roots = roots.filter_map(|root| shell::path(Path::new(""), root.as_str()?));
+    if mode == Some("danger-full-access") || roots.any(|root| pool.starts_with(root)) {
+        return None;
+    }
+    Some(format!(
+        "In the sandbox of Codex no command can join the queue until {} lets it write to the pool:\n{}",
+        file.display(),
+        for_codex(pool)
+    ))
+}
 
 /// How long a command of an agent may take. It loads this small repository at most.
 const LIMIT: Duration = Duration::from_secs(120);
@@ -115,7 +161,13 @@ impl Agent {
                 return Some(Err(self.failed(step, &error)));
             }
         }
-        Some(Ok(format!("{} has the plugin: {}", self.name, self.then)))
+        let mut text = format!("{} has the plugin: {}", self.name, self.then);
+        if self.program == "codex"
+            && let Some(more) = about_the_sandbox_of_codex()
+        {
+            text += &format!("\n{more}");
+        }
+        Some(Ok(text))
     }
 }
 

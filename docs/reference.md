@@ -495,9 +495,12 @@ seconds and name the process, for you to continue or to end. Ctrl-Z cannot cause
 - The pool has to be on a local disk. Network file systems were not tested.
 - Two containers, a container and its host, or Windows and its Linux (WSL) have different pools, so they do
   not wait for each other. Containers can share the directory, which was not tested; Windows and WSL cannot.
-- In a sandbox that forbids writing outside the project, no command can join the queue. Let it write to the
-  pool, which `machine-lock settings` names: for Codex, put the directory into `writable_roots` under
-  `[sandbox_workspace_write]` in its `config.toml`.
+- In a sandbox that forbids writing outside the project, no command can join the queue. The error says what to
+  write where so that the sandbox lets it write to the pool: for Codex `writable_roots` under
+  `[sandbox_workspace_write]` in its `config.toml`, for Claude Code `sandbox.filesystem.allowWrite` in its
+  `settings.json`. `machine-lock setup` tells it for Codex, and changes nothing there. On Linux the directory
+  has to exist for Claude Code: any command that was queued outside of the sandbox makes it. Until then
+  `MACHINE_LOCK=off cargo test` runs a command beside the queue.
 - The command line is written to the pool, so keep passwords out of arguments.
 - The longer a command has waited, the less often it looks whether it may start: four times a second at
   first, once a second after a minute. It can start that much later than it could.
