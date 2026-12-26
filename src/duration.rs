@@ -5,28 +5,42 @@ use std::time::Duration;
 /// A year. The clocks of the systems cannot count to every number that can be written.
 const LONGEST: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
-/// `90s`, `5m`, `1.5h`.
+/// `90s`, `5m`, `1.5h`, and also what `show` writes: `2h 5m`.
 pub fn parse(text: &str) -> Result<Duration, String> {
-    let number = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-    let seconds = match &text[number.len()..] {
-        "s" => 1.0,
-        "m" => 60.0,
-        "h" => 3600.0,
-        "" if plain(number) => {
-            return Err(format!(
-                "'{number}' needs a unit: {number}s, {number}m or {number}h"
-            ));
-        }
-        _ => return Err(not_a_duration(text)),
-    };
-    // Digits and a point only: parsing alone would accept "inf" and "1e3".
-    let number = number.parse::<f64>().ok().filter(|_| plain(number));
-    let number = number.ok_or_else(|| not_a_duration(text))?;
-    let time = Duration::try_from_secs_f64(number * seconds).ok();
+    if plain(text) {
+        return Err(format!(
+            "'{text}' needs a unit: {text}s, {text}m or {text}h"
+        ));
+    }
+    let mut seconds = 0.0;
+    let mut last_unit = f64::INFINITY;
+    let mut rest = text;
+    while !rest.is_empty() || last_unit.is_infinite() {
+        let part = part(rest).filter(|(_, unit, _)| *unit < last_unit);
+        let (number, unit, after) = part.ok_or_else(|| not_a_duration(text))?;
+        seconds += number * unit;
+        last_unit = unit;
+        rest = after;
+    }
+    let time = Duration::try_from_secs_f64(seconds).ok();
     time.filter(|time| *time <= LONGEST).ok_or_else(|| {
         let longest = show_limit(Some(LONGEST));
         format!("'{text}' is too long: at most {longest}")
     })
+}
+
+/// The number that `text` begins with, the seconds of its unit, and what comes after them.
+fn part(text: &str) -> Option<(f64, f64, &str)> {
+    let (number, rest) = text.split_at(text.find(|c: char| c.is_ascii_alphabetic())?);
+    let unit = match rest.as_bytes()[0] {
+        b's' => 1.0,
+        b'm' => 60.0,
+        b'h' => 3600.0,
+        _ => return None,
+    };
+    // Digits and a point only: parsing alone would accept "inf" and "1e3".
+    let number = number.parse().ok().filter(|_| plain(number))?;
+    Some((number, unit, rest[1..].trim_start()))
 }
 
 /// The same, or `none` for no limit.
@@ -42,7 +56,7 @@ fn plain(number: &str) -> bool {
 }
 
 fn not_a_duration(text: &str) -> String {
-    format!("'{text}' is no duration; write it like 90s, 5m or 1h")
+    format!("'{text}' is no duration; write it like 90s, 5m or 1h30m")
 }
 
 /// `46s`, `3m 18s`, `2h 5m`.
@@ -79,6 +93,9 @@ mod tests {
             ("5m", 300.0, "5m 0s"),
             ("1h", 3600.0, "1h 0m"),
             ("1.5h", 5400.0, "1h 30m"),
+            ("9m30s", 570.0, "9m 30s"),
+            ("3m 18s", 198.0, "3m 18s"),
+            ("1h 2m 3s", 3723.0, "1h 2m"),
             ("0.25s", 0.25, "0s"),
             ("0s", 0.0, "0s"),
         ] {
@@ -98,7 +115,8 @@ mod tests {
             "'90' needs a unit: 90s, 90m or 90h"
         );
         for text in [
-            "", "s", "soon", "-1s", "1e3s", "infs", ".s", "5min", "1h30m",
+            "", " ", "s", "soon", "-1s", "1e3s", "infs", ".s", "5min", "1h30", "30m1h", "1m1m",
+            "1h,5m",
         ] {
             let error = parse(text).unwrap_err();
             assert!(error.contains("is no duration"), "{text}: {error}");
