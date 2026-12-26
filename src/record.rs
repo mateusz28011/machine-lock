@@ -27,7 +27,8 @@ pub struct Outer {
 /// Where it is said what a command needs, or can be said.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Origin {
-    /// The main folder of the repository, or the file of the pool's settings if they have the rule.
+    /// The folder of the rule, or that of the command if it has none, by its name in the main worktree of
+    /// the repository. The file of the pool's settings if they have the rule.
     pub scope: String,
     /// The words of the rule and its file. Nothing if only the command line can say it.
     pub rule: Option<(String, String)>,

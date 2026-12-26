@@ -73,7 +73,10 @@ impl Request {
         let is_of_pool = rule.as_ref().is_some_and(|(_, file)| file == settings_file);
         let scope = match is_of_pool {
             true => settings_file.to_owned(),
-            false => project.repository(),
+            false => {
+                let of_rule = rule.as_ref().and_then(|(_, file)| file.parent());
+                project.common_name(of_rule.unwrap_or(folder))
+            }
         };
         let origin = Origin {
             scope: scope.to_string_lossy().into_owned(),

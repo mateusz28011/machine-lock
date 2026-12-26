@@ -52,6 +52,7 @@ impl Conditions {
 /// is gone may never answer, and nothing else has to wait for that.
 pub struct Watcher {
     seen: Arc<Mutex<(Option<Conditions>, Meter)>>,
+    started: Instant,
     /// Closed when the time is over.
     stop: Sender<()>,
     /// Closed after the last look.
@@ -70,6 +71,7 @@ impl Watcher {
         let seen = Arc::new(Mutex::new((None, Meter::default())));
         let watcher = Watcher {
             seen: seen.clone(),
+            started,
             stop,
             is_done,
         };
@@ -105,10 +107,11 @@ impl Watcher {
 
     /// The worst since the start and what the command took, with a last look unless that takes too long.
     pub fn stop(self) -> (Option<Conditions>, Option<Usage>) {
+        let end = self.started.elapsed();
         drop(self.stop);
         let _ = self.is_done.recv_timeout(Duration::from_secs(1));
         let seen = self.seen.lock().expect("nobody fails with it");
-        (seen.0, seen.1.usage())
+        (seen.0, seen.1.usage(end))
     }
 }
 
@@ -153,6 +156,28 @@ mod tests {
         assert_eq!(unknown.or_worse(calm), calm);
         assert_eq!(calm.or_worse(unknown), calm);
         assert_eq!(unknown.to_string(), "");
+    }
+
+    /// A disk whose server is gone can keep the watcher from every look but the first.
+    #[test]
+    fn what_a_command_took_is_unknown_if_nobody_looked_at_its_end() {
+        let (first, is_first) = channel();
+        let (_never, never) = channel::<()>();
+        let looks = std::sync::atomic::AtomicUsize::new(0);
+        let spent = move || {
+            if looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                let _ = never.recv();
+            }
+            let _ = first.send(());
+            Some(Spent {
+                time: Duration::from_millis(1),
+                memory: Some(1),
+            })
+        };
+        let watcher = Watcher::start(std::env::temp_dir(), Instant::now(), spent);
+        is_first.recv().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(watcher.stop().1, None);
     }
 
     #[test]

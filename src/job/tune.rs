@@ -133,8 +133,10 @@ fn line(advice: &Advice, record: &Record, folder: &str, waited: usize) -> String
     let write = what_to_write(need, record, folder);
     let used = format!("used {used}, like the {earlier} before");
     match kind {
-        Kind::AsksForMore => format!("It asked for {asked} and {used}: {write}"),
-        Kind::AsksForLess => format!(
+        Kind::AsksForMore | Kind::AsksForLess => {
+            format!("It asked for {asked} and {used}: {write}")
+        }
+        Kind::StartsTooMuch => format!(
             "It asked for {asked} and {used}: let it start no more than $MACHINE_LOCK_JOBS processes, \
              or {write}"
         ),
@@ -185,7 +187,7 @@ pub fn advice(pool: &Pool, jobs: &Jobs, record: &Record) -> Option<String> {
 #[derive(Serialize)]
 pub struct Row {
     command: String,
-    /// The repository, or the file of the settings if they have the rule.
+    /// The folder that the command is about, or the file of the settings if they have the rule.
     scope: String,
     jobs: usize,
     ran_ms: u64,
@@ -214,7 +216,13 @@ pub fn rows(pool: &Pool, jobs: &Jobs) -> Vec<Row> {
         let runs = records
             .iter()
             .filter_map(|record| kept.run(record, at_least));
-        let advice = advise(&runs.collect::<Vec<_>>(), &pool.settings.policy.capacities);
+        let runs: Vec<_> = runs.collect();
+        // If it asks for something else by now, nobody knows yet how that goes.
+        let is_as_now = runs
+            .first()
+            .is_some_and(|run| run.asked == last.request.need);
+        let advice = is_as_now.then(|| advise(&runs, &pool.settings.policy.capacities));
+        let advice = advice.flatten();
         let measured = records
             .iter()
             .filter(|record| !kept.outer.contains(&record.id()));

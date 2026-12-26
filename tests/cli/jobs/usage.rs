@@ -19,14 +19,17 @@ fn after(place: &Place, options: &[&str], cores: &[f64]) -> Option<String> {
         let mut job = Watcher::new(place.run(options, "go", "job"));
         assert_eq!(job.finish().status, Some(0));
         last = job.id();
-        change(place, last, |record| {
-            record["usage"] =
-                json!({ "cores_mean": 0.5, "cores_peak": cores, "memory_peak": 1 << 30 });
-            record["ran_ms"] = 60_000.into();
-            record["conditions"]["load"] = Value::Null;
-        });
+        as_if_for_a_minute(place, last, *cores);
     }
     advice(place, last)
+}
+
+fn as_if_for_a_minute(place: &Place, id: u64, cores: f64) {
+    change(place, id, |record| {
+        record["usage"] = json!({ "cores_mean": 0.5, "cores_peak": cores, "memory_peak": 1 << 30 });
+        record["ran_ms"] = 60_000.into();
+        record["conditions"]["load"] = Value::Null;
+    });
 }
 
 fn change(place: &Place, id: u64, edit: impl FnOnce(&mut Value)) {
@@ -84,6 +87,32 @@ fn what_a_job_used_is_measured_with_the_children_that_ended() {
     assert!(usage["cores_peak"].as_f64() < Some(cores), "{usage}");
 }
 
+#[cfg(unix)]
+#[test]
+fn what_the_command_left_behind_is_counted_with_it() {
+    let place = Place::for_jobs();
+    let mut job = Watcher::new(place.run(&[], "part", "job"));
+    assert_eq!(job.finish().status, Some(0));
+    let record = place.job_record(1);
+    let ran = record["ran_ms"].as_f64().unwrap() / 1000.0;
+    let spent = record["usage"]["cores_mean"].as_f64().unwrap() * ran;
+    assert!((0.75..1.5).contains(&spent), "{spent} s: {record}");
+}
+
+/// One thread never takes more than all the time there is.
+#[cfg(unix)]
+#[test]
+fn a_short_command_with_one_thread_keeps_no_more_than_one_core_busy() {
+    let place = Place::for_jobs();
+    for id in 1..=10 {
+        let mut command = place.tool();
+        command.args(["run", "sh", "-c", ":"]);
+        Watcher::new(command).finish();
+        let usage = &place.job_record(id)["usage"];
+        assert!(usage["cores_mean"].as_f64() <= Some(1.0), "{usage}");
+    }
+}
+
 #[test]
 fn a_job_that_asks_for_far_too_much_is_told_what_to_write_and_where() {
     let place = twelve_cores();
@@ -112,6 +141,19 @@ fn a_job_that_takes_far_more_than_it_asks_for_is_told() {
     assert_eq!(said, expected);
     rule(&place, "--use cores=8");
     assert_eq!(after(&place, &[], &[8.0, 7.6, 9.0, 7.6]), None);
+}
+
+/// It did what it was told, but nobody who counts cores knows of it.
+#[test]
+fn a_job_that_names_no_cores_is_told_only_what_to_write() {
+    let place = twelve_cores();
+    place.set("resources.simulator", "1");
+    let program = rule(&place, "--use simulator=1");
+    let expected = format!(
+        "It asked for simulator=1 and used at least 3.9 cores, like the 2 before: write --use \
+         cores=4,simulator=1 for \"{program}\" in .machine-lock.toml"
+    );
+    assert_eq!(after(&place, &[], &[4.0, 3.9, 4.0]), Some(expected));
 }
 
 #[test]
@@ -187,6 +229,58 @@ fn a_part_of_the_work_does_not_lower_the_rule_for_all_of_it() {
     assert!(after(&place, &[], &[8.0; 3]).is_some());
 }
 
+/// Two packages of one repository can have the same command, and all worktrees have the same packages.
+#[test]
+fn each_file_with_rules_is_about_its_own_commands() {
+    let place = twelve_cores();
+    let app = place.root.join("app");
+    let tree = place.root.join("tree");
+    fs::create_dir_all(app.join(".git/worktrees/tree")).unwrap();
+    let link = format!("gitdir: {}\n", app.join(".git/worktrees/tree").display());
+    let words = place.helper("go", "job");
+    let words: Vec<_> = words.iter().map(|word| word.to_string_lossy()).collect();
+    let rule = format!("[commands]\n'{}' = \"--use cores=8\"\n", words.join(" "));
+    for folder in [&app, &tree] {
+        for package in ["web", "api"] {
+            fs::create_dir_all(folder.join(package)).unwrap();
+            fs::write(folder.join(package).join(".machine-lock.toml"), &rule).unwrap();
+        }
+    }
+    fs::write(tree.join(".git"), link.replace('\\', "/")).unwrap();
+    let run = |folder: std::path::PathBuf| {
+        let mut command = place.run(&[], "go", "job");
+        let mut job = Watcher::new({
+            command.current_dir(folder);
+            command
+        });
+        job.finish();
+        let id = job.id();
+        as_if_for_a_minute(&place, id, 1.0);
+        advice(&place, id)
+    };
+    assert_eq!(run(app.join("web")), None);
+    assert_eq!(run(tree.join("web")), None);
+    assert_eq!(run(app.join("api")), None);
+    let said = run(app.join("web")).expect("a line");
+    assert!(said.contains(", like the 2 before: "), "{said}");
+}
+
+#[test]
+fn what_was_measured_before_a_rule_changed_does_not_change_it_back() {
+    let place = twelve_cores();
+    rule(&place, "--use cores=8");
+    assert!(after(&place, &[], &[2.0; 3]).is_some());
+    assert!(place.ask(&["usage"]).contains("write"));
+    rule(&place, "--use cores=1");
+    let mut short = Watcher::new(place.run(&[], "go", "job"));
+    short.finish();
+    let list = place.ask(&["usage"]);
+    assert!(
+        list.contains(" cores=1 ") && !list.contains("write"),
+        "{list}"
+    );
+}
+
 #[test]
 fn a_job_that_had_the_machine_alone_hears_of_it_only_if_others_waited() {
     let place = twelve_cores();
@@ -214,7 +308,7 @@ fn what_proves_nothing_is_left_out() {
     rule(&place, "--use cores=6");
     assert!(after(&place, &[], &[1.0; 3]).is_some());
     type Edit = fn(&mut Value);
-    let cases: [(&str, Edit); 6] = [
+    let cases: [(&str, Edit); 5] = [
         ("failed", |record| record["result"] = "failed".into()),
         ("short", |record| record["ran_ms"] = 29_000.into()),
         ("busy", |record| record["conditions"]["load"] = 1e6.into()),
@@ -223,9 +317,6 @@ fn what_proves_nothing_is_left_out() {
             record["conditions"]["load"] = 4.0.into();
         }),
         ("not measured", |record| record["usage"] = Value::Null),
-        ("a part of another job", |record| {
-            record["request"]["without_place"] = "inside 9".into();
-        }),
     ];
     for (why, edit) in cases {
         let whole = place.job_record(2);
@@ -242,6 +333,37 @@ fn what_proves_nothing_is_left_out() {
     assert!(advice(&place, 3).is_some());
     place.set("answer.advise_after", "none");
     assert_eq!(advice(&place, 3), None);
+}
+
+#[test]
+fn a_job_without_a_place_of_its_own_says_nothing_about_its_command() {
+    let place = twelve_cores();
+    let tool = place.tool().get_program().to_owned();
+    let mut commands = Vec::new();
+    for _ in 0..3 {
+        let mut inside = place.tool();
+        inside.arg("run").args(place.helper("launch", "outer"));
+        inside.arg(&tool).arg("run").args(place.helper("go", "job"));
+        let mut off = place.run(&[], "go", "job");
+        off.env("MACHINE_LOCK", "off");
+        commands.extend([inside, off, place.run(&["--use", "none"], "go", "job")]);
+    }
+    for command in commands {
+        assert_eq!(Watcher::new(command).finish().status, Some(0));
+    }
+    let is_ours = |id: &u64| {
+        let words = place.job_record(*id)["request"]["words"].to_string();
+        !words.contains("launch")
+    };
+    let ours: Vec<_> = place.jobs().into_iter().filter(is_ours).collect();
+    assert_eq!(ours.len(), 9);
+    for id in &ours {
+        as_if_for_a_minute(&place, *id, 1.0);
+        let record = place.job_record(*id);
+        assert!(record["request"]["without_place"].is_string(), "{record}");
+    }
+    assert!(ours.iter().all(|id| advice(&place, *id).is_none()));
+    assert_eq!(place.job_record(ours[0])["request"]["inside"]["id"], 1);
 }
 
 #[test]

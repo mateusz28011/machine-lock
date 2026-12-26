@@ -110,15 +110,17 @@ impl Project {
         Project { root, files }
     }
 
-    /// The folder that all worktrees of the repository have in common: that of its main one.
-    pub fn repository(&self) -> PathBuf {
+    /// The name that a folder of the repository has in all of its worktrees: that in the main one.
+    pub fn common_name(&self, folder: &Path) -> PathBuf {
+        let Ok(near) = folder.strip_prefix(&self.root) else {
+            return folder.to_owned();
+        };
         // In another worktree `.git` is a file: `gitdir: /work/app/.git/worktrees/NAME`.
         let link = files::read(&self.root.join(".git")).unwrap_or_default();
         let link = link.trim().strip_prefix("gitdir: ");
         let main = link.and_then(|link| link.rsplit_once("/.git/worktrees/"));
-        main.map_or(self.root.clone(), |(main, _)| {
-            Path::new(main).components().collect()
-        })
+        let main = main.map_or(self.root.as_path(), |(main, _)| Path::new(main));
+        main.components().chain(near.components()).collect()
     }
 
     /// The rule for the command from the nearest file that has one, and that file.

@@ -17,7 +17,8 @@ The numbers are those of the job's own processes. Judge these cases yourself:
 
 - **Something else works for it**, such as Docker, a Gradle daemon or `sccache`: the numbers are too low.
   Count what that takes, and keep the rule.
-- **It hardly used a core** and nothing works for it: it waits for a service, so `--use none`.
+- **It hardly used a core** and nothing works for it: it waits for a service, so take away its cores and
+  leave the rest, such as `gpu=1`. With nothing left that is `--use none`.
 - **It keeps more cores busy than it asks for:** first give the tool its number, as in
   `sh -c 'npx vitest run --maxWorkers="$MACHINE_LOCK_JOBS"'`. Raise `cores` only if that is not possible.
 - **The jobs in the list were small**, such as builds with little to compile: a build gets as many jobs as

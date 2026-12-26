@@ -433,6 +433,7 @@ pub fn without_times(text: &str) -> String {
 /// - `flood`: writes 200 MB in lines, one of which names an error
 /// - `look`: writes what it finds around itself
 /// - `work`: has two threads busy for two seconds, in a child with 100 MB of memory
+/// - `part`: takes 0.4 s of processor time, as does its child, which lives on when it ends
 /// - `beat`: adds the time to `NAME.beat` every millisecond for as long as it runs
 pub fn helper() {
     let mut words = env::args().skip_while(|word| word != "--").skip(1);
@@ -522,6 +523,24 @@ pub fn helper() {
         }
         "flood" => flood(),
         "look" => look(),
+        #[cfg(unix)]
+        "part" => {
+            // The child has ended its part when the command ends, but it still lives.
+            let is_child = words.next().is_some();
+            if !is_child {
+                let words = place.helper("part", &format!("{name}-left"));
+                let mut child = Command::new(&words[0]);
+                child.args(&words[1..]).arg("child").stdout(Stdio::null());
+                #[expect(clippy::zombie_processes)]
+                child.stderr(Stdio::null()).spawn().expect("a process");
+            }
+            busy_for(Duration::from_millis(400));
+            mark("ready");
+            match is_child {
+                true => thread::sleep(Duration::from_secs(5)),
+                false => drop(place.wait_for(&format!("{name}-left"), "ready")),
+            }
+        }
         "work" if words.next().is_some() => work(),
         "work" => {
             let words = place.helper("work", &name);
@@ -547,6 +566,17 @@ pub fn helper() {
     }
     mark("done");
     exit(code);
+}
+
+/// Takes that much processor time, however long it lasts.
+#[cfg(unix)]
+fn busy_for(time: Duration) {
+    let spent = || {
+        let mut data: libc::timespec = unsafe { std::mem::zeroed() };
+        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut data) };
+        Duration::new(data.tv_sec as u64, data.tv_nsec as u32)
+    };
+    while spent() < time {}
 }
 
 /// What a program does whose `main` calls `pthread_exit`. A test runs in a thread of its own.
