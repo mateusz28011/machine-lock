@@ -118,8 +118,6 @@ fn the_documents_name_only_options_that_there_are() {
     let foreign = [
         "--help",
         "--build",
-        "--cwd",
-        "--dir",
         "--filter",
         "--git",
         "--global",
@@ -129,7 +127,6 @@ fn the_documents_name_only_options_that_there_are() {
         "--maxWorkers",
         "--parallel",
         "--part",
-        "--prefix",
         "--test-dir",
         "--workers",
     ];

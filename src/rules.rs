@@ -263,15 +263,9 @@ impl<'a> Search<'a> {
     fn look(&mut self, words: &[String], is_file: bool) -> Result<Option<Found>, String> {
         let project = self.project();
         let folder = self.folder.clone().unwrap_or_default();
-        let is_own = |other: &str| {
-            let root = project.as_ref().map(|project| &project.root);
-            let other = shell::path(&folder, other);
-            root.zip(other)
-                .is_some_and(|(root, other)| other.starts_with(root))
-        };
         let candidate = Candidate {
             words,
-            idle: idle_words(words, is_own),
+            idle: idle_words(words),
             file: shell::path(&folder, &words[0]).filter(|_| is_file),
         };
         let of_project = match &project {
