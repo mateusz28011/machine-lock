@@ -24,6 +24,7 @@ use crate::files::{self, Stamp};
 use crate::record::{Record, State};
 use crate::schedule;
 use crate::settings::{self, Machine, Settings};
+use crate::setup;
 use crate::system;
 
 /// How old the last pass may be before a waiting command makes one.
@@ -101,13 +102,14 @@ impl Ledger {
 
     fn cannot(&self, what: &str) -> impl Fn(io::Error) -> String + use<> {
         let text = format!("cannot {what} the pool {}", self.directory.display());
+        let directory = self.directory.clone();
         move |error| {
             // An agent's sandbox often allows only the project.
             let hint = match error.kind() {
-                ErrorKind::PermissionDenied => {
-                    "; if this is a sandbox, it has to allow writing there"
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
+                    format!("\n{}", setup::how_to_open_the_sandbox(&directory))
                 }
-                _ => "",
+                _ => String::new(),
             };
             format!("{text}: {error}{hint}")
         }

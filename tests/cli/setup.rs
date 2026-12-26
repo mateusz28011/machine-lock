@@ -55,6 +55,8 @@ fn path(place: &Place) -> std::ffi::OsString {
 }
 
 fn run(place: &Place, mut command: Command) -> Output {
+    // Not what belongs to the user who runs the tests.
+    command.env("CODEX_HOME", place.root.join("codex"));
     command.env("PATH", path(place)).output().expect("it runs")
 }
 
@@ -108,6 +110,38 @@ fn setup_can_be_for_one_agent() {
         calls.len() == 3 && calls.iter().all(|call| call.starts_with("codex ")),
         "{calls:?}"
     );
+}
+
+#[test]
+fn setup_says_what_the_sandbox_of_codex_needs_and_does_not_do_it() {
+    let place = Place::new();
+    agent(&place, "codex", "[]", "nothing");
+    let config = place.root.join("codex/config.toml");
+    let (status, text) = setup(&place, &[]);
+    assert_eq!(status, Some(0), "{text}");
+    assert!(text.contains(&*config.to_string_lossy()), "{text}");
+    assert!(!config.exists() && !place.pool.exists());
+    // The lines can be used as they are.
+    let lines = text
+        .lines()
+        .skip_while(|line| line.trim() != "[sandbox_workspace_write]");
+    let lines: Vec<_> = lines.collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    for (more, is_told) in [
+        ("sandbox_mode = \"workspace-write\"\n".to_owned(), true),
+        (
+            "[sandbox_workspace_write]\nwritable_roots = []\n".to_owned(),
+            true,
+        ),
+        ("sandbox_mode = \"danger-full-access\"\n".to_owned(), false),
+        (lines.join("\n"), false),
+    ] {
+        fs::write(&config, &more).unwrap();
+        let (_, text) = setup(&place, &["codex"]);
+        assert_eq!(text.contains("writable_roots"), is_told, "{more}: {text}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), more);
+    }
 }
 
 #[test]

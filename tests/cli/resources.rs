@@ -203,3 +203,32 @@ fn no_slots_pause_the_queue() {
         job.succeed();
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn who_may_not_write_to_the_pool_is_told_what_the_sandbox_needs() {
+    use std::os::unix::fs::PermissionsExt;
+    let place = Place::with("slots 1");
+    place.start(&[], "go", "first").succeed();
+    let mode = |mode| std::fs::set_permissions(place.requests(), PermissionsExt::from_mode(mode));
+    mode(0o500).unwrap();
+    // Nothing forbids it to root.
+    let is_forbidden = std::fs::write(place.requests().join("x"), "").is_err();
+    let mut job = place.start(&[], "go", "never");
+    let answer = place.run(&[], "go", "never").output().unwrap();
+    mode(0o700).unwrap();
+    if !is_forbidden {
+        return;
+    }
+    job.exit_with(2);
+    let pool = place.pool.display();
+    for text in [&job.messages, &*String::from_utf8_lossy(&answer.stderr)] {
+        for expected in [
+            format!("[sandbox_workspace_write]\n    writable_roots = [\"{pool}\"]\n"),
+            format!("{{\"sandbox\":{{\"filesystem\":{{\"allowWrite\":[\"{pool}\"]}}}}}}\n"),
+            "MACHINE_LOCK=off <command>".to_owned(),
+        ] {
+            assert!(text.contains(&expected), "{text}");
+        }
+    }
+}
