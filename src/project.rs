@@ -1,6 +1,7 @@
 //! What a project says about its commands, in `.machine-lock.toml`.
 
 use std::cell::OnceCell;
+use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 
 use toml_edit::DocumentMut;
@@ -33,103 +34,117 @@ impl Rule {
         })
     }
 
-    /// How many words of the command the rule names that say something, how many as they were typed one
-    /// after the other, and whether the first one is as it was typed. Nothing if it is about others. See
-    /// `best`.
+    /// How well the rule fits, the best is the greatest: how many words that say what runs it names, how
+    /// many words at all, in which form, and whether the first one is as it was typed. Nothing if it is
+    /// about others.
     fn matches(
         &self,
         command: &Candidate,
         folder: &Path,
         is_of_folder: bool,
-    ) -> Option<(usize, usize, bool)> {
-        let key: Vec<_> = self.key.split_whitespace().collect();
-        let first = *key.first()?;
-        let is_typed = first == command.words[0];
+    ) -> Option<(usize, usize, Reverse<usize>, bool)> {
+        let key = self.forms();
+        let first = *key[0].first()?;
+        let is_typed = first == command.forms[0][0];
         let is_same_file = || command.file.is_some() && command.file == shell::path(folder, first);
         let is_other_file = || is_of_folder && command.file.is_some() && !is_same_file();
         if !(is_typed && !is_other_file() || is_same_file()) {
             return None;
         }
-        let begin_with = |words: &[&String], key: &[&str]| {
-            key.len() <= words.len() && key.iter().zip(words).skip(1).all(|(a, b)| a == b)
+        let begins_with = |(form, key): (&Vec<&str>, &Vec<&str>)| {
+            key.len() <= form.len() && key.iter().zip(form).skip(1).all(|(a, b)| a == b)
         };
-        let all: Vec<_> = command.words.iter().collect();
-        if begin_with(&all, &key) {
-            let idle = command.idle[..key.len()].iter();
-            let count = idle.filter(|is_idle| !**is_idle).count();
-            return Some((count, key.len(), is_typed));
-        }
-        let telling = command.words.iter().zip(&command.idle);
-        let telling = telling.filter(|(_, is_idle)| !**is_idle);
-        let telling: Vec<_> = telling.map(|(word, _)| word).collect();
-        let key = telling_words(&key);
-        begin_with(&telling, &key).then_some((key.len(), 0, is_typed))
+        let form = command.forms.iter().zip(&key).position(begins_with)?;
+        let count = key[form.max(1)].len();
+        // A `run` that could be left out.
+        let has_run = form < 2 && count > 1 && command.forms[1].len() > command.forms[2].len();
+        Some((count - usize::from(has_run), count, Reverse(form), is_typed))
     }
 
     /// Whether the command, which it matches, says no more than this.
     pub fn is_whole(&self, command: &Candidate) -> bool {
-        let key: Vec<_> = self.key.split_whitespace().collect();
-        let is_typed = key.len() <= command.words.len()
-            && key.iter().zip(command.words).skip(1).all(|(a, b)| a == b);
-        if is_typed {
-            return command.idle[key.len()..].iter().all(|is_idle| *is_idle);
-        }
-        let telling = command.idle.iter().filter(|is_idle| !**is_idle).count();
-        telling_words(&key).len() == telling
+        let forms = self.forms();
+        let mut forms = forms.iter().zip(&command.forms);
+        forms.any(|(key, form)| key.len() == form.len() && key.iter().skip(1).eq(form[1..].iter()))
     }
-}
 
-/// The words of a rule without those that say nothing. One that names a toolchain is for that one.
-fn telling_words<'a>(key: &[&'a str]) -> Vec<&'a str> {
-    if key.get(1).is_some_and(|word| word.starts_with('+')) {
-        return key.to_vec();
+    fn forms(&self) -> [Vec<&str>; 3] {
+        forms(self.key.split_whitespace().collect(), true)
     }
-    let words = key.iter().zip(idle_words(key));
-    let telling = words.filter(|(_, is_idle)| !is_idle);
-    telling.map(|(word, _)| *word).collect()
 }
 
 /// A command as the rules are compared with it.
 pub struct Candidate<'a> {
-    pub words: &'a [String],
-    /// Which of the words say nothing about what runs.
-    pub idle: Vec<bool>,
+    forms: [Vec<&'a str>; 3],
     /// The first word, if it is a path. Then it can be written in many ways.
-    pub file: Option<PathBuf>,
+    file: Option<PathBuf>,
 }
 
-/// With these names `pnpm NAME` is no script, and a script of that name needs `pnpm run NAME`.
+impl<'a> Candidate<'a> {
+    pub fn new(words: &'a [String], file: Option<PathBuf>) -> Self {
+        let forms = forms(words.iter().map(String::as_str).collect(), false);
+        Candidate { forms, file }
+    }
+}
+
+/// The words as they are typed, without those that never change what runs, and also without the `run` of
+/// a script: `pnpm -s run test`, `pnpm run test`, `pnpm test`. `cargo +nightly test` is `cargo test` as
+/// well, but a rule that names a toolchain is for that one. Other options can change what or how much
+/// runs, such as `-r`.
+fn forms(typed: Vec<&str>, is_rule: bool) -> [Vec<&str>; 3] {
+    let mut plain = typed.clone();
+    let program = shell::name(typed.first().unwrap_or(&""));
+    let has =
+        |words: &[&str], at: usize, any: &[&str]| words.get(at).is_some_and(|w| any.contains(w));
+    match program {
+        "cargo" if !is_rule && typed.get(1).is_some_and(|word| word.starts_with('+')) => {
+            plain.remove(1);
+        }
+        "npm" | "pnpm" | "yarn" => {
+            let silent = ["-s", "--silent"];
+            while has(&plain, 1, &silent) {
+                plain.remove(1);
+            }
+            if program != "yarn" && has(&plain, 1, &["run-script"]) {
+                plain[1] = "run";
+            }
+            while has(&plain, 1, &["run"]) && has(&plain, 2, &silent) {
+                plain.remove(2);
+            }
+        }
+        _ => (),
+    }
+    let mut bare = plain.clone();
+    let needs_run = |script: &str| match program {
+        "npm" => !["test", "start", "stop", "restart"].contains(&script),
+        "pnpm" => OF_PNPM.contains(&script),
+        "yarn" => OF_YARN.contains(&script),
+        _ => true,
+    };
+    if has(&plain, 1, &["run"]) && plain.get(2).is_some_and(|script| !needs_run(script)) {
+        bare.remove(1);
+    }
+    [typed, plain, bare]
+}
+
+/// `pnpm NAME` with one of these names is no script, but `pnpm run NAME` is.
 #[rustfmt::skip]
-const NO_SCRIPTS: [&str; 42] = [
-    "add", "audit", "bin", "cache", "ci", "config", "create", "dedupe", "deploy", "dlx", "doctor", "env",
-    "exec", "fetch", "help", "i", "import", "info", "init", "install", "link", "list", "login", "outdated",
-    "pack", "patch", "prune", "publish", "rebuild", "remove", "root", "run", "search", "set", "setup",
-    "store", "unlink", "up", "update", "version", "view", "why",
+const OF_PNPM: [&str; 54] = [
+    "add", "approve-builds", "audit", "bin", "cache", "ci", "config", "create", "dedupe", "deploy", "dlx",
+    "doctor", "env", "exec", "fetch", "help", "i", "import", "info", "init", "install", "licenses", "link",
+    "list", "ln", "login", "logout", "ls", "outdated", "pack", "patch", "prune", "publish", "rb", "rebuild",
+    "remove", "rm", "root", "run", "search", "self-update", "server", "set", "setup", "store", "un",
+    "uninstall", "unlink", "up", "update", "upgrade", "version", "view", "why",
 ];
 
-/// Which words do not change what runs: `pnpm run test` and `pnpm -s test` are `pnpm test`, and `cargo
-/// +nightly test` is `cargo test`. Others can change what or how much it is, such as `-r`.
-pub fn idle_words(words: &[impl AsRef<str>]) -> Vec<bool> {
-    let mut idle = vec![false; words.len()];
-    let word = |at: usize| words.get(at).map(AsRef::as_ref);
-    let program = word(0).map_or("", shell::name);
-    if program == "cargo" && word(1).is_some_and(|word| word.starts_with('+')) {
-        idle[1] = true;
-    }
-    if !matches!(program, "npm" | "pnpm" | "yarn") {
-        return idle;
-    }
-    let is_silent = |at: &usize| matches!(word(*at), Some("-s" | "--silent"));
-    let silent = |from: usize| (from..words.len()).take_while(is_silent).count();
-    let run = 1 + silent(1);
-    idle[1..run].fill(true);
-    let is_run = word(run) == Some("run") || word(run) == Some("run-script") && program != "yarn";
-    let script = run + 1 + silent(run + 1);
-    if is_run && word(script).is_some_and(|name| !NO_SCRIPTS.contains(&name)) {
-        idle[run..script].fill(true);
-    }
-    idle
-}
+#[rustfmt::skip]
+const OF_YARN: [&str; 51] = [
+    "add", "audit", "autoclean", "bin", "cache", "check", "config", "create", "dedupe", "dlx", "exec",
+    "explain", "global", "help", "import", "info", "init", "install", "licenses", "link", "list", "login",
+    "logout", "node", "npm", "outdated", "owner", "pack", "patch", "plugin", "policies", "prune", "publish",
+    "rebuild", "remove", "run", "search", "set", "stage", "tag", "team", "unlink", "unplug", "up",
+    "upgrade", "upgrade-interactive", "version", "versions", "why", "workspace", "workspaces",
+];
 
 /// The rule that names the most words of the command. The files that rules name are in `folder`. If the
 /// rules are only of that folder, a file elsewhere is another one, even if it is typed the same.
@@ -261,11 +276,7 @@ mod tests {
             ("sh -c cargo bench", None),
         ] {
             let words: Vec<_> = command.split(' ').map(str::to_owned).collect();
-            let command = Candidate {
-                words: &words,
-                idle: idle_words(&words),
-                file: None,
-            };
+            let command = Candidate::new(&words, None);
             let rule = best(&rules, &command, Path::new(""), true).map(|rule| rule.key.as_str());
             assert_eq!(rule, expected, "{words:?}");
         }
@@ -281,8 +292,14 @@ mod tests {
             "pnpm run test:e2e" = "--use cores=4"
             "pnpm run ci" = "--use cores=5"
             "pnpm -r test" = "--use cores=6"
+            "yarn run" = "--use cores=1"
             "yarn test" = "--use cores=1"
+            "yarn run ci" = "--use cores=1"
             "yarn" = "--use cores=1"
+            "npm run uninstall" = "--use cores=1"
+            "npm run ci" = "--use cores=1"
+            "npm run test" = "--use cores=1"
+            "npm" = "--use cores=1"
             "cargo test" = "--use cores=7"
             "cargo +nightly bench" = "--use cores=8"
             "cargo" = "--use cores=1"
@@ -299,11 +316,18 @@ mod tests {
             ("pnpm run lint", ("pnpm run", false)),
             ("pnpm lint", ("pnpm", false)),
             ("pnpm run", ("pnpm run", true)),
-            ("pnpm run -s", ("pnpm run", false)),
+            ("pnpm run -s", ("pnpm run", true)),
+            ("pnpm -s run lint", ("pnpm run", false)),
             ("pnpm run run", ("pnpm run", false)),
             // One installs, the other is a script.
             ("pnpm ci", ("pnpm", false)),
             ("pnpm run ci", ("pnpm run ci", true)),
+            ("pnpm run --silent ci", ("pnpm run ci", true)),
+            ("npm uninstall lodash", ("npm", false)),
+            ("npm run-script -s uninstall", ("npm run uninstall", true)),
+            ("npm ci", ("npm", false)),
+            ("npm test", ("npm run test", true)),
+            ("yarn ci", ("yarn run ci", true)),
             // Another amount, and maybe another folder.
             ("pnpm -r test", ("pnpm -r test", true)),
             ("pnpm --filter web test", ("pnpm", false)),
@@ -312,17 +336,14 @@ mod tests {
             ("yarn run-script test", ("yarn", false)),
             ("cargo +nightly test", ("cargo test", true)),
             ("cargo +nightly test -q", ("cargo test", false)),
+            ("cargo +nightly bench -q", ("cargo +nightly bench", false)),
             ("cargo +nightly bench", ("cargo +nightly bench", true)),
             ("cargo +stable bench", ("cargo", false)),
             ("cargo bench", ("cargo", false)),
             ("cargo +nightly", ("cargo", true)),
         ] {
             let words: Vec<_> = command.split(' ').map(str::to_owned).collect();
-            let candidate = Candidate {
-                words: &words,
-                idle: idle_words(&words),
-                file: None,
-            };
+            let candidate = Candidate::new(&words, None);
             let rule = best(&rules, &candidate, Path::new(""), true).expect("a rule");
             let found = (rule.key.as_str(), rule.is_whole(&candidate));
             assert_eq!(found, expected, "{command}");
@@ -353,21 +374,13 @@ mod tests {
         ] {
             let mut words = vec![path.to_owned()];
             words.extend(more.split_whitespace().map(str::to_owned));
-            let command = Candidate {
-                words: &words,
-                idle: vec![false; words.len()],
-                file: shell::path(&root, path),
-            };
+            let command = Candidate::new(&words, shell::path(&root, path));
             let rule = best(&rules, &command, &root, true).map_or("", |rule| &rule.key);
             assert_eq!(rule, expected, "{path} {more}");
         }
         // The same words in another folder are another file, unless the rules are for all folders.
         let words = ["./gradlew".to_owned()];
-        let command = Candidate {
-            words: &words,
-            idle: vec![false],
-            file: shell::path(&root.join("api"), &words[0]),
-        };
+        let command = Candidate::new(&words, shell::path(&root.join("api"), &words[0]));
         assert!(best(&rules, &command, &root, true).is_none());
         assert!(best(&rules, &command, &root, false).is_some());
     }
