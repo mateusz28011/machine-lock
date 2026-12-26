@@ -26,7 +26,7 @@ const DYING: Duration = Duration::from_secs(5);
 
 pub const BY_CANCEL: &str = "by `machine-lock cancel`";
 pub const BY_INTERRUPT: &str = "by Ctrl-C";
-const SESSION_ENDED: &str = "because its session ended";
+pub const SESSION_ENDED: &str = "because its session ended";
 const TOLD_TO_END: &str = "because its supervisor was told to end";
 
 /// What the supervisor tells `run`, before it does anything else.

@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use super::excerpt;
 use super::record::{Record, State};
+use super::supervisor::SESSION_ENDED;
 use super::system;
 use super::usage::Usage;
 use crate::conditions::Conditions;
@@ -214,6 +215,11 @@ pub fn answer(
             answer.extend(advice);
             answer.push(source);
         }
+        State::Cancelled if record.request.reason.as_deref() == Some(SESSION_ENDED) => {
+            let how =
+                "To let a job go on without its session: machine-lock run --outlive-session …";
+            answer.push(how.to_owned());
+        }
         _ => {}
     }
     answer.join("\n")
@@ -358,6 +364,12 @@ mod tests {
                 because("by `machine-lock cancel`", cancelled.clone()),
                 130,
                 "job 12 cancelled · by `machine-lock cancel` · after 1m 12s",
+            ),
+            (
+                because(SESSION_ENDED, cancelled.clone()),
+                130,
+                "job 12 cancelled · because its session ended · after 1m 12s\n\
+                 To let a job go on without its session: machine-lock run --outlive-session …",
             ),
             (
                 because("by Ctrl-C", is_left(cancelled)),

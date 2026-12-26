@@ -57,7 +57,8 @@ neither a shell nor a wrapper: the agent, the terminal, or a tool such as make. 
 processes, so ask `machine-lock explain run <command>` which one it is. If it names a launcher that ends with
 each call, add the name of that program to the list in `rules.wrappers`, which `machine-lock settings` shows.
 For a single call, `MACHINE_LOCK_REQUESTER` names the process. With `--outlive-session` the job goes on by
-itself. A job inside another command ends with that command in any case.
+itself, and the answer of a job that ended with its session says so. An `ssh` call is a session too: `ssh host
+'machine-lock run --answer-in 0s make'` ends the job with the connection, unless it has that option. A job inside another command ends with that command in any case.
 
 **Cancel.** `machine-lock cancel 6 7` stops jobs with the processes that they started. They are asked to
 end, and after 10 seconds (`jobs.stop_after`) they are killed. Then the jobs that were started inside of

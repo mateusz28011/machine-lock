@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::system;
 
 /// Programs that only stand between a session and its command, and that end with a single call.
-const BETWEEN: [&str; 31] = [
+const BETWEEN: [&str; 37] = [
     "sh",
     "bash",
     "zsh",
@@ -40,6 +40,13 @@ const BETWEEN: [&str; 31] = [
     "conhost",
     "winpty",
     "rtk",
+    "script",
+    "unbuffer",
+    "bwrap",
+    "sandbox-exec",
+    "codex-linux-sandbox",
+    // Of a long name Linux keeps 15 characters.
+    "codex-linux-san",
 ];
 /// Programs that start commands on their own. No session stands behind those.
 const NOBODY: [&str; 6] = ["launchd", "systemd", "init", "cron", "crond", "atd"];
@@ -220,7 +227,7 @@ mod tests {
     #[test]
     fn the_nearest_ancestor_that_is_no_shell_owns_the_job() {
         let run = ("machine-lock", 90);
-        let cases: [(Chain, Option<&str>); 15] = [
+        let cases: [(Chain, Option<&str>); 18] = [
             (&[("init", 0), ("agent", 5), ("zsh", 9), run], Some("agent")),
             (&[("init", 0), ("agent", 5), run], Some("agent")),
             (
@@ -242,6 +249,37 @@ mod tests {
                 Some("agent.exe"),
             ),
             (&[("init", 0), ("agent", 5), ("rtk", 9), run], Some("agent")),
+            // What gives the command a sandbox or a terminal of its own ends with the call.
+            (
+                &[
+                    ("init", 0),
+                    ("agent", 5),
+                    ("codex-linux-san=agent-bin", 9),
+                    ("bwrap", 9),
+                    run,
+                ],
+                Some("agent"),
+            ),
+            (
+                &[
+                    ("init", 0),
+                    ("agent", 5),
+                    ("sandbox-exec", 9),
+                    ("sh", 9),
+                    run,
+                ],
+                Some("agent"),
+            ),
+            (
+                &[
+                    ("init", 0),
+                    ("agent", 5),
+                    ("script", 9),
+                    ("unbuffer=tclsh8.6", 9),
+                    run,
+                ],
+                Some("agent"),
+            ),
             // Named in the settings.
             (
                 &[("init", 0), ("agent", 5), ("Launcher.exe", 9), run],
