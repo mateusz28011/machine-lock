@@ -146,7 +146,10 @@ fn line(advice: &Advice, record: &Record, folder: &str, waited: usize) -> String
                 1 => ", while 1 job waited".to_owned(),
                 _ => format!(", while {waited} jobs waited"),
             };
-            format!("It had the machine alone and {used}{waited}: if no result is a time, {write}")
+            format!(
+                "It had the machine alone and {used}{waited}: if no result is a time, {write}, and if \
+                 a few are, start those alone and the rest like that"
+            )
         }
         Kind::HardlyWorks => format!(
             "It asked for {asked} and {used}: if nothing else works for it, such as Docker or a \

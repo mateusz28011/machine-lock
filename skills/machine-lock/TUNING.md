@@ -28,7 +28,7 @@ The numbers are those of the job's own processes. Judge these cases yourself:
   Cargo's `Blocking waiting for file lock`, looks small too.
 - **The calls had more words than the rule**, such as one test file of a suite: the list has their numbers, but
   they say nothing about the whole. Run the plain command three times, or write a rule for the longer words.
-- **It had the machine alone:** keep that if a result is a time.
+- **It had the machine alone:** keep that if its results are times. If only a few are, split it as in step 2.
 
 ## 2. Say what the command needs
 
@@ -68,8 +68,10 @@ else pass. A script that queues for its own parts gets `--use none`, and passes 
 share the one place of the script, and nothing adds them up, so let a script that runs heavy parts side by
 side start each of them with `machine-lock run`.
 
-While an exclusive job runs, all other heavy work stands still. Split the few tests that need it from the rest
-of the suite, and give a suite that takes one core `--use cores=1`, not `--exclusive`. Who holds only a named
+While an exclusive job runs, all other heavy work stands still. So split a suite in which only a few tests
+measure time: the script that runs it gets `--use none`, and starts the rest with its `cores` and those few
+with `--exclusive`. In one project a minute of such tests kept the whole machine for 25. A suite that takes one
+core gets `--use cores=1`, not `--exclusive`. Who holds only a named
 thing, such as an agent that keeps a simulator for an hour, does not hold up an exclusive job; so if that
 thing works hard, add its `cores`.
 
