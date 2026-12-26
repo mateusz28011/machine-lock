@@ -12,7 +12,7 @@ use super::answer::roughly;
 use super::record::{Jobs, Record, State};
 use crate::options::Need;
 use crate::pool::Pool;
-use crate::report::one_line;
+use crate::report::{command_line, folder};
 
 /// The answer of one job looks at so many of the last ones, and for so long.
 const LAST: usize = 500;
@@ -187,6 +187,11 @@ pub fn advice(pool: &Pool, jobs: &Jobs, record: &Record) -> Option<String> {
 #[derive(Serialize)]
 pub struct Row {
     command: String,
+    /// Of the last job, where no rule is what the jobs have in common.
+    label: Option<String>,
+    /// The command as `machine-lock status` shows it.
+    #[serde(skip)]
+    shown: String,
     /// The folder that the command is about, or the file of the settings if they have the rule.
     scope: String,
     jobs: usize,
@@ -228,8 +233,18 @@ pub fn rows(pool: &Pool, jobs: &Jobs) -> Vec<Row> {
             .filter(|record| !kept.outer.contains(&record.id()));
         let usages: Vec<_> = measured.filter_map(|record| record.usage).collect();
         let cores = usages.iter().filter_map(|usage| usage.cores_peak);
+        let has_rule = last
+            .origin
+            .as_ref()
+            .is_some_and(|origin| origin.rule.is_some());
+        let (label, shown) = match has_rule {
+            true => (None, command.clone()),
+            false => (last.request.label.clone(), command_line(&last.request)),
+        };
         Row {
             command,
+            label,
+            shown,
             scope,
             jobs: records.len(),
             ran_ms: mean(records.iter().map(|record| record.ran_ms)),
@@ -272,7 +287,7 @@ pub fn text(rows: &[Row]) -> String {
     ];
     let mut lines = vec![(titles.map(str::to_owned), None)];
     for row in &rows[..rows.len().min(SHOWN)] {
-        let command = one_line(&format!("{}  ({})", row.command, row.scope), 160);
+        let command = format!("{}  ({})", row.shown, folder(&row.scope));
         let cells = [
             row.jobs.to_string(),
             roughly(row.ran_ms),
