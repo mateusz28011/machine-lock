@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::options::{Amount, CORES, Need, Options, SLOTS};
-use crate::project::{Candidate, Project, best, idle_words};
+use crate::project::{Candidate, Project, best};
 use crate::schedule;
 use crate::settings::Settings;
 use crate::shell::{self, Call, Language, Step, Word, name};
@@ -263,11 +263,8 @@ impl<'a> Search<'a> {
     fn look(&mut self, words: &[String], is_file: bool) -> Result<Option<Found>, String> {
         let project = self.project();
         let folder = self.folder.clone().unwrap_or_default();
-        let candidate = Candidate {
-            words,
-            idle: idle_words(words),
-            file: shell::path(&folder, &words[0]).filter(|_| is_file),
-        };
+        let file = shell::path(&folder, &words[0]).filter(|_| is_file);
+        let candidate = Candidate::new(words, file);
         let of_project = match &project {
             Some(project) => project.rule(&candidate)?,
             None => None,
