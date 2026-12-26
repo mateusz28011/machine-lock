@@ -125,8 +125,8 @@ Windows has no load, so the last two are not noticed there.
 A build that starts as many jobs as `MACHINE_LOCK_JOBS` says is never told to ask for more. An exclusive job
 hears only that others waited for it, because its result may be a time.
 
-**The list** of `machine-lock usage` has each rule, or the words of a command without one, with the
-jobs that are kept and passed. The times are means:
+**The list** of `machine-lock usage` has each rule, or the label and words of a command without one, with
+the jobs that are kept and passed. The times are means:
 
     jobs  ran  waited  asks for  used at most       command
        5   2m      4m  cores=6   1.9 cores, 1.1 GB  npm test  (/work/web)

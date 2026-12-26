@@ -381,7 +381,8 @@ fn the_list_has_a_line_for_each_command() {
             record["origin"]["is_whole"] = true.into()
         });
     }
-    after(&place, &["--use", "cores=2"], &[0.1; 3]);
+    let options = ["--use", "cores=2", "--label", "the nightly"];
+    after(&place, &options, &[0.1; 3]);
     let text = place.ask(&["usage"]);
     let lines: Vec<_> = text.lines().collect();
     assert_eq!(lines.len(), 5, "{text}");
@@ -406,6 +407,11 @@ fn the_list_has_a_line_for_each_command() {
     assert!(lines[ruled + 1].ends_with(&end), "{text}");
     let waits = "if nothing else works for it, such as Docker or a compiler server, start it with --use none";
     assert!(text.contains(waits), "{text}");
+    let folder = place.root.display();
+    let labelled = lines.iter().filter(|line| line.contains("  the nightly: "));
+    let labelled: Vec<_> = labelled.collect();
+    assert_eq!(labelled.len(), 1, "{text}");
+    assert!(labelled[0].ends_with(&format!("  ({folder})")), "{text}");
 
     let rows = parsed(&place.ask(&["usage", "--json"]));
     let row = rows
@@ -421,4 +427,7 @@ fn the_list_has_a_line_for_each_command() {
     );
     assert_eq!(row["need"], json!({ "use": { "cores": 6 } }));
     assert!(row["advice"].is_string());
+    assert_eq!(row["label"], Value::Null);
+    let labels = rows.as_array().unwrap().iter().map(|row| &row["label"]);
+    assert!(labels.into_iter().any(|label| label == "the nightly"));
 }
