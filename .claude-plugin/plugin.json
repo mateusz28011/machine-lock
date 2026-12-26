@@ -1,6 +1,6 @@
 {
   "name": "machine-lock",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "One queue for the heavy commands of all agents on a machine: a skill to use it, and a hook that refuses a heavy command beside it",
   "author": { "name": "mateusz28011" },
   "homepage": "https://github.com/mateusz28011/machine-lock",
