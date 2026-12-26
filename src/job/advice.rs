@@ -23,8 +23,8 @@ const HARDLY_ANY: f64 = 0.5;
 #[derive(Clone, Debug)]
 pub struct Run {
     pub asked: Need,
-    /// Whether a rule asks for that, which somebody thought about, and not the call.
-    pub by_rule: bool,
+    /// Whether the call asks for that, and not a rule, which somebody thought about.
+    pub by_call: bool,
     /// How many build jobs it was told to start.
     pub told: u64,
     pub cores: f64,
@@ -94,7 +94,7 @@ pub fn advise(runs: &[Run], capacities: &BTreeMap<String, u64>) -> Option<Advice
     }
     let same: Vec<_> = runs.iter().filter(|run| run.asked == *asked).collect();
     // It stops the work of everybody, often for a command that nobody calls in the same way again.
-    let enough = match asked.is_exclusive() && !runs[0].by_rule {
+    let enough = match asked.is_exclusive() && runs[0].by_call {
         true => 1,
         false => ENOUGH,
     };
@@ -136,7 +136,7 @@ pub fn advise(runs: &[Run], capacities: &BTreeMap<String, u64>) -> Option<Advice
         let memory = most(runs.iter().filter_map(|run| run.memory));
         // Then two of these would not fit side by side.
         if capacity(MEMORY) > 0.0 && memory > capacity(MEMORY) / 2.0 {
-            let units = room_for(memory).min(capacity(MEMORY) as u64);
+            let units = (memory.ceil() as u64).min(capacity(MEMORY) as u64);
             advice.need = with(&advice.need, MEMORY, units);
             advice.used += &format!(" and at most {memory:.1} GB of memory");
         }
@@ -228,7 +228,7 @@ mod tests {
         Run {
             told: told(&asked),
             asked,
-            by_rule: true,
+            by_call: false,
             cores,
             memory: Some(memory),
             shows_all: true,
@@ -259,8 +259,8 @@ mod tests {
             ("simulator=1", [4.0, 3.9, 5.0], 1.0, "cores=4,simulator=1", "at least 3.9 cores", AsksForLess),
             ("exclusive", [1.1, 1.0, 1.0], 1.0, "cores=2", "at most 1.1 cores", Alone),
             ("exclusive,port=1", [1.1, 1.0, 1.0], 1.0, "cores=2,port=1", "at most 1.1 cores", Alone),
-            ("exclusive", [1.0; 3], 30.0, "cores=1,memory=30",
-             "at most 1.0 cores and at most 30.0 GB of memory", Alone),
+            ("exclusive", [1.0; 3], 24.04, "cores=1,memory=25",
+             "at most 1.0 cores and at most 24.0 GB of memory", Alone),
             ("cores=2", [0.1, 0.0, 0.1], 0.1, "none", "at most 0.1 cores", HardlyWorks),
             ("slots=1,port=1", [0.1, 0.0, 0.1], 0.1, "port=1", "at most 0.1 cores", HardlyWorks),
             // It may hold them all the same.
@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn one_job_that_ran_alone_by_hand_is_enough() {
         let by_hand = |cores| Run {
-            by_rule: false,
+            by_call: true,
             ..run("exclusive", cores, 1.0)
         };
         let advice = advise(&[by_hand(4.6)], &capacities()).expect("advice");
@@ -391,7 +391,7 @@ mod tests {
                     let told = told(&asked);
                     let next = Run {
                         asked: asked.clone(),
-                        by_rule: false,
+                        by_call: true,
                         told,
                         cores: cores(told as f64, n),
                         memory: None,

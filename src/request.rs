@@ -87,6 +87,7 @@ impl Request {
             scope: scope.to_string_lossy().into_owned(),
             rule: rule.map(|(words, file)| (words, file.to_string_lossy().into_owned())),
             is_whole,
+            by_call: options.need.is_some(),
         };
         let is_rule = options.need.is_none() && of_all;
         let is_of_project = is_rule && found.as_ref().is_some_and(|found| found.is_of_project);

@@ -36,6 +36,9 @@ pub struct Origin {
     /// as `npm test -- one.test.ts` does.
     #[serde(default)]
     pub is_whole: bool,
+    /// Whether the call itself says what the command needs, and no rule.
+    #[serde(default)]
+    pub by_call: bool,
 }
 
 /// When commands inside of another one waited in the queue, without overlaps: two that wait at once do

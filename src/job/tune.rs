@@ -83,7 +83,7 @@ impl Kept {
         });
         Some(Run {
             asked: request.need.clone(),
-            by_rule: record.origin.as_ref()?.rule.is_some(),
+            by_call: record.origin.as_ref()?.by_call,
             told: record.build_jobs?,
             cores,
             memory: usage.memory_peak.map(|bytes| bytes as f64 / GB),
@@ -91,22 +91,29 @@ impl Kept {
         })
     }
 
-    /// How many jobs waited for so long while this one ran.
+    /// How many jobs waited for so long because this one had the machine.
     fn waited_for(&self, record: &Record, at_least: Duration) -> usize {
         let (Some(start), Some(end)) = (record.request.granted_at, record.ended_at) else {
             return 0;
         };
         let waited = |other: &&Record| {
-            let until = other.request.granted_at.or(other.ended_at).unwrap_or(end);
-            let waited = until
+            let until = match other.request.granted_at.or(other.ended_at) {
+                Some(until) => until,
+                None if other.state() == State::Waiting => end,
+                // Nobody knows when it was gone.
+                None => return false,
+            };
+            let beside = until
                 .min(end)
                 .saturating_sub(other.request.queued_at.max(start));
-            Duration::from_millis(waited) >= at_least
+            // The clock may have been set meanwhile.
+            let waited = beside.min(other.waited_ms.unwrap_or(u64::MAX));
+            waited > 0 && Duration::from_millis(waited) >= at_least
         };
-        let others = self
-            .records
-            .iter()
-            .filter(|other| other.id() != record.id());
+        // Who loads nothing can run beside it, and waits for something else.
+        let is_in_its_way =
+            |other: &&Record| other.id() != record.id() && other.request.need.is_load();
+        let others = self.records.iter().filter(is_in_its_way);
         others.filter(waited).count()
     }
 }
@@ -231,22 +238,24 @@ pub fn rows(pool: &Pool, jobs: &Jobs) -> Vec<Row> {
         let last = records[0];
         let runs = records
             .iter()
-            .filter_map(|record| kept.run(record, at_least));
-        let runs: Vec<_> = runs.collect();
+            .filter_map(|record| Some((*record, kept.run(record, at_least)?)));
+        let (measured, runs): (Vec<&Record>, Vec<_>) = runs.unzip();
         // If it asks for something else by now, nobody knows yet how that goes.
         let is_as_now = runs
             .first()
             .is_some_and(|run| run.asked == last.request.need);
         let advice = is_as_now.then(|| advise(&runs, &pool.settings.policy.capacities));
-        let waited = kept.waited_for(last, at_least);
+        let waited = measured
+            .first()
+            .map_or(0, |record| kept.waited_for(record, at_least));
         // One job alone is only worth a word if it was in somebody's way.
         let advice = advice.flatten().filter(|advice| {
             advice.kind != Kind::Alone || waited > 0 || advice.earlier + 1 >= ENOUGH
         });
-        let measured = records
+        let own = records
             .iter()
             .filter(|record| !kept.outer.contains(&record.id()));
-        let usages: Vec<_> = measured.filter_map(|record| record.usage).collect();
+        let usages: Vec<_> = own.filter_map(|record| record.usage).collect();
         let cores = usages.iter().filter_map(|usage| usage.cores_peak);
         let label = last.request.label.clone();
         let label = label.filter(|label| {
