@@ -296,6 +296,7 @@ fn a_job_that_had_the_machine_alone_hears_of_it_only_if_others_waited() {
     change(&place, 4, |record| {
         record["request"]["queued_at"] = (start + 1000).into();
         record["request"]["granted_at"] = (start + 60_000).into();
+        record["waited_ms"] = 59_000.into();
     });
     let expected = "It had the machine alone and used at most 1.1 cores, like the 2 before, while 1 job \
                     waited: if no result is a time, start it with --use cores=2, and if a few are, \
@@ -307,39 +308,78 @@ fn a_job_that_had_the_machine_alone_hears_of_it_only_if_others_waited() {
 #[test]
 fn one_job_is_enough_if_the_call_itself_asked_for_the_whole_machine() {
     let place = twelve_cores();
-    let set_times = |id, queued: u64, granted: u64| {
+    let mut job = Watcher::new(place.run(&["--exclusive"], "go", "job"));
+    job.finish();
+    let mut other = Watcher::new(place.run(&[], "go", "other"));
+    other.finish();
+    as_if_for_a_minute(&place, 1, 4.6);
+    // In seconds after the exclusive one started, which ran for a minute.
+    let set = |id, queued: i64, granted: i64| {
+        let at = |seconds: i64| 1_000_000_000 + seconds * 1000;
         change(&place, id, |record| {
-            record["request"]["queued_at"] = (1_000_000 + queued).into();
-            record["request"]["granted_at"] = (1_000_000 + granted).into();
-            record["ended_at"] = (1_000_000 + granted + 60_000).into();
+            record["request"]["queued_at"] = at(queued).into();
+            record["request"]["granted_at"] = at(granted).into();
+            record["ended_at"] = at(granted + 60).into();
+            record["waited_ms"] = ((granted - queued) * 1000).into();
         });
     };
-    let run_alone = |waited: u64| {
-        let mut job = Watcher::new(place.run(&["--exclusive"], "go", "job"));
-        job.finish();
-        let mut other = Watcher::new(place.run(&[], "go", "other"));
-        other.finish();
-        as_if_for_a_minute(&place, job.id(), 4.6);
-        set_times(job.id(), 0, 0);
-        set_times(other.id(), 60_000 - waited, 60_000);
-        job.id()
-    };
-    let id = run_alone(45_000);
+    set(1, 0, 0);
+    set(2, 15, 60);
     let expected = "It had the machine alone and used at most 4.6 cores, while 1 job waited: if no result \
                     is a time, start it with --use cores=5, and if a few are, start those alone and the \
                     rest like that";
-    assert_eq!(advice(&place, id).as_deref(), Some(expected));
+    assert_eq!(advice(&place, 1).as_deref(), Some(expected));
     assert!(place.ask(&["usage"]).contains(expected));
-    // One that came at its end lost nothing.
-    set_times(id + 1, 55_000, 60_000);
-    assert_eq!(advice(&place, id), None);
-    assert!(!place.ask(&["usage"]).contains("machine alone"));
-    // Whoever wrote the rule thought about it.
-    set_times(id + 1, 15_000, 60_000);
-    change(&place, id, |record| {
-        record["origin"]["rule"] = json!(["cargo bench", "rules.toml"])
-    });
-    assert_eq!(advice(&place, id), None);
+
+    type Edit = fn(&mut Value);
+    let cases: [(&str, u64, Edit); 4] = [
+        ("whoever wrote a rule thought about it", 1, |record| {
+            record["origin"]["by_call"] = false.into()
+        }),
+        ("the clock was set", 2, |record| {
+            record["waited_ms"] = 5000.into()
+        }),
+        ("it waited for something else", 2, |record| {
+            record["request"]["need"] = json!({ "use": { "simulator": 1 } })
+        }),
+        ("it was gone before it had a place", 2, |record| {
+            record["request"]["granted_at"] = Value::Null;
+            record["ended_at"] = Value::Null;
+            record["result"] = Value::Null;
+        }),
+    ];
+    for (why, id, edit) in cases {
+        let whole = place.job_record(id);
+        change(&place, id, edit);
+        assert_eq!(advice(&place, 1), None, "{why}");
+        assert!(!place.ask(&["usage"]).contains("machine alone"), "{why}");
+        change(&place, id, |record| *record = whole);
+    }
+    // It waited for longer than that, but not for this one.
+    for (queued, granted) in [(-100, 20), (40, 60), (55, 500), (-90, -10), (70, 200)] {
+        set(2, queued, granted);
+        assert_eq!(advice(&place, 1), None, "{queued} to {granted}");
+    }
+    place.set("answer.advise_after", "0s");
+    assert_eq!(advice(&place, 1), None);
+    set(2, 59, 60);
+    assert!(advice(&place, 1).is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rule_counts_as_one_in_a_command_of_several_parts_too() {
+    let place = twelve_cores();
+    let program = rule(&place, "--exclusive");
+    let mut both = place.tool();
+    both.args(["run", "sh", "-c", &format!("{program} && true")]);
+    for command in [both, place.run(&[], "go", "job")] {
+        let mut job = Watcher::new(command);
+        job.finish();
+        let record = place.job_record(job.id());
+        assert_eq!(record["request"]["need"], "exclusive");
+        assert_eq!(record["origin"]["by_call"], false, "{record}");
+    }
 }
 
 #[test]
