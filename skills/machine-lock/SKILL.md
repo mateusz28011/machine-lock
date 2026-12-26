@@ -39,10 +39,14 @@ Everything light you run directly. So does a server that stays up, which would k
   the job. All the rest is kept, so search it with `machine-lock log ID | grep …` instead of running the
   command again. If a file or another program needs the whole output, leave out `run`:
   `machine-lock pg_dump app > app.sql`.
-- **Build jobs.** Builds find their number of jobs in the environment, as a share of the machine. Leave
-  out `-j`. A tool that needs it as an argument gets it with
-  `machine-lock run sh -c 'make -j"$MACHINE_LOCK_JOBS"'`.
+- **Build jobs.** Write no number of your own. Cargo, `cmake --build` and `pytest -n auto` find theirs in the
+  environment, as a share of the machine. Others, such as make, Ninja, Jest, Vitest, Playwright and Gradle, need
+  it as an argument: `machine-lock run sh -c 'make -j"$MACHINE_LOCK_JOBS"'`.
 - **Several steps** that belong together are one job: `machine-lock run sh -c 'make && make test'`.
+- **Two builds in one build folder**, such as Cargo's `target` or `.next`, wait for each other or break each
+  other: start the second when the first has ended.
+- **A server that a test needs** starts and ends inside the job of the test. As a job of its own it
+  keeps its place, and an `--exclusive` test waits for it forever.
 - **A script that calls `machine-lock` for its own parts** asks for nothing itself:
   `machine-lock run --use none scripts/verify`.
 - **A result that is a time**, such as a benchmark, needs the machine alone, however short it is:

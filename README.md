@@ -53,8 +53,9 @@ Without skills, put this into `AGENTS.md`, or whatever file your agents read:
 ```markdown
 Run builds, tests and other heavy commands with `machine-lock run <command>`, in the background if you
 can: it answers when the job has ended. If the call is cut off or ends with status 75, call
-`machine-lock wait <number>`; `machine-lock status --recent` has the number. Leave job counts such as
-`-j` out. For a command that asks questions, leave out `run`.
+`machine-lock wait <number>`; `machine-lock status --recent` has the number. Write no job counts of your
+own: Cargo, CMake and `pytest -n auto` find theirs, and others get it with
+`machine-lock run sh -c 'make -j"$MACHINE_LOCK_JOBS"'`. For a command that asks questions, leave out `run`.
 ```
 
 ## What a job answers

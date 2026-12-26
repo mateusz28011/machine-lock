@@ -20,7 +20,8 @@ The numbers are those of the job's own processes. Judge these cases yourself:
 - **It hardly used a core** and nothing works for it: it waits for a service, so take away its cores and
   leave the rest, such as `gpu=1`. With nothing left that is `--use none`.
 - **It keeps more cores busy than it asks for:** first give the tool its number, as in
-  `sh -c 'npx vitest run --maxWorkers="$MACHINE_LOCK_JOBS"'`. Raise `cores` only if that is not possible.
+  `sh -c 'npx vitest run --maxWorkers="$MACHINE_LOCK_JOBS"'`. The same goes for Playwright (`--workers`), Gradle
+  (`--max-workers`), make and Ninja (`-j`), `go test` (`-p`) and `xcodebuild` (`-jobs`). Raise `cores` only if that is not possible.
 - **The jobs in the list were small**, such as builds with little to compile: a build gets as many jobs as
   it asks for, so ask for what the big one can use. One that waited for the lock of another build, as in
   Cargo's `Blocking waiting for file lock`, looks small too.
@@ -46,17 +47,24 @@ The words are the first ones of the command, as agents type it. Variables, `env`
 of twelve with two slots, so jobs with `cores=1` fit in where another slot does not. Write what the
 command can use, not what this machine has: on a smaller one it takes all there is.
 
+Options between the words make other words. `pnpm test`, `pnpm -r test` and `pnpm --filter web test` need a line
+each, and so does `pytest -x tests/timing` beside `pytest tests/timing`. `machine-lock explain run <command>`
+says whether a rule counts.
+
 | What you see | What to write |
 |---|---|
 | Jobs wait for a slot, and each uses little of the machine | `--use cores=N` with the number under `used at most`, rounded up |
 | Side by side everything crawls, or the memory runs out | `--use cores=N,memory=N` for the big ones |
 | A result is a time, or a test fails only beside others | `--exclusive` for that command alone |
 | Two commands fight over a port, a device, a licence or a folder that both install into | `machine-lock set resources.simulator 1`, then `--use slots=1,simulator=1` for both |
+| Two builds use one build folder, such as `target` or `.next` | `machine-lock set resources.web-build 1`, then `--use slots=1,web-build=1` for both |
 | Containers fill the memory of the machine that Docker runs in | `machine-lock set resources.docker 8` for the GB that it has, then `--use cores=2,docker=3` |
 
 A command that must never run beside the queue needs a rule in any case, if only `--use slots=1`: the hook
 of the machine-lock plugin refuses what has a rule and is started without `machine-lock`, and lets everything
-else pass. A script that queues for its own parts gets `--use none`, and passes too.
+else pass. A script that queues for its own parts gets `--use none`, and passes too. Without that its parts share
+the one place of the script, and nothing adds them up, so let a script that runs heavy parts side by side start
+each of them with `machine-lock run`.
 
 While an exclusive job runs, all other heavy work stands still. Split the few tests that need it from the rest
 of the suite, and give a suite that takes one core `--use cores=1`, not `--exclusive`. Who holds only a named
@@ -65,7 +73,8 @@ thing works hard, add its `cores`.
 
 Give a server its place only for as long as it is needed, and in the foreground of its job:
 `machine-lock run --answer-in 0s --use docker=3,cores=1 docker compose up`, without `-d`, so that `cancel`
-ends it.
+ends it. A server that an exclusive test needs starts inside the job of that test, as in
+`machine-lock run --exclusive scripts/test-with-server`, or the test waits forever for the place of the server.
 
 ## 3. Then the machine
 

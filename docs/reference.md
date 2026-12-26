@@ -321,7 +321,22 @@ however little memory there is.
 The same number is in the variables that `jobs.variables` lists. One that you have set yourself stays
 as it is, and if you have set `MACHINE_LOCK_JOBS`, the others get your number. Vitest 4 reads
 `VITEST_MAX_WORKERS`, but puts it above `maxWorkers` in the project's own configuration; add it to the list if
-that is what you want. For other tools: `machine-lock run sh -c 'make -j"$MACHINE_LOCK_JOBS"'`.
+that is what you want.
+
+Cargo, `cmake --build` and pytest-xdist (`-n auto`) read such a variable. Most other tools take the number only
+as an argument, and without it many of them count the cores of the whole machine:
+
+| Tool | Argument |
+|---|---|
+| Jest, Vitest | `--maxWorkers=N` |
+| Playwright | `--workers=N` |
+| Gradle | `--max-workers=N` |
+| make, Ninja | `-jN` |
+| go test | `-p N` for the packages |
+| xcodebuild | `-jobs N` |
+
+Give it to them in a shell, because the variable is there only inside the job:
+`machine-lock run sh -c 'make -j"$MACHINE_LOCK_JOBS"'`. The rule for `make` counts there too.
 
 ## Rules for commands
 
@@ -342,6 +357,10 @@ says the same for all projects:
   `vitest` counts for `npx vitest` and for `node_modules/.bin/vitest`, and one for `pytest` for `uv run pytest`,
   `python -m pytest` and the `pytest` of a virtual environment, as in `.venv/bin/pytest`. Behind `npx` or
   `uv run` with an option that `machine-lock` does not know, no rule is found; write one with those words.
+- The options of a package manager or a test runner are words like all others. In a repository with several
+  packages, `pnpm test`, `pnpm -r test` and `pnpm --filter web test` need a line each. A rule for
+  `pytest tests/timing` does not count for `pytest -x tests/timing`, so add a line for that too, or keep the
+  options behind the path.
 - A script is the same file however you write it: with or without `./`, from another folder, with its whole
   path, or behind `bash` or `python3` (`rules.interpreters`). In a rule its path starts at the folder of the
   file with the rule, and `./build.sh` typed in another folder is another script. A rule in the settings
@@ -505,6 +524,11 @@ seconds and name the process, for you to continue or to end. Ctrl-Z cannot cause
 - The command line is written to the pool, so keep passwords out of arguments.
 - The longer a command has waited, the less often it looks whether it may start: four times a second at
   first, once a second after a minute. It can start that much later than it could.
+- What a job starts inside its place shares that place, and nothing adds it up: a script with one slot that runs
+  three suites side by side loads the machine three times. Give the script `--use none`, and start each suite in
+  it with `machine-lock run`.
+- It does not know which commands write to the same build folder. See
+  [Tune the queue](../skills/machine-lock/TUNING.md).
 - Nothing limits the log of a job while it runs, so mind servers that print without end.
 - `gpu=1` says that a GPU is free, not which one.
 - Do not delete the pool's directory, or files in it, while commands use it. That ends all that is
