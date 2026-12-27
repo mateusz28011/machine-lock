@@ -3,7 +3,7 @@
 //!     let pool = Pool::open()?;
 //!     let request = pool.resolve(&options, &words, &folder)?;
 //!     let place = pool.enqueue(&request)?;                  // place.id() is the command's number
-//!     match place.wait(request.timeout, &mut || true)? {
+//!     match place.wait(request.timeout.value, &mut || true)? {
 //!         Outcome::Granted(held) => ...                     // held.files(), held.tell(), held.release()
 //!
 //! A waiting command only looks at its own record. When nobody has made a pass for a second, one of
@@ -149,7 +149,7 @@ impl Pool {
     pub fn outer<'a>(&self, request: &'a Request) -> Result<Option<&'a Record>, String> {
         let mut around = request.around.iter().rev();
         let outer = around.find(|record| record.without_place.is_none());
-        if let Some(outer) = outer.filter(|_| request.own_need) {
+        if let Some(outer) = outer.filter(|_| request.need.is_explicit()) {
             self.check_inside(&outer.need, request)?;
         }
         let Some(outer) = outer else {
@@ -160,16 +160,16 @@ impl Pool {
             return Ok(Some(outer));
         }
         // The cores that go with its slots are not in what it asked for.
-        let share = has
-            .amount(CORES)
-            .filter(|_| request.need.amount(CORES).is_some() && outer.need.amount(CORES).is_none());
+        let share = has.amount(CORES).filter(|_| {
+            request.need.value.amount(CORES).is_some() && outer.need.amount(CORES).is_none()
+        });
         let share = share.map(|cores| format!(", and with that {CORES}={cores}"));
         Err(format!(
             "this command asks for {} ({}), but it runs inside command {}, which has only {}{}; \
              ask for enough there, or start that one with --use none if its parts are to queue \
              for themselves",
-            request.need,
-            request.sources[0],
+            request.need.value,
+            request.need.source(),
             outer.id,
             outer.need,
             share.unwrap_or_default()
@@ -185,7 +185,7 @@ impl Pool {
 
     /// Nobody has more of a resource than there is, also who has all of it.
     fn check_inside(&self, outer: &Need, request: &Request) -> Result<(), String> {
-        let mut need = request.need.clone();
+        let mut need = request.need.value.clone();
         if let (Need::Use(outer), Need::Use(amounts)) = (outer, &mut need) {
             // Who got a number of something keeps it, even if there is less by now.
             amounts.retain(|name, asked| match (outer.get(name), asked) {
@@ -207,7 +207,7 @@ impl Pool {
     /// The same for one that asks for nothing. What it starts asks for itself.
     pub fn enter_for_nothing(&self, request: &Request) -> Result<Held, String> {
         let mutex = self.ledger.lock_or_create()?;
-        self.write_down(&mutex, request, &request.need.to_string(), None)
+        self.write_down(&mutex, request, &request.need.value.to_string(), None)
     }
 
     /// The same for one that runs in the place of `outer`. Nothing if that has ended meanwhile.
@@ -234,7 +234,7 @@ impl Pool {
         inside: Option<Outer>,
     ) -> Result<Held, String> {
         // What asks for nothing has no share, and what it starts gets its own.
-        let has_a_share = !request.need.is_nothing() || inside.is_some();
+        let has_a_share = !request.need.value.is_nothing() || inside.is_some();
         let running = |id| Record {
             state: State::Running,
             granted_at: Some(now()),
@@ -250,7 +250,7 @@ impl Pool {
                 around: request.numbers_around(),
                 lease: Some(lease),
             },
-            jobs: has_a_share.then(|| self.settings.jobs(&request.need)),
+            jobs: has_a_share.then(|| self.settings.jobs(&request.need.value)),
             variables: Vec::new(),
             without_place: Some(reason.to_owned()),
             inside,
@@ -285,14 +285,14 @@ impl Pool {
 
     /// Puts a command into the queue. It may have its place already when this returns.
     pub fn enqueue(&self, request: &Request) -> Result<Place, String> {
-        self.check(&request.need, request)?;
+        self.check(&request.need.value, request)?;
         let mutex = self.ledger.lock_or_create()?;
         self.submit(&mutex, request)
     }
 
     /// Takes a place if there is one now, and leaves nothing behind if there is none.
     pub fn try_now(&self, request: &Request) -> Result<Result<Held, Waiting>, String> {
-        self.check(&request.need, request)?;
+        self.check(&request.need.value, request)?;
         let mutex = self.ledger.lock_or_create()?;
         let mut place = self.submit(&mutex, request)?;
         match place.waiting.take() {
@@ -328,7 +328,7 @@ impl Pool {
         let waiting = decision.inspect_err(|_| entry.leave(mutex))?;
         Ok(Place {
             entry,
-            need: request.need.clone(),
+            need: request.need.value.clone(),
             waiting,
             seen: None,
             next_pass: Instant::now(),
@@ -359,7 +359,7 @@ impl Pool {
 
     /// What a command would wait for if it came now. Nothing if it would start.
     pub fn would_wait(&self, request: &Request) -> Result<Option<Waiting>, String> {
-        self.check(&request.need, request)?;
+        self.check(&request.need.value, request)?;
         let snapshot = self.snapshot()?;
         if let Some(problem) = snapshot.problem {
             return Ok(Some(blocked_by_problem(problem)));

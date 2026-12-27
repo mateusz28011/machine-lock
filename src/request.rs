@@ -15,22 +15,32 @@ use crate::settings::Settings;
 /// A pass reads the records of everybody, so a very long command line is cut in them.
 const LONGEST_COMMAND: usize = 1000;
 const LONGEST_LABEL: usize = 200;
-/// The source of what nobody asked for.
-const DEFAULT: &str = "the default";
+
+/// A missing source means the default, even when an explicit value would be identical.
+pub struct Sourced<T> {
+    pub value: T,
+    source: Option<String>,
+}
+
+impl<T> Sourced<T> {
+    pub fn source(&self) -> &str {
+        self.source.as_deref().unwrap_or("the default")
+    }
+
+    pub fn is_explicit(&self) -> bool {
+        self.source.is_some()
+    }
+}
 
 /// A command, with everything decided that it asks for.
 pub struct Request {
-    pub need: Need,
-    pub priority: i64,
-    pub timeout: Option<Duration>,
+    pub need: Sourced<Need>,
+    pub priority: Sourced<i64>,
+    pub timeout: Sourced<Option<Duration>>,
     /// How long it may run if it is a job.
-    pub run_limit: Option<Duration>,
+    pub run_limit: Sourced<Option<Duration>>,
     pub only_now: bool,
     label: Option<String>,
-    /// Where the need, the priority, the timeout and the limit come from.
-    pub sources: [String; 4],
-    /// Whether anybody asked for this need, or it is only the default.
-    pub own_need: bool,
     /// Whether the rule of a project asks for it, which can name things that nobody has set up here.
     pub is_of_project: bool,
     /// What the rule asks for that is not on this machine, and what becomes of that.
@@ -64,17 +74,24 @@ impl Request {
             let words = words_for_a_rule(words, settings, folder, &project.root)?;
             Some((words, project.root.join(project::FILE)))
         };
-        let of_all = found.as_ref().is_some_and(|found| found.need().is_some());
-        let rule = match (&options.need, of_all) {
-            (Some(_), _) => None,
-            (None, true) => found.as_ref().and_then(|found| found.rule.clone()),
-            (None, false) => new_rule(),
+        let places = || {
+            let rules = found.iter().flat_map(|found| &found.says);
+            std::iter::once(("the command line", options))
+                .chain(rules.map(|(name, options)| (name.as_str(), options)))
+        };
+        let mut need = resolve(
+            places(),
+            |options| options.need.clone(),
+            || settings.need.clone(),
+        );
+        let is_rule = options.need.is_none() && need.is_explicit();
+        let rule = match (options.need.is_some(), is_rule) {
+            (true, _) => None,
+            (false, true) => found.as_ref().and_then(|found| found.rule.clone()),
+            (false, false) => new_rule(),
         };
         // A new rule is for exactly this call, and so is what the command line says.
-        let is_whole = found
-            .as_ref()
-            .filter(|_| options.need.is_none() && of_all)
-            .is_none_or(|found| found.is_whole);
+        let is_whole = !is_rule || found.as_ref().is_none_or(|found| found.is_whole);
         let is_of_pool = rule.as_ref().is_some_and(|(_, file)| file == settings_file);
         let scope = match is_of_pool {
             true => settings_file.to_owned(),
@@ -89,37 +106,25 @@ impl Request {
             is_whole,
             by_call: options.need.is_some(),
         };
-        let is_rule = options.need.is_none() && of_all;
         let is_of_project = is_rule && found.as_ref().is_some_and(|found| found.is_of_project);
-        let mut places = vec![("the command line".to_owned(), options.clone())];
-        places.extend(found.into_iter().flat_map(|found| found.says));
-
-        let default = || DEFAULT.to_owned();
-        let need = first(&places, |options| options.need.clone());
-        let own_need = need.is_some();
-        let (need, need_from) = need.unwrap_or_else(|| (settings.need.clone(), default()));
-        let (need, note) = match is_rule {
-            true => schedule::fit(&need, is_of_project, &settings.policy),
-            false => (need, None),
+        let note = if is_rule {
+            let (fitted, note) = schedule::fit(&need.value, is_of_project, &settings.policy);
+            need.value = fitted;
+            note.map(|note| format!("{} asks for {note}", need.source()))
+        } else {
+            None
         };
-        let note = note.map(|note| format!("{need_from} asks for {note}"));
-        let priority = first(&places, |options| options.priority);
-        let (priority, priority_from) = priority.unwrap_or_else(|| (0, default()));
-        let timeout = first(&places, |options| options.timeout);
-        let (timeout, timeout_from) = timeout.unwrap_or_else(|| (settings.timeout, default()));
-        let run_limit = first(&places, |options| options.run_limit);
-        let (run_limit, run_limit_from) =
-            run_limit.unwrap_or_else(|| (settings.run_limit, default()));
-        let label = first(&places, |options| options.label.clone());
+        let priority = resolve(places(), |options| options.priority, || 0);
+        let timeout = resolve(places(), |options| options.timeout, || settings.timeout);
+        let run_limit = resolve(places(), |options| options.run_limit, || settings.run_limit);
+        let label = places().find_map(|(_, options)| options.label.as_ref());
         Ok(Request {
             need,
             priority,
             timeout,
             run_limit,
-            only_now: places.iter().any(|(_, options)| options.only_now),
-            label: label.map(|(label, _)| label.chars().take(LONGEST_LABEL).collect()),
-            sources: [need_from, priority_from, timeout_from, run_limit_from],
-            own_need,
+            only_now: places().any(|(_, options)| options.only_now),
+            label: label.map(|label| label.chars().take(LONGEST_LABEL).collect()),
             is_of_project,
             note,
             origin,
@@ -141,8 +146,8 @@ impl Request {
         Record {
             id,
             state: State::Waiting,
-            need: self.need.clone(),
-            priority: self.priority,
+            need: self.need.value.clone(),
+            priority: self.priority.value,
             passed: 0,
             project: self.project.clone(),
             folder: self.folder.clone(),
@@ -164,28 +169,38 @@ impl Request {
 
     /// The time that the command may run as a job, and who says so.
     pub fn limit_of_the_run(&self) -> Option<(Duration, &'static str)> {
-        let source = match self.sources[3] == DEFAULT {
-            true => "defaults.run_limit",
-            false => RUN_LIMIT,
+        let source = if self.run_limit.is_explicit() {
+            RUN_LIMIT
+        } else {
+            "defaults.run_limit"
         };
-        self.run_limit.map(|limit| (limit, source))
+        self.run_limit.value.map(|limit| (limit, source))
     }
 
     /// Whether the command can run with what `outer` has.
     pub fn fits_in(&self, outer: &Need) -> bool {
-        !self.own_need || outer.covers(&self.need)
+        !self.need.is_explicit() || outer.covers(&self.need.value)
     }
 }
 
 /// What the first place says that says anything, and that place.
-fn first<T>(
-    places: &[(String, Options)],
+fn resolve<'a, T>(
+    places: impl Iterator<Item = (&'a str, &'a Options)>,
     what: impl Fn(&Options) -> Option<T>,
-) -> Option<(T, String)> {
-    let mut found = places
-        .iter()
-        .filter_map(|(place, options)| Some((what(options)?, place.clone())));
-    found.next()
+    default: impl FnOnce() -> T,
+) -> Sourced<T> {
+    for (place, options) in places {
+        if let Some(value) = what(options) {
+            return Sourced {
+                value,
+                source: Some(place.to_owned()),
+            };
+        }
+    }
+    Sourced {
+        value: default(),
+        source: None,
+    }
 }
 
 fn shorten(words: &[String]) -> Vec<String> {

@@ -244,8 +244,8 @@ fn open_for_control() -> Result<Pool, String> {
 /// if it asks for nothing: then the number is for what it starts.
 fn jobs(options: &Options, words: &[OsString]) -> Option<u64> {
     match resolve(options, words) {
-        Ok((_, request)) if request.need.is_nothing() => None,
-        Ok((pool, request)) => Some(pool.settings.jobs(&request.need)),
+        Ok((_, request)) if request.need.value.is_nothing() => None,
+        Ok((pool, request)) => Some(pool.settings.jobs(&request.need.value)),
         Err(_) => {
             let settings = ledger::built_in_settings();
             Some(settings.jobs(&settings.need))
@@ -300,7 +300,7 @@ fn run(options: &Options, words: &[OsString]) -> Result<End, String> {
     request.owner = owner::find(&pool.settings.wrappers).ok().flatten();
 
     let supervisor = Supervisor::new(requester)?;
-    if request.need.is_nothing() {
+    if request.need.value.is_nothing() {
         let held = pool.enter_for_nothing(&request)?;
         return Ok(start(&pool, supervisor, command, held));
     }
@@ -343,7 +343,7 @@ fn wait_and_run(
         say(&format!("{id} waiting · {why}"));
     }
     let mut go_on = || system::pending_signal().is_none() && !supervisor.requester_is_gone();
-    let outcome = place.wait(request.timeout, &mut go_on)?;
+    let outcome = place.wait(request.timeout.value, &mut go_on)?;
     let waited = duration::show(arrived.elapsed());
     Ok(match outcome {
         Outcome::Granted(held) => {
@@ -389,7 +389,7 @@ fn explain(args: &[OsString]) -> Result<End, String> {
         "it would start at once, without a place (MACHINE_LOCK=off)".to_owned()
     } else if let Some(outer) = outer {
         format!("it would run at once, inside command {outer}")
-    } else if request.need.is_nothing() {
+    } else if request.need.value.is_nothing() {
         "it would start at once, without a place".to_owned()
     } else if let Some(waiting) = pool.would_wait(&request)? {
         let what = match request.only_now {

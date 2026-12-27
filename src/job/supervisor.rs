@@ -173,7 +173,7 @@ fn submit(args: &[OsString]) -> Result<(Job, Turn), Word> {
         Turn::Now(pool.enter_without_a_queue(&request)?)
     } else if let Some(held) = inside {
         Turn::Now(held)
-    } else if request.need.is_nothing() {
+    } else if request.need.value.is_nothing() {
         Turn::Now(pool.enter_for_nothing(&request)?)
     } else if request.only_now {
         match pool.try_now(&request)? {
@@ -211,7 +211,7 @@ fn submit(args: &[OsString]) -> Result<(Job, Turn), Word> {
         own,
         words,
         pool,
-        timeout: request.timeout,
+        timeout: request.timeout.value,
         run_limit,
         owner,
         around,

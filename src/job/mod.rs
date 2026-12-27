@@ -231,8 +231,8 @@ pub fn explain(options: &Options, pool: &Pool, request: &Request) -> Result<Stri
         (Some(outer), Ok(owner)) => format!("command {outer}, around it, or {owner}"),
         (Some(outer), Err(_)) => format!("command {outer}, around it"),
     };
-    let run_limit = show_limit(request.run_limit);
-    let limit_from = &request.sources[3];
+    let run_limit = show_limit(request.run_limit.value);
+    let limit_from = request.run_limit.source();
     Ok(format!(
         "run limit   {run_limit}  ({limit_from})\n\
          answers     {answers}  ({source})\n\

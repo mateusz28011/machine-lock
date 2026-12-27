@@ -317,10 +317,12 @@ pub fn settings_json(pool: &Pool) -> Value {
 /// What a command would get, and why. `now` says what would happen to it.
 /// `is_inside` if the command would run in the place of another one.
 pub fn explain(pool: &Pool, request: &Request, is_inside: bool, now: &str) -> String {
-    let [need, priority, timeout, _] = &request.sources;
-    let jobs = match request.need.is_nothing() && !is_inside {
+    let need = request.need.source();
+    let priority = request.priority.source();
+    let timeout = request.timeout.source();
+    let jobs = match request.need.value.is_nothing() && !is_inside {
         true => "not set, so that what it starts gets its own".to_owned(),
-        false => pool.settings.jobs(&request.need).to_string(),
+        false => pool.settings.jobs(&request.need.value).to_string(),
     };
     let note = request.note.as_ref();
     let note = note.map(|note| format!("\nnote        {note}"));
@@ -330,9 +332,9 @@ pub fn explain(pool: &Pool, request: &Request, is_inside: bool, now: &str) -> St
          timeout     {}  ({timeout})\n\
          build jobs  {jobs}\n\
          now         {now}{}",
-        request.need,
-        request.priority,
-        show_limit(request.timeout),
+        request.need.value,
+        request.priority.value,
+        show_limit(request.timeout.value),
         note.unwrap_or_default()
     )
 }

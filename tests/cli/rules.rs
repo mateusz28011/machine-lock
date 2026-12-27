@@ -77,6 +77,32 @@ fn the_nearest_place_that_says_something_wins() {
 }
 
 #[test]
+fn an_explicit_none_keeps_its_source_even_when_the_default_is_also_none() {
+    let place = Place::with("defaults.run_limit none\ncommands.make --priority 3");
+    let show = |args: &[&str]| explain_in(&place, &place.root, args);
+    let default = show(&["run", "make"]);
+    assert!(
+        default.contains("run limit   none  (the default)"),
+        "{default}"
+    );
+    write_rules(&place.root, "make = '--run-limit none'");
+    let project = show(&["run", "make"]);
+    assert!(
+        project.contains("run limit   none  (\"make\" in "),
+        "{project}"
+    );
+    assert!(
+        project.contains("priority    3  (\"make\" in "),
+        "{project}"
+    );
+    let explicit = show(&["run", "--run-limit", "none", "make"]);
+    assert!(
+        explicit.contains("run limit   none  (the command line)"),
+        "{explicit}"
+    );
+}
+
+#[test]
 fn a_command_has_the_same_rule_however_it_is_started() {
     let place = Place::with("resources.cores 8");
     let repository = place.root.join("repository");
