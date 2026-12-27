@@ -42,8 +42,8 @@ a null `id`. Read `reason` and correct the call.
   the job. All the rest is kept, so search it with `machine-lock log ID | grep …` instead of running the
   command again. If a file or another program needs the whole output, leave out `run`:
   `machine-lock pg_dump app > app.sql`. In a pipeline put it in front of the first command with a rule
-  that needs a place. Skip rules with `--use none`. Two commands that each ask for a place can wait
-  for each other forever.
+  that needs a place. If another stage has `--use none`, queue the whole pipeline in a foreground
+  shell instead. Its parts can then share one place and avoid waiting for each other forever.
 - **Build jobs.** Write no number of your own. Cargo, `cmake --build` and `pytest -n auto` find theirs in the
   environment, as a share of the machine. Others, such as make, Ninja, Jest, Vitest, Playwright and Gradle, need
   it as an argument: `machine-lock run sh -c 'make -j"$MACHINE_LOCK_JOBS"'`.

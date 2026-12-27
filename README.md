@@ -131,8 +131,8 @@ A command that nobody says anything about asks for one slot, and with it takes t
 two slots on twelve cores is six of them. One that asks for `cores=6` takes six cores and no slot; for both,
 write `--use cores=6,slots=1`. A script that puts `machine-lock` in front of its own parts asks for nothing
 itself: `"scripts/verify" = "--use none"`. This exemption covers only that script. A command beside it
-with just a priority still needs its usual place. In a pipeline the hook skips exempt scripts when
-choosing the first command to queue.
+with just a priority still needs its usual place. If a pipeline combines such a script with a heavy
+command, run the whole pipeline in one shell under `machine-lock` so they share a place.
 
 These are budgets: `machine-lock` adds them up and does not limit what a command really takes. But it
 measures that, and if a job asks for far more or far less than it uses, time and again, its answer says what

@@ -149,12 +149,16 @@ mod tests {
         let mut limits = built_in_settings();
         limits.keep_mb = 0;
         let detected = jobs.folder(1).join("found-ended");
+        let marker = fs::File::options().write(true).open(&detected).unwrap();
+        marker.set_modified(old).unwrap();
+        drop(marker);
         tidy(&jobs, &limits);
         assert_eq!(logs(&jobs), [1]);
-        assert!(!detected.exists());
+        assert_eq!(fs::metadata(&detected).unwrap().len(), 1);
         drop(lease);
         tidy(&jobs, &limits);
         assert_eq!(logs(&jobs), [1]);
+        assert_eq!(fs::metadata(&detected).unwrap().len(), 0);
         assert_eq!(jobs.look(1).unwrap().state(), State::Interrupted);
         limits.keep_days = 0;
         tidy(&jobs, &limits);

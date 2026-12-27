@@ -3,7 +3,7 @@
 //!
 //! It is never in the way: whatever it does not understand, or cannot read, passes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::PathBuf;
 
@@ -81,6 +81,12 @@ fn find(text: &str, language: Language, mut search: Search) -> Result<Vec<Heavy>
     let end = last.and_then(|last| only_the_end(text, last));
     let count = commands.len();
     let queued = one_of_each_pipeline(&commands, &search);
+    // A script with --use none may start a queued child while a reader holds the only slot.
+    let shared: BTreeSet<_> = commands
+        .iter()
+        .filter(|(found, _)| found.as_ref().is_some_and(|rule| !needs_place(rule)))
+        .flat_map(|(_, call)| call.pipelines.iter().map(|(id, _)| *id))
+        .collect();
     for (index, (found, call)) in commands.into_iter().enumerate() {
         let is_heavy = |found: &Found| {
             needs_place(found) && call.pipelines.iter().all(|(id, part)| queued[id] == *part)
@@ -90,6 +96,7 @@ fn find(text: &str, language: Language, mut search: Search) -> Result<Vec<Heavy>
             let written: Vec<_> = words.iter().map(|word| word.written.as_str()).collect();
             let is_before_the_end = index + 2 == count;
             all.push(Heavy {
+                share_pipeline: call.pipelines.iter().any(|(id, _)| shared.contains(id)),
                 keys: found.keys,
                 words: written.join(" "),
                 at: words[0].at,
@@ -173,6 +180,8 @@ fn leads_to(text: &str, call: &Call, end: usize) -> bool {
 /// A heavy command that does not go through the queue.
 #[derive(Debug)]
 struct Heavy {
+    /// A sibling may queue its own work, so the shell needs to hold a place for both.
+    share_pipeline: bool,
     /// The words of the rules that say so.
     keys: Vec<String>,
     /// The command as it is written, from the place for `machine-lock` on.
@@ -195,6 +204,13 @@ impl Heavy {
 }
 
 fn reason(text: &str, found: &[Heavy], program: &str) -> String {
+    if found.iter().any(|heavy| heavy.share_pipeline) {
+        return format!(
+            "A pipeline stage with --use none may queue its own work. Queuing another stage alone \
+             can deadlock. Run the whole pipeline in one foreground shell under `{program}`, \
+             with enough resources for its parts."
+        );
+    }
     let keys = each_once(found.iter().flat_map(|heavy| &heavy.keys).map(quoted));
     let go = if keys.len() == 1 { "goes" } else { "go" };
     let call = match with_starts(text, found, program) {
@@ -424,8 +440,6 @@ mod tests {
             "ML pg_dump app 2> errors >> backup.sql",
             // One of a pipeline: two that wait for each other's place would wait forever.
             "ML pg_dump app | psql other",
-            "cargo bench --no-run | ML pg_dump app | psql other",
-            "scripts/verify | ML make | psql other",
             "ML pg_dump app |& (cd api; make | psql other)",
             "{ ML make && ML cargo test; } | psql app",
             "cat a | ML psql app | make; RUN make",
@@ -649,6 +663,23 @@ mod tests {
 
     fn reason_for(text: &str) -> String {
         reason(text, &found_in(text, None), "machine-lock")
+    }
+
+    #[test]
+    fn a_pipeline_with_a_script_that_may_queue_its_parts_gets_one_shared_place() {
+        for text in [
+            "scripts/verify | make | psql other",
+            "make | scripts/verify",
+            "cargo bench --no-run | pg_dump app | psql other",
+        ] {
+            let found = found_in(text, None);
+            assert_eq!(found.len(), 1, "{text}");
+            let message = reason_for(text);
+            assert!(message.contains("whole pipeline"), "{message}");
+            assert!(!message.contains("| machine-lock"), "{message}");
+        }
+        assert!(reason_for("scripts/verify && make | psql other").contains("machine-lock make |"));
+        assert!(found_in("scripts/verify | machine-lock make", None).is_empty());
     }
 
     #[test]

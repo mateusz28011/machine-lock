@@ -32,6 +32,7 @@ const RESERVE: usize = 32 * 1024;
 /// More than any reason to cancel a job needs.
 const LONGEST_REASON: u64 = 200;
 const NOT_SAVED: &str = "its result could not be saved, maybe because the disk is full";
+const FOUND_ENDED: &str = "found-ended";
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -257,18 +258,7 @@ impl Jobs {
         let Ok(folder) = self.own_folder(id) else {
             return false;
         };
-        let found = folder.join("found-ended");
-        let data = match File::create_new(&found) {
-            Ok(_) => return false,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                fs::symlink_metadata(found)
-            }
-            Err(_) => return false,
-        };
-        data.and_then(|data| data.modified())
-            .ok()
-            .and_then(|time| time.elapsed().ok())
-            .is_some_and(|age| age > fresh)
+        age_after_unsaved_end(&folder).is_ok_and(|age| age > fresh)
     }
 
     /// The jobs of this user with the times of their last words, the last one first.
@@ -327,10 +317,35 @@ impl Jobs {
         let text = serde_json::to_string(&own.record)?;
         let mut reserve = File::create_new(own.reserve())?;
         reserve.write_all(&vec![b' '; text.len() + RESERVE])?;
+        // Make room for noticing an unsaved end even if the disk is full by then.
+        File::create_new(folder.join(FOUND_ENDED))?.write_all(&[0])?;
         // A caller can ask to stop the job as soon as it sees the record.
         files::replace(&folder.join("record.json"), &text)?;
         Ok(own)
     }
+}
+
+fn age_after_unsaved_end(folder: &Path) -> io::Result<Duration> {
+    let path = folder.join(FOUND_ENDED);
+    let marker = match files::open(File::options().read(true).write(true), &path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // Older jobs did not reserve a place for this.
+            File::create_new(path)?;
+            return Ok(Duration::ZERO);
+        }
+        marker => marker?,
+    };
+    if !files::try_lock(&marker)? {
+        return Ok(Duration::ZERO);
+    }
+    let data = marker.metadata()?;
+    if data.len() > 0 {
+        // An empty marker has the time of detection. Set the time before emptying it.
+        marker.set_modified(SystemTime::now())?;
+        marker.set_len(0)?;
+        return Ok(Duration::ZERO);
+    }
+    Ok(data.modified()?.elapsed().unwrap_or_default())
 }
 
 /// Serializes requests with a file that already exists, even when the disk has no room left.
@@ -343,7 +358,16 @@ fn lock_reserve(folder: &Path) -> io::Result<Option<File>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         reserve => {
             let reserve = reserve?;
-            reserve.lock()?;
+            let started = Instant::now();
+            while !files::try_lock(&reserve)? {
+                if started.elapsed() >= ledger::SHORT_PATIENCE {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "another cancel request has kept the job locked",
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
             Ok(Some(reserve))
         }
     }
@@ -535,6 +559,24 @@ pub mod tests {
             second.join().unwrap().unwrap();
         });
         assert_eq!(own.cancel_request().as_deref(), Some("first"));
+        drop(own);
+        fs::remove_dir_all(pool).unwrap();
+    }
+
+    #[test]
+    fn a_cancel_request_times_out_if_the_writer_is_stuck() {
+        let pool =
+            std::env::temp_dir().join(format!("machine-lock-cancel-stuck-{}", std::process::id()));
+        fs::create_dir(&pool).unwrap();
+        let jobs = Jobs::of_directory(&pool);
+        let own = jobs.create(record(1, State::Running)).unwrap();
+        let guard = lock_reserve(&jobs.folder(1)).unwrap().unwrap();
+        let error = jobs.ask_to_cancel(1, "second").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(own.cancel_request(), None);
+        drop(guard);
+        jobs.ask_to_cancel(1, "second").unwrap();
+        assert_eq!(own.cancel_request().as_deref(), Some("second"));
         drop(own);
         fs::remove_dir_all(pool).unwrap();
     }

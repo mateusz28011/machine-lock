@@ -132,7 +132,7 @@ A file .machine-lock.toml in a repository says the same about the commands of th
   \"cargo bench\" = \"--exclusive\"
   \"./gradlew\" = \"--use cores=6,memory=8\"
 
-In a pipeline the hook skips rules with --use none and asks you to queue at most one command.
+If a pipeline mixes --use none and heavy commands, queue the whole pipeline in one shell.
 A rule that asks for more than there is takes all there is; on the command line that is an error.
 The command line goes before the project, and the project before the settings. `machine-lock explain
 <command>` says which of them counted.";

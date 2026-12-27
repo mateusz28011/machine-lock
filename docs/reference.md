@@ -416,8 +416,10 @@ stdin, and refuses a command that has a rule and does not go through the queue. 
   behind `|`, in front of `|` unless that program only shows what it gets (`tail`, `less`), and with `> file`
   unless the errors go there too, as in `> log 2>&1`. `grep` and `tee` need the whole output too. To search
   it more than once, use `run`, and then `machine-lock log ID | grep ...`.
-- **In a pipeline** the hook skips rules with `--use none` and selects the first remaining command
-  with a rule. If one command already goes through the queue, the others pass, as in
+- **In a pipeline** the hook normally selects the first command with a rule. If one stage has
+  `--use none` and another needs a place, queue the whole pipeline in a foreground shell, as in
+  `machine-lock sh -c 'scripts/produce | make'`. A reader holding the only slot could otherwise block
+  the very job that supplies its input. If one command already goes through the queue, the others pass, as in
   `machine-lock pg_dump a | psql b`. They run together, so two that each need a place could wait for each other
   forever. Keep to that where you write `machine-lock` yourself.
 - **A `| tail` or `| head` at the very end** is left out of that call: the answer of `run` is short, and
