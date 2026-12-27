@@ -9,7 +9,7 @@ use crate::options::{Amount, CORES, Need, Options, SLOTS};
 use crate::project::{Candidate, Project, best};
 use crate::schedule;
 use crate::settings::Settings;
-use crate::shell::{self, Call, Language, Step, Word, name};
+use crate::shell::{self, Call, Language, Step, name};
 
 /// So deep is `sh -c` looked into.
 const DEEPEST: usize = 5;
@@ -72,8 +72,15 @@ impl Found {
     }
 }
 
-/// The commands of a text, with their rules.
-pub type Commands = Vec<(Option<Found>, Call)>;
+#[derive(Default)]
+pub struct Resolved {
+    pub rule: Option<Found>,
+    /// The command calls machine-lock, or contains shell text we cannot inspect safely.
+    pub may_queue: bool,
+}
+
+/// The commands of a text and what the search found for each one.
+pub type Commands = Vec<(Resolved, Call)>;
 
 pub struct Search<'a> {
     settings: &'a Settings,
@@ -111,10 +118,14 @@ impl<'a> Search<'a> {
     /// The commands that a shell would start for this text, each with its rules if it has any. Nothing
     /// if the text is not understood. It is an error if rules cannot be read.
     pub fn text(&mut self, text: &str, language: Language) -> Result<Commands, String> {
+        self.steps(shell::read(text, language).unwrap_or_default(), true)
+    }
+
+    fn steps(&mut self, steps: Vec<Step>, read_rules: bool) -> Result<Commands, String> {
         let mut commands = Vec::new();
         // The folders and switches of the shells around the current one.
         let mut around = Vec::new();
-        for step in shell::read(text, language).unwrap_or_default() {
+        for step in steps {
             match step {
                 Step::Open => around.push((self.folder.clone(), self.is_off)),
                 Step::Close => {
@@ -125,7 +136,7 @@ impl<'a> Search<'a> {
                 Step::Command(call) => {
                     let words: Vec<_> = call.words.iter().map(|word| word.text.clone()).collect();
                     if !self.follow(&words) {
-                        commands.push((self.command(&words)?, call));
+                        commands.push((self.resolve(&words, read_rules)?, call));
                     }
                 }
             }
@@ -165,10 +176,15 @@ impl<'a> Search<'a> {
     /// The rules of one command. The words as they are typed go first. Then it is what the command only
     /// starts: the program behind `env` or `timeout 600`, the script behind `bash`, the text of `sh -c`.
     pub fn command(&mut self, words: &[String]) -> Result<Option<Found>, String> {
+        Ok(self.resolve(words, true)?.rule)
+    }
+
+    fn resolve(&mut self, words: &[String], read_rules: bool) -> Result<Resolved, String> {
         let is_assignment = |word: &&String| shell::assignment(word).is_some();
         let start = words.iter().take_while(is_assignment).count();
         let places = places(words, start, &self.settings.wrappers);
         let (mut is_off, mut seen) = (self.is_off, 0);
+        let mut resolved = Resolved::default();
         for (count, &place) in places.iter().enumerate() {
             let last = words[seen..place]
                 .iter()
@@ -176,50 +192,50 @@ impl<'a> Search<'a> {
                 .find_map(|word| switch(word));
             (is_off, seen) = (last.unwrap_or(is_off), place);
             let program = name(&words[place]);
-            if is_off || program == "machine-lock" {
+            if is_off {
                 break;
             }
-            let is_path = words[place].contains(std::path::is_separator);
-            let mut found = self.look(&words[place..], is_path)?;
-            if found.is_none()
-                && is_path
-                && let Some(tool) = self.tool(&words[place])
-            {
-                let mut typed = words[place..].to_vec();
-                typed[0] = tool;
-                found = self.look(&typed, false)?;
+            if program == "machine-lock" {
+                resolved.may_queue = true;
+                break;
             }
-            let is_interpreter = self.settings.interpreters.iter().any(|own| own == program);
-            if found.is_none() && is_interpreter {
-                found = match interpreted(&words[place..]) {
-                    Interpreted::Script(script) => self.look(script, true)?,
-                    Interpreted::Text(text) => self.inner_text(text)?,
-                    Interpreted::Module(module) => self.look(module, false)?,
-                    Interpreted::Other => None,
-                };
+            // Once a rule wins, keep looking only for an existing queue invocation.
+            let mut rule = None;
+            if read_rules && resolved.rule.is_none() {
+                let is_path = words[place].contains(std::path::is_separator);
+                rule = self.look(&words[place..], is_path)?;
+                if rule.is_none()
+                    && is_path
+                    && let Some(tool) = self.tool(&words[place])
+                {
+                    let mut typed = words[place..].to_vec();
+                    typed[0] = tool;
+                    rule = self.look(&typed, false)?;
+                }
             }
-            if let Some(found) = &mut found {
-                self.put_in_front(found, words, &places[..=count]);
+            let interpreter = self.settings.interpreters.iter().any(|own| own == program);
+            if interpreter {
+                let read_inner = read_rules && resolved.rule.is_none() && rule.is_none();
+                match interpreted(&words[place..]) {
+                    Interpreted::Text(text) => {
+                        let inner = self.inner_text(text, read_inner)?;
+                        resolved.may_queue = inner.may_queue;
+                        rule = rule.or(inner.rule);
+                    }
+                    Interpreted::Script(script) if read_inner => rule = self.look(script, true)?,
+                    Interpreted::Module(module) if read_inner => rule = self.look(module, false)?,
+                    _ => {}
+                }
             }
-            if found.is_some() || is_interpreter {
-                return Ok(found);
+            if let Some(mut found) = rule {
+                self.put_in_front(&mut found, words, &places[..=count]);
+                resolved.rule = Some(found);
+            }
+            if interpreter {
+                break;
             }
         }
-        Ok(None)
-    }
-
-    /// Whether the command goes through the queue already, itself or in the text of a `sh -c`.
-    pub fn is_queued(&self, words: &[Word]) -> bool {
-        let words: Vec<_> = words.iter().map(|word| word.text.clone()).collect();
-        let is_assignment = |word: &&String| shell::assignment(word).is_some();
-        let start = words.iter().take_while(is_assignment).count();
-        let places = places(&words, start, &self.settings.wrappers);
-        places.into_iter().any(|place| {
-            let program = name(&words[place]);
-            program == "machine-lock"
-                || self.settings.interpreters.iter().any(|own| own == program)
-                    && matches!(interpreted(&words[place..]), Interpreted::Text(text) if text.contains("machine-lock"))
-        })
+        Ok(resolved)
     }
 
     /// Finds the place for `machine-lock` before the last of these programs, each of which starts the
@@ -289,17 +305,31 @@ impl<'a> Search<'a> {
         }))
     }
 
-    fn inner_text(&mut self, text: &str) -> Result<Option<Found>, String> {
-        if self.depth == DEEPEST {
-            return Ok(None);
-        }
+    fn inner_text(&mut self, text: &str, read_rules: bool) -> Result<Resolved, String> {
+        let steps = (self.depth < DEEPEST)
+            .then(|| shell::read(text, Language::Sh))
+            .flatten();
+        let Some(steps) = steps else {
+            // A second queued stage could wait forever for a producer hidden in this text.
+            return Ok(Resolved {
+                rule: None,
+                may_queue: true,
+            });
+        };
         let around = (self.folder.clone(), self.is_off);
+        self.is_off = false;
         self.depth += 1;
-        let commands = self.text(text, Language::Sh);
+        let commands = self.steps(steps, read_rules);
         self.depth -= 1;
         (self.folder, self.is_off) = around;
-        let commands = commands?.into_iter().map(|(found, _)| found).collect();
-        Ok(together(commands, &self.settings.policy.capacities))
+        let commands = commands?;
+        let may_queue = commands.iter().any(|(resolved, _)| resolved.may_queue);
+        let rules = commands
+            .into_iter()
+            .map(|(resolved, _)| resolved.rule)
+            .collect();
+        let rule = together(rules, &self.settings.policy.capacities);
+        Ok(Resolved { rule, may_queue })
     }
 }
 

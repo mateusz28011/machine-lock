@@ -44,6 +44,7 @@ a null `id`. Read `reason` and correct the call.
   `machine-lock pg_dump app > app.sql`. In a pipeline put it in front of the first command with a rule
   that needs a place. If another stage has `--use none`, queue the whole pipeline in a foreground
   shell instead. Its parts can then share one place and avoid waiting for each other forever.
+  The hook recognizes a call inside a shell command. A mention in a comment or message does not count.
 - **Build jobs.** Write no number of your own. Cargo, `cmake --build` and `pytest -n auto` find theirs in the
   environment, as a share of the machine. Others, such as make, Ninja, Jest, Vitest, Playwright and Gradle, need
   it as an argument: `machine-lock run sh -c 'make -j"$MACHINE_LOCK_JOBS"'`.

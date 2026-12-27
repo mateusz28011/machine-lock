@@ -42,6 +42,7 @@ build it yourself, see [the reference](docs/reference.md#install-update-and-remo
   how to tune it.
 - A [hook](docs/reference.md#the-hook) refuses a heavy command that the agent starts without `machine-lock`, and
   tells it what to call instead. Heavy is what has a [rule](#say-what-a-command-needs); everything else passes.
+  A mention of `machine-lock` in a quoted message or comment does not queue a pipeline stage.
   Codex asks once, at its next start, whether you trust the hook, and does not run it before that.
 
 For other agents there is the skill alone:

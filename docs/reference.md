@@ -421,7 +421,9 @@ stdin, and refuses a command that has a rule and does not go through the queue. 
   `machine-lock sh -c 'scripts/produce | make'`. A reader holding the only slot could otherwise block
   the very job that supplies its input. If one command already goes through the queue, the others pass, as in
   `machine-lock pg_dump a | psql b`. They run together, so two that each need a place could wait for each other
-  forever. Keep to that where you write `machine-lock` yourself.
+  forever. A mention in a message or comment does not count as a call. If the hook cannot parse a
+  nested shell or would have to look more than five shells deep, it leaves the other stages alone
+  because the nested command may already be queued.
 - **A `| tail` or `| head` at the very end** is left out of that call: the answer of `run` is short, and
   behind a `|` the shell forgets that the command failed.
 - **What passes:** everything without a rule, a rule that asks for nothing (`--use none`), and words that

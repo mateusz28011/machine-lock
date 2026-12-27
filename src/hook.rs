@@ -80,18 +80,23 @@ fn find(text: &str, language: Language, mut search: Search) -> Result<Vec<Heavy>
     let last = commands.last().map(|(_, call)| call);
     let end = last.and_then(|last| only_the_end(text, last));
     let count = commands.len();
-    let queued = one_of_each_pipeline(&commands, &search);
+    let queued = one_of_each_pipeline(&commands);
     // A script with --use none may start a queued child while a reader holds the only slot.
     let shared: BTreeSet<_> = commands
         .iter()
-        .filter(|(found, _)| found.as_ref().is_some_and(|rule| !needs_place(rule)))
+        .filter(|(resolved, _)| {
+            resolved
+                .rule
+                .as_ref()
+                .is_some_and(|rule| !needs_place(rule))
+        })
         .flat_map(|(_, call)| call.pipelines.iter().map(|(id, _)| *id))
         .collect();
-    for (index, (found, call)) in commands.into_iter().enumerate() {
+    for (index, (resolved, call)) in commands.into_iter().enumerate() {
         let is_heavy = |found: &Found| {
             needs_place(found) && call.pipelines.iter().all(|(id, part)| queued[id] == *part)
         };
-        if let Some(found) = found.filter(is_heavy) {
+        if let Some(found) = resolved.rule.filter(is_heavy) {
             let words = &call.words[found.place..];
             let written: Vec<_> = words.iter().map(|word| word.written.as_str()).collect();
             let is_before_the_end = index + 2 == count;
@@ -121,12 +126,13 @@ fn needs_place(found: &Found) -> bool {
 /// The part of each pipeline that goes through the queue: one that is there already, or else the first that
 /// has a rule and needs a place. The others pass, because one that has its place and one that waits for
 /// its own could wait for each other forever.
-fn one_of_each_pipeline(commands: &Commands, search: &Search) -> BTreeMap<usize, usize> {
+fn one_of_each_pipeline(commands: &Commands) -> BTreeMap<usize, usize> {
     let mut parts = BTreeMap::new();
-    let is_queued = |(_, call): &&(Option<Found>, Call)| search.is_queued(&call.words);
-    let needs_queue = |(found, _): &&(Option<Found>, Call)| found.as_ref().is_some_and(needs_place);
-    let first = commands.iter().filter(is_queued);
-    for (_, call) in first.chain(commands.iter().filter(needs_queue)) {
+    let first = commands.iter().filter(|(resolved, _)| resolved.may_queue);
+    let other = commands
+        .iter()
+        .filter(|(resolved, _)| resolved.rule.as_ref().is_some_and(needs_place));
+    for (_, call) in first.chain(other) {
         for (id, part) in &call.pipelines {
             parts.entry(*id).or_insert(*part);
         }
@@ -440,6 +446,9 @@ mod tests {
             "ML pg_dump app 2> errors >> backup.sql",
             // One of a pipeline: two that wait for each other's place would wait forever.
             "ML pg_dump app | psql other",
+            "sh -c 'echo machine-lock' | ML psql other",
+            "sh -c 'echo work # machine-lock' | ML psql other",
+            "sh -c 'env MACHINE_LOCK=off machine-lock pg_dump app' | ML psql other",
             "ML pg_dump app |& (cd api; make | psql other)",
             "{ ML make && ML cargo test; } | psql app",
             "cat a | ML psql app | make; RUN make",
@@ -523,6 +532,16 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_too_deep_to_read_may_already_be_queued() {
+        let mut command = "machine-lock pg_dump app".to_owned();
+        for _ in 0..6 {
+            command = format!("sh -c '{}'", command.replace('\'', "'\\''"));
+        }
+        let pipeline = format!("{command} | psql other");
+        assert!(found_in(&pipeline, None).is_empty());
+    }
+
+    #[test]
     fn everything_else_passes() {
         for text in [
             "ls -la",
@@ -542,6 +561,7 @@ mod tests {
             // Another one of the pipeline is in the queue.
             "make | machine-lock psql app",
             "sh -c 'machine-lock pg_dump a' | timeout 60 psql app",
+            "sh -c \"sh -c 'env CI=1 machine-lock pg_dump a'\" | timeout 60 psql app",
             "machine-lock explain cargo test",
             // The way out.
             "MACHINE_LOCK=off cargo test",
