@@ -51,12 +51,12 @@ Everything else is in `machine-lock --help`.";
 
 const HELP: &str = "\
 machine-lock queues builds, tests and benchmarks from all projects on this machine.
-
   machine-lock run [options] <command>   run it as a job, and print a short result when it has ended
   machine-lock wait ID                   the result of a job, if the call of `run` was cut off
   machine-lock log ID [--tail N]         everything that a job printed, or its last lines
   machine-lock cancel [--force] ID...    stop jobs; those of other sessions only with --force
   machine-lock status [--recent]         what runs, what waits and why, and which jobs have ended
+  machine-lock insights [--json]         learned budgets, rejected samples, exclusive use and RAM history
   machine-lock usage                     what each command asked for and used, and what to correct
   machine-lock [options] <command>       run it here, for programs that need a terminal or input
   machine-lock explain [run] [options] <command>    what it would ask for and wait for; runs nothing
@@ -84,7 +84,7 @@ Options of `run`:
   --run-limit DURATION  end the job after this time; it counts as failed
   --answer-in DURATION  answer after this time at the latest; the job goes on. Also for `wait`
   --outlive-session     let the job go on when the session ends that started it
-  --json                one object even on usage errors in run or wait. Also for status, usage, settings
+  --json                one object even on usage errors in run or wait. Also for status, usage, insights, settings
 
 Do not set job counts: builds find theirs in MACHINE_LOCK_JOBS and in the variables of common tools.
 Variables may stand before the command: `machine-lock run CI=true yarn test`. `--` ends the options.
@@ -106,7 +106,7 @@ Edits that would make settings.toml larger than 1 MiB leave it unchanged.
   resources.NAME       how much there is: of slots, cores, memory (in GB), gpu, or any other name.
                        The first three can be auto. `machine-lock set slots 0` pauses the queue
   pressure.min_free_memory  pause new load below this much available RAM (4GB, 512MiB or bytes, 0 off)
-  adaptive.enabled      learn cores and memory from past jobs for default requests (false)
+  adaptive.enabled      learn across Git worktrees for matching commands and directories (false)
   adaptive.min_samples  how many reliable measurements are needed (5)
   adaptive.headroom     multiply measured peaks by this factor before rounding up (1.25)
   queue.order          arrival, or fair: first the project with the fewest commands running
@@ -516,9 +516,9 @@ fn hook() -> End {
 }
 
 /// The words that are no programs when they come first.
-const OWN_WORDS: [&str; 15] = [
+const OWN_WORDS: [&str; 16] = [
     "run", "wait", "log", "cancel", "status", "settings", "set", "unset", "priority", "explain",
-    "setup", "update", "hook", "help", "usage",
+    "setup", "update", "hook", "help", "usage", "insights",
 ];
 
 /// The help that the first words ask for, if they do.
@@ -552,6 +552,7 @@ fn dispatch(words: &[OsString]) -> Result<End, String> {
         "cancel" => job::cancel(args),
         "status" => status(args),
         "usage" => job::usage(args),
+        "insights" => job::insights(args),
         "settings" => settings(args),
         "set" => set(&texts),
         "unset" => unset(&texts),

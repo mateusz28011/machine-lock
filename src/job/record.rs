@@ -81,6 +81,9 @@ pub struct Record {
     pub load_before: Option<f64>,
     #[serde(default)]
     pub origin: Option<Origin>,
+    /// The main Git worktree when the job started, even if its own worktree has since been deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_root: Option<String>,
 }
 
 impl Record {
@@ -101,6 +104,7 @@ impl Record {
             build_jobs: None,
             load_before: None,
             origin: None,
+            history_root: None,
         }
     }
 

@@ -150,6 +150,31 @@ All worktrees of a repository count together, but each file with rules counts fo
 hardly used a core the line says so only here, because the numbers cannot tell whether it waits or something
 else works for it. `--json` has the same as a list of objects.
 
+## Queue insights
+
+`machine-lock insights` reads the same recent job window as adaptive scheduling, even when learning
+is off. It shows the number of usable samples, one rejection reason per skipped job, the latest
+request and the estimate for an ordinary default request. The estimate can differ from a command's
+actual reservation. Check the current rule with `machine-lock explain cargo test`.
+
+The text lists up to 20 groups, putting exclusive recommendations and the most measured commands
+first. `machine-lock insights --json` returns one object with totals, `rejected` counts, `commands` and
+`pressure`. Each command includes the latest job ID, the common folder, a display name, sample counts,
+the last request, a nullable budget and optional `exclusive_advice`. No command or rule is changed.
+
+A suggestion to replace `--exclusive` requires at least three measured exclusive runs long enough
+for `answer.advise_after` and another job observed waiting that long during a run. With the configured
+headroom, two copies must fit in the CPU and memory capacities. Timing tools and benchmark names
+are skipped. Review isolation requirements before changing anything. When only a shared output
+needs protection, reserve the same `--lock-path` on all writers. Disabling advice also silences these
+suggestions.
+
+When `pressure.min_free_memory` is positive, queue passes save at most one available RAM reading
+per minute for 24 hours, up to 1,440 readings. There is no background polling. Each entry under
+`pressure.readings` has `at_ms` (Unix milliseconds), `available` and `minimum` (bytes). The summary
+counts readings below their threshold at the time, not blocked jobs or minutes. Missing readings
+and failed history writes do not block jobs. Turning the threshold off stops sampling.
+
 ## Options
 
 With or without `run`:
@@ -276,7 +301,11 @@ inactive pages. An unavailable reading permits admission. This is a snapshot, no
 
 **Adaptive budgets.** `machine-lock set adaptive.enabled true` lets the queue learn from `run` jobs.
 It looks at up to 500 recent jobs (more if `adaptive.min_samples` is higher), with a 500 ms search
-budget. It needs matching arguments and working directory, successful complete jobs with both peaks,
+budget. Linked Git worktrees share history at the same relative directory within one repository.
+Arguments must match, with absolute paths inside each checkout compared relative to that checkout.
+The main worktree path is saved on new jobs. Older records can use their saved rule location or a
+surviving checkout. Without enough information the original folder stays separate.
+Learning needs successful complete jobs with both peaks,
 and a run time of at least `answer.advise_after` (30 s if disabled). Nested jobs, jobs outside the
 queue and measurements distorted by other load are skipped. The default is five qualifying samples.
 Each maximum times `adaptive.headroom` is rounded up to whole cores and GiB, capped at capacity.

@@ -52,6 +52,9 @@ a null `id`. Read `reason` and correct the call.
 - **Shared build folder.** Give every writer the same exact path, as in
   `machine-lock run --lock-path target cargo test`. Repeat for more paths. Nested calls share the
   outer locks. A parent path does not lock its children.
+- **Before tuning**, run `machine-lock insights` for usable and rejected samples, exclusive runs
+  that held others back and available RAM over the last day. Matching Git worktree folders share
+  history. Use `machine-lock insights --json` for all groups and readings. Keep timed tests isolated.
 - **Low available RAM.** If `pressure.min_free_memory` is set, leave a waiting job in the queue.
   With `adaptive.enabled`, check learned reservations with `machine-lock explain cargo test`.
   Explicit resource requests take precedence. Both features are off by default.

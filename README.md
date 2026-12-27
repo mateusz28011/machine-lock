@@ -153,9 +153,15 @@ Two optional settings help when builds compete for RAM or CPU:
     machine-lock set pressure.min_free_memory 4GB   # pause new load below 4 GB available
     machine-lock set adaptive.enabled true          # learn from successful measured jobs
 
-Both are off by default. After five suitable runs of the same command in the same folder, adaptive
+Both are off by default. After five suitable runs of the same command in the same project folder, adaptive
 mode reserves a slot and the measured CPU and memory peaks plus 25%, rounded up. Explicit resource
 requests win. Check the choice with `machine-lock explain cargo test`.
+
+Matching folders in linked Git worktrees share measurements, even after a worktree is removed.
+Different packages and repositories stay separate. Use `machine-lock insights` to see which samples
+count, why others were skipped, and how low available RAM fell during queue checks in the last day.
+It also flags repeated exclusive runs that left room for waiting jobs. Keep benchmarks isolated.
+`machine-lock insights --json` includes all groups and timestamped RAM readings.
 
 ## Say what the machine has
 

@@ -152,10 +152,19 @@ impl Ledger {
     }
 
     pub fn settings(&self) -> Result<Settings, String> {
+        self.settings_for(None)
+    }
+
+    fn settings_for(&self, pass: Option<&Mutex>) -> Result<Settings, String> {
         let mut settings = Settings::parse(&self.settings_text()?, machine())
             .map_err(|error| format!("cannot use {}: {error}", self.settings_file().display()))?;
         // Each pass samples once. The scheduler uses the same observation to decide and explain.
-        settings.policy.memory_pressure = crate::pressure::blocked(settings.min_free_memory);
+        let minimum = settings.min_free_memory;
+        settings.policy.memory_pressure = crate::pressure::blocked(minimum, |available| {
+            if let Some(mutex) = pass {
+                crate::pressure::remember(&self.directory, mutex, available, minimum);
+            }
+        });
         Ok(settings)
     }
 
@@ -395,7 +404,7 @@ impl Ledger {
         if let Some(problem) = problem {
             return Err(problem);
         }
-        let settings = self.settings()?;
+        let settings = self.settings_for(Some(mutex))?;
         let plan = schedule::plan(&records, &settings.policy);
         for record in &mut records {
             // The counts are written before the grants that they are about. If this process is

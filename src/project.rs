@@ -202,9 +202,18 @@ impl Project {
         };
         // In another worktree `.git` is a file: `gitdir: /work/app/.git/worktrees/NAME`.
         let link = files::read(&self.root.join(".git")).unwrap_or_default();
-        let link = link.trim().strip_prefix("gitdir: ");
-        let main = link.and_then(|link| link.rsplit_once("/.git/worktrees/"));
-        let main = main.map_or(self.root.as_path(), |(main, _)| Path::new(main));
+        let admin = link
+            .trim()
+            .strip_prefix("gitdir: ")
+            .map(|path| shell::normalize(&self.root.join(path)));
+        let main = admin
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|dir| dir.ends_with(".git/worktrees"))
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .filter(|path| path.is_absolute())
+            .unwrap_or(&self.root);
         main.components().chain(near.components()).collect()
     }
 

@@ -135,6 +135,80 @@ fn adaptive_budgets_need_enough_reliable_runs_for_the_same_command_and_folder() 
 }
 
 #[test]
+fn adaptive_history_follows_the_same_package_across_worktrees() {
+    let place = twelve_cores();
+    let app = place.root.join("app");
+    let tree = place.root.join("tree");
+    let separate = place.root.join("separate");
+    let admin = app.join(".git/worktrees/tree");
+    fs::create_dir_all(&admin).unwrap();
+    fs::create_dir_all(separate.join(".git")).unwrap();
+    fs::create_dir(&tree).unwrap();
+    let link = format!("gitdir: {}\n", admin.display()).replace('\\', "/");
+    fs::write(tree.join(".git"), link).unwrap();
+    let go = place.helper("go", "job");
+    let program = format!("work{}", std::env::consts::EXE_SUFFIX);
+    for package in [
+        app.join("web"),
+        tree.join("web"),
+        tree.join("api"),
+        separate.join("web"),
+    ] {
+        fs::create_dir_all(&package).unwrap();
+        fs::copy(&go[0], package.join(&program)).unwrap();
+    }
+
+    let command = |prefix: &[&str], folder: &std::path::Path, executable: &std::path::Path| {
+        let mut command = place.tool();
+        command
+            .current_dir(folder)
+            .args(prefix)
+            .arg(executable)
+            .arg("--list");
+        command
+    };
+    for checkout in [&app, &tree] {
+        let package = checkout.join("web");
+        let mut job = Watcher::new(command(&["run"], &package, &package.join(&program)));
+        assert_eq!(job.finish().status, Some(0));
+        as_if_for_a_minute(&place, job.id(), 1.9);
+    }
+    place.set("adaptive.enabled", "true");
+    place.set("adaptive.min_samples", "2");
+    let asks = |package: &std::path::Path, executable: &std::path::Path, need: &str| {
+        let output = command(&["explain", "run"], package, executable)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.starts_with(&format!("asks for    {need}  ")), "{text}");
+    };
+    let web = app.join("web");
+    asks(&web, &web.join(&program), "cores=3,memory=2,slots=1");
+    let linked = tree.join("web");
+    asks(&linked, &linked.join(&program), "cores=3,memory=2,slots=1");
+    fs::write(tree.join(".git"), "gitdir: ../app/.git/worktrees/tree\n").unwrap();
+    asks(&linked, &linked.join(&program), "cores=3,memory=2,slots=1");
+    asks(&linked, &web.join(&program), "slots=1");
+    for package in [tree.join("api"), separate.join("web")] {
+        asks(&package, &package.join(&program), "slots=1");
+    }
+    fs::remove_dir_all(&tree).unwrap();
+    asks(&web, &web.join(&program), "cores=3,memory=2,slots=1");
+    // Older versions only kept the directory of the rule in the main worktree.
+    change(&place, 2, |job| {
+        job.as_object_mut().unwrap().remove("history_root");
+        job["origin"]["scope"] = json!(app);
+        job["origin"]["rule"] = json!(["work", tree.join(".machine-lock.toml")]);
+    });
+    asks(&web, &web.join(&program), "cores=3,memory=2,slots=1");
+    let report = parsed(&place.ask(&["insights", "--json"]));
+    assert_eq!(report["commands"][0]["samples"], 2);
+    change(&place, 2, |job| job["origin"]["scope"] = json!(separate));
+    asks(&web, &web.join(&program), "slots=1");
+}
+
+#[test]
 fn what_a_job_used_is_measured_with_the_children_that_ended() {
     let place = Place::for_jobs();
     let mut job = Watcher::new(place.run(&["--json"], "work", "job"));

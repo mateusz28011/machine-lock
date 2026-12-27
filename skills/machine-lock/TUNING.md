@@ -4,6 +4,7 @@ A command asks for resources, and the pool has so much of each. Tuning is making
 
 ## 1. Measure
 
+    machine-lock insights                    # learned estimates, rejected jobs, exclusive advice and RAM history
     machine-lock usage                       # what each command asked for and used, how long it waited, what to write
     machine-lock status --recent             # what runs and waits, and the last jobs
     machine-lock explain run cargo test      # what this command asks for, and who says so
@@ -12,6 +13,12 @@ A command asks for resources, and the pool has so much of each. Tuning is making
 A command that is not in the list you run once with `machine-lock run`; the line about what to write needs
 three jobs. You are done when you can name the resource that the waiting jobs lack, and how much of it they
 would really use.
+
+In `insights`, compare the last request with the estimate. Matching package directories in linked
+worktrees contribute to the same estimate. Explicit rules still win. Before replacing `--exclusive`,
+check whether the result depends on timing or a shared output. Reserve that output on every writer.
+With the RAM threshold enabled, `machine-lock insights --json` has up to one reading per minute of
+queue activity from the last 24 hours. An idle period has no readings.
 
 The numbers are those of the job's own processes. Judge these cases yourself:
 

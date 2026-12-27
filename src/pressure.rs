@@ -1,8 +1,28 @@
 //! Whether the machine can admit another command given the memory available now.
 
+use std::io;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::files;
+use crate::ledger::{self, Mutex};
+use crate::pool::Pool;
+
+const HISTORY: &str = "pressure-history.json";
+const INTERVAL_MS: u64 = 60 * 1000;
+const WINDOW_MS: u64 = 24 * 60 * INTERVAL_MS;
+const LIMIT: usize = (WINDOW_MS / INTERVAL_MS) as usize;
+
 /// Why to wait for memory, if a reading shows less available than the configured floor.
-pub fn blocked(min_free_memory: u64) -> Option<String> {
-    blocked_with(min_free_memory, available_memory)
+pub fn blocked(minimum: u64, observe: impl FnOnce(u64)) -> Option<String> {
+    blocked_with(minimum, || {
+        let available = available_memory()?;
+        observe(available);
+        Some(available)
+    })
 }
 
 fn blocked_with(minimum: u64, sample: impl FnOnce() -> Option<u64>) -> Option<String> {
@@ -12,6 +32,83 @@ fn blocked_with(minimum: u64, sample: impl FnOnce() -> Option<u64>) -> Option<St
     let available = sample()?;
     (available < minimum).then(|| {
         format!("available memory is {available} B · pressure.min_free_memory requires {minimum} B")
+    })
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct Sample {
+    at_ms: u64,
+    available: u64,
+    minimum: u64,
+}
+
+fn read_history(path: &Path) -> Vec<Sample> {
+    files::read(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn retain_recent(samples: &mut Vec<Sample>, now: u64) {
+    let window = now.saturating_sub(WINDOW_MS)..=now;
+    samples.retain(|sample| window.contains(&sample.at_ms));
+    samples.sort_by_key(|sample| sample.at_ms);
+    samples.drain(..samples.len().saturating_sub(LIMIT));
+}
+
+fn write_due(now: SystemTime, modified: io::Result<SystemTime>) -> bool {
+    modified
+        .ok()
+        .and_then(|time| now.duration_since(time).ok())
+        .is_none_or(|age| age >= Duration::from_millis(INTERVAL_MS))
+}
+
+/// Keep occasional observations from real scheduler passes. A history failure must never delay
+/// admission by turning into a queue error.
+pub fn remember(directory: &Path, _mutex: &Mutex, available: u64, minimum: u64) {
+    let path = directory.join(HISTORY);
+    let modified = std::fs::symlink_metadata(&path).and_then(|data| data.modified());
+    if !write_due(SystemTime::now(), modified) {
+        return;
+    }
+    let at_ms = ledger::now();
+    let mut samples = read_history(&path);
+    samples.push(Sample {
+        at_ms,
+        available,
+        minimum,
+    });
+    retain_recent(&mut samples, at_ms);
+    if let Ok(text) = serde_json::to_string(&samples) {
+        let _ = files::replace(&path, &text);
+    }
+}
+
+pub fn history(pool: &Pool) -> Value {
+    let mut samples = read_history(&pool.directory().join(HISTORY));
+    retain_recent(&mut samples, ledger::now());
+    summarize(&samples)
+}
+
+fn summarize(samples: &[Sample]) -> Value {
+    let blocked = samples
+        .iter()
+        .filter(|sample| sample.available < sample.minimum)
+        .count();
+    let available = samples.iter().map(|sample| sample.available);
+    let total: u128 = available.clone().map(u128::from).sum();
+    let mean = total
+        .checked_div(samples.len() as u128)
+        .map(|mean| mean as u64);
+    let last = samples.last();
+    json!({
+        "samples": samples.len(),
+        "readings": samples,
+        "blocked_samples": blocked,
+        "min_available_bytes": available.min(),
+        "mean_available_bytes": mean,
+        "last_available_bytes": last.map(|sample| sample.available),
+        "last_sample_at_ms": last.map(|sample| sample.at_ms),
     })
 }
 
@@ -89,6 +186,79 @@ fn available_memory() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_ages_out_old_samples_and_reports_only_the_retained_observations() {
+        let now = WINDOW_MS + INTERVAL_MS;
+        let mut history = vec![
+            Sample {
+                at_ms: 0,
+                available: 2,
+                minimum: 10,
+            },
+            Sample {
+                at_ms: INTERVAL_MS,
+                available: 30,
+                minimum: 10,
+            },
+            Sample {
+                at_ms: now + 1,
+                available: 100,
+                minimum: 10,
+            },
+        ];
+        let sample = Sample {
+            at_ms: now,
+            available: 4,
+            minimum: 12,
+        };
+        retain_recent(&mut history, now);
+        history.push(sample);
+        let result = summarize(&history);
+        assert_eq!(result["samples"], 2);
+        assert_eq!(result["blocked_samples"], 1);
+        assert_eq!(result["min_available_bytes"], 4);
+        assert_eq!(result["mean_available_bytes"], 17);
+        assert_eq!(result["last_available_bytes"], 4);
+        assert_eq!(result["last_sample_at_ms"], now);
+    }
+
+    #[test]
+    fn one_write_per_interval_and_a_clock_rollback_allows_a_new_sample() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let previous = UNIX_EPOCH + Duration::from_secs(60);
+        assert!(!write_due(previous, Ok(previous)));
+        assert!(!write_due(
+            previous + Duration::from_millis(INTERVAL_MS - 1),
+            Ok(previous)
+        ));
+        assert!(write_due(
+            previous + Duration::from_millis(INTERVAL_MS),
+            Ok(previous)
+        ));
+        assert!(write_due(UNIX_EPOCH, Ok(previous)));
+    }
+
+    #[test]
+    fn stalled_clocks_or_bad_history_cannot_overflow_the_history() {
+        let mut history = vec![
+            Sample {
+                at_ms: WINDOW_MS,
+                available: u64::MAX,
+                minimum: 1
+            };
+            LIMIT + 30
+        ];
+        retain_recent(&mut history, WINDOW_MS);
+        assert!(history.len() <= LIMIT);
+        let result = summarize(&history);
+        assert_eq!(result["mean_available_bytes"], u64::MAX);
+        assert_eq!(
+            summarize(&[])["mean_available_bytes"],
+            serde_json::Value::Null
+        );
+    }
 
     #[test]
     fn a_disabled_gate_never_samples_memory() {

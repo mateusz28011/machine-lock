@@ -195,6 +195,7 @@ fn submit(args: &[OsString]) -> Result<(Job, Turn), Word> {
     let run_limit = request.limit_of_the_run();
     record.origin = Some(request.origin);
     record.request.words = request.words;
+    record.history_root = super::adaptive::common_root(&record.request.project);
     if let Turn::Now(held) = &turn {
         record.request.without_place = held.without_place.clone();
         record.request.inside = held.inside.clone();

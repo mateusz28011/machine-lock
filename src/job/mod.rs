@@ -7,6 +7,8 @@ pub mod adaptive;
 mod advice;
 pub mod answer;
 mod excerpt;
+mod exclusive;
+mod insights;
 mod keep;
 pub mod record;
 mod supervisor;
@@ -749,6 +751,12 @@ fn how_to_find_what_is_left(id: u64, pool: &Pool) -> String {
     let names: Vec<_> = inside.iter().map(name_it).collect();
     let names = names.join(", ");
     format!("what was started inside job {id} still runs: {names}")
+}
+
+pub fn insights(args: &[OsString]) -> Result<End, String> {
+    let [json] = flags("insights", args, ["--json"])?;
+    let pool = open_for_control()?;
+    Ok(print(&insights::report(&pool, json)))
 }
 
 /// What each command asked for and used.

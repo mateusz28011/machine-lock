@@ -131,9 +131,13 @@ pub fn path(folder: &Path, word: &str) -> Option<PathBuf> {
         None if word.contains(['$', '`']) || word.starts_with(['-', '~']) => return None,
         None => system_path(word),
     };
-    // Goes up at `..` as `cd` does, whatever links there are.
+    Some(normalize(&folder.join(path)))
+}
+
+/// Goes up at `..` as `cd` does, whatever links there are.
+pub fn normalize(path: &Path) -> PathBuf {
     let mut whole = PathBuf::new();
-    for part in folder.join(path).components() {
+    for part in path.components() {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -142,7 +146,7 @@ pub fn path(folder: &Path, word: &str) -> Option<PathBuf> {
             part => whole.push(part),
         }
     }
-    Some(whole)
+    whole
 }
 
 /// Git Bash writes `/c/work` for `C:\work`.
