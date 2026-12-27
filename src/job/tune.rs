@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use super::advice::{Advice, ENOUGH, Kind, Run, advise};
+use super::advice::{Advice, Kind, Run, explains_load, for_job, for_usage};
 use super::answer::roughly;
 use super::record::{Jobs, Record, State};
 use crate::options::Need;
@@ -19,10 +19,6 @@ const LAST: usize = 500;
 const LIMIT: Duration = Duration::from_millis(500);
 /// How many commands the list shows. `--json` has all.
 const SHOWN: usize = 20;
-/// With so many processes for each core that want to run, nobody gets all that they could use.
-const BUSY: f64 = 1.5;
-/// If the load rises by so much more than the job explains, somebody else works too, maybe for the job.
-const UNEXPLAINED: f64 = 1.0;
 const GB: f64 = (1_u64 << 30) as f64;
 
 /// What the jobs of one rule have in common, or those with the same words where there is no rule.
@@ -76,10 +72,12 @@ impl Kept {
         let usage = record.usage?;
         let cores = usage.cores_peak?;
         let is_explained = record.conditions.is_none_or(|worst| {
-            let load = worst.load.unwrap_or(0.0);
-            // A build daemon or Docker does work that is not measured, but the machine feels it.
-            let rise = record.load_before.map_or(0.0, |before| load - before);
-            load <= BUSY * worst.cores as f64 && rise <= cores + UNEXPLAINED
+            explains_load(
+                cores,
+                worst.cores,
+                worst.load.unwrap_or(0.0),
+                record.load_before,
+            )
         });
         Some(Run {
             asked: request.need.clone(),
@@ -93,6 +91,10 @@ impl Kept {
 
     /// How many jobs waited for so long because this one had the machine.
     fn waited_for(&self, record: &Record, at_least: Duration) -> usize {
+        // Only advice about exclusive access includes a count of waiting jobs.
+        if !record.request.need.is_exclusive() {
+            return 0;
+        }
         let (Some(start), Some(end)) = (record.request.granted_at, record.ended_at) else {
             return 0;
         };
@@ -188,17 +190,14 @@ pub fn advice(pool: &Pool, jobs: &Jobs, record: &Record) -> Option<String> {
     let runs: Vec<_> = until_now
         .filter_map(|other| kept.run(other, at_least))
         .collect();
-    let advice = advise(&runs, &pool.settings.policy.capacities)?;
     let waited = kept.waited_for(record, at_least);
-    match advice.kind {
-        // Nothing was lost, and a benchmark is right to do it.
-        Kind::Alone if waited == 0 => None,
-        // Those who know that it does not only wait would hear it every time.
-        Kind::HardlyWorks => None,
-        // The jobs before it show it, and not this one.
-        Kind::AsksForMore | Kind::Alone if !record.origin.as_ref()?.is_whole => None,
-        _ => Some(line(&advice, record, &record.request.folder, waited)),
-    }
+    let advice = for_job(
+        &runs,
+        &pool.settings.policy.capacities,
+        record.origin.as_ref()?.is_whole,
+        waited,
+    )?;
+    Some(line(&advice, record, &record.request.folder, waited))
 }
 
 /// A command in the list of `machine-lock usage`. These fields do not change their names or meanings.
@@ -241,18 +240,16 @@ pub fn rows(pool: &Pool, jobs: &Jobs) -> Vec<Row> {
             .filter_map(|record| Some((*record, kept.run(record, at_least)?)));
         let (measured, runs): (Vec<&Record>, Vec<_>) = runs.unzip();
         let by_call = last.origin.as_ref().is_some_and(|own| own.by_call);
-        // If it asks for something else by now, or a rule does, nobody knows yet how that goes.
-        let is_as_now = runs
-            .first()
-            .is_some_and(|run| run.asked == last.request.need && run.by_call == by_call);
-        let advice = is_as_now.then(|| advise(&runs, &pool.settings.policy.capacities));
         let waited = measured
             .first()
             .map_or(0, |record| kept.waited_for(record, at_least));
-        // One job alone is only worth a word if it was in somebody's way.
-        let advice = advice.flatten().filter(|advice| {
-            advice.kind != Kind::Alone || waited > 0 || advice.earlier + 1 >= ENOUGH
-        });
+        let advice = for_usage(
+            &runs,
+            &pool.settings.policy.capacities,
+            &last.request.need,
+            by_call,
+            waited,
+        );
         let own = records
             .iter()
             .filter(|record| !kept.outer.contains(&record.id()));

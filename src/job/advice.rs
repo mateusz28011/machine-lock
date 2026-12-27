@@ -12,13 +12,17 @@ use crate::options::{Amount, Need, SLOTS};
 const CORES: &str = "cores";
 const MEMORY: &str = "memory";
 /// So many jobs in a row have to show the same.
-pub const ENOUGH: usize = 3;
+const ENOUGH: usize = 3;
 /// Who asks for this many times what it uses, asks for far too much.
 const FAR_LESS: f64 = 2.0;
 /// Who uses this many times what it was told to, uses far too much.
 const FAR_MORE: f64 = 1.5;
 /// With fewer cores than this a command only waits, maybe for work that others do for it.
 const HARDLY_ANY: f64 = 0.5;
+/// With this many runnable processes per core, a job may have needed more than it got.
+const BUSY: f64 = 1.5;
+/// If the load rises by this much beyond what the job used, other processes may be doing its work.
+const UNEXPLAINED: f64 = 1.0;
 
 /// A job that passed.
 #[derive(Clone, Debug)]
@@ -59,6 +63,47 @@ pub enum Kind {
     HardlyWorks,
 }
 
+/// Whether the machine was quiet enough and the job accounts for the change in load.
+pub fn explains_load(used: f64, cores: u64, load: f64, before: Option<f64>) -> bool {
+    let rise = before.map_or(0.0, |before| load - before);
+    load <= BUSY * cores as f64 && rise <= used + UNEXPLAINED
+}
+
+/// A single answer only recommends giving up exclusive access if other jobs waited for it.
+pub fn for_job(
+    runs: &[Run],
+    capacities: &BTreeMap<String, u64>,
+    is_whole: bool,
+    waited: usize,
+) -> Option<Advice> {
+    let advice = advise(runs, capacities)?;
+    match advice.kind {
+        Kind::Alone if waited == 0 => None,
+        // The user would see this caveat on every run.
+        Kind::HardlyWorks => None,
+        // Earlier jobs may show that the full command needs less. This job did only part of it.
+        Kind::AsksForMore | Kind::Alone if !is_whole => None,
+        _ => Some(advice),
+    }
+}
+
+/// The report can mention repeated exclusive use without waiting peers. It needs measurements
+/// under the latest request, even if the latest run itself was too short to measure.
+pub fn for_usage(
+    runs: &[Run],
+    capacities: &BTreeMap<String, u64>,
+    asked: &Need,
+    by_call: bool,
+    waited: usize,
+) -> Option<Advice> {
+    let latest = runs.first()?;
+    if latest.asked != *asked || latest.by_call != by_call {
+        return None;
+    }
+    let advice = advise(runs, capacities)?;
+    (advice.kind != Kind::Alone || waited > 0 || advice.earlier + 1 >= ENOUGH).then_some(advice)
+}
+
 /// Whole units with room for what was used. A little more than a whole number is that number.
 fn room_for(used: f64) -> u64 {
     (used - 0.05).ceil().max(1.0) as u64
@@ -88,7 +133,7 @@ fn most(numbers: impl Iterator<Item = f64>) -> f64 {
 
 /// `runs` are all that are known of one command, the last one first. `capacities` say how much there is
 /// of each resource.
-pub fn advise(runs: &[Run], capacities: &BTreeMap<String, u64>) -> Option<Advice> {
+fn advise(runs: &[Run], capacities: &BTreeMap<String, u64>) -> Option<Advice> {
     let asked = &runs.first()?.asked;
     if asked.is_nothing() {
         return None;

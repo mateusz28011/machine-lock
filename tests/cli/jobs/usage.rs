@@ -285,6 +285,9 @@ fn what_was_measured_before_a_rule_changed_does_not_change_it_back() {
 fn a_job_that_had_the_machine_alone_hears_of_it_only_if_others_waited() {
     let place = twelve_cores();
     assert_eq!(after(&place, &["--exclusive"], &[1.1; 3]), None);
+    let list = place.ask(&["usage"]);
+    assert!(list.contains("It had the machine alone"), "{list}");
+    assert!(!list.contains("while 1 job waited"), "{list}");
     let start = place.job_record(3)["request"]["granted_at"]
         .as_u64()
         .unwrap();
@@ -424,6 +427,8 @@ fn what_proves_nothing_is_left_out() {
     assert!(advice(&place, 3).is_some());
     place.set("answer.advise_after", "none");
     assert_eq!(advice(&place, 3), None);
+    let list = place.ask(&["usage"]);
+    assert!(list.contains("write --use cores=1 for"), "{list}");
 }
 
 #[test]
@@ -473,7 +478,7 @@ fn the_list_has_a_line_for_each_command() {
         });
     }
     let options = ["--use", "cores=2", "--label", "the nightly"];
-    after(&place, &options, &[0.1; 3]);
+    assert_eq!(after(&place, &options, &[0.1; 3]), None);
     let text = place.ask(&["usage"]);
     let lines: Vec<_> = text.lines().collect();
     assert_eq!(lines.len(), 5, "{text}");
