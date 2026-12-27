@@ -300,3 +300,17 @@ fn a_number_of_jobs_that_the_caller_set_stays() {
     .succeed();
     assert_eq!(place.told("inner", "MACHINE_LOCK_JOBS"), "3");
 }
+
+#[test]
+fn an_inner_call_may_only_reuse_paths_reserved_by_the_outer_call() {
+    let place = Place::new();
+    let outer = &["--lock-path", "out"];
+    nested(&place, outer, &["--lock-path", "./out"], "same").succeed();
+    let mut extra = nested(&place, outer, &["--lock-path", "other"], "extra");
+    extra.exit_with(2);
+    assert!(
+        extra.messages.contains("add --lock-path"),
+        "{}",
+        extra.messages
+    );
+}

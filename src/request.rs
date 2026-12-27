@@ -40,6 +40,7 @@ pub struct Request {
     /// How long it may run if it is a job.
     pub run_limit: Sourced<Option<Duration>>,
     pub only_now: bool,
+    pub lock_paths: Vec<String>,
     label: Option<String>,
     /// Whether the rule of a project asks for it, which can name things that nobody has set up here.
     pub is_of_project: bool,
@@ -114,6 +115,14 @@ impl Request {
         } else {
             None
         };
+        // A more specific rule may add another output directory without dropping a shared lock.
+        let paths: Vec<_> = places()
+            .flat_map(|(_, options)| options.lock_paths.iter().cloned())
+            .collect();
+        if !paths.is_empty() && need.value.is_nothing() {
+            return Err("--lock-path needs a place in the queue; leave out --use none".into());
+        }
+        let lock_paths = crate::path_lock::resolve(folder, &paths)?;
         let priority = resolve(places(), |options| options.priority, || 0);
         let timeout = resolve(places(), |options| options.timeout, || settings.timeout);
         let run_limit = resolve(places(), |options| options.run_limit, || settings.run_limit);
@@ -123,6 +132,7 @@ impl Request {
             priority,
             timeout,
             run_limit,
+            lock_paths,
             only_now: places().any(|(_, options)| options.only_now),
             label: label.map(|label| label.chars().take(LONGEST_LABEL).collect()),
             is_of_project,
@@ -137,6 +147,19 @@ impl Request {
         })
     }
 
+    pub fn folder(&self) -> &str {
+        &self.folder
+    }
+
+    pub fn apply_budget(&mut self, need: Need, source: String) {
+        if !self.need.is_explicit() {
+            self.need = Sourced {
+                value: need,
+                source: Some(source),
+            };
+        }
+    }
+
     pub fn numbers_around(&self) -> Vec<u64> {
         self.around.iter().map(|record| record.id).collect()
     }
@@ -148,6 +171,7 @@ impl Request {
             state: State::Waiting,
             need: self.need.value.clone(),
             priority: self.priority.value,
+            lock_paths: self.lock_paths.clone(),
             passed: 0,
             project: self.project.clone(),
             folder: self.folder.clone(),

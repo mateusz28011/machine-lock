@@ -325,6 +325,7 @@ pub const RUN_LIMIT: &str = "--run-limit";
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Options {
     pub need: Option<Need>,
+    pub lock_paths: Vec<String>,
     pub priority: Option<i64>,
     /// `Some(None)` is an explicit "no limit".
     pub timeout: Option<Option<Duration>>,
@@ -341,6 +342,13 @@ impl Options {
         let wrong = |error: String| format!("{name}: {error}");
         match name {
             "--exclusive" => self.add(Need::Exclusive)?,
+            "--lock-path" => {
+                let path = given.value("a path")?;
+                if path.is_empty() {
+                    return Err("--lock-path needs a nonempty path".to_owned());
+                }
+                self.lock_paths.push(path);
+            }
             "--use" => {
                 let amounts = parse_amounts(&given.value("a resource, such as cores=4")?);
                 self.add(Need::Use(amounts.map_err(wrong)?))?;
@@ -469,6 +477,7 @@ mod tests {
         let text = "--priority -3 --timeout=90s --label nightly --try --run-limit 1h";
         let expected = Options {
             need: None,
+            lock_paths: Vec::new(),
             priority: Some(-3),
             timeout: Some(Some(Duration::from_secs(90))),
             run_limit: Some(Some(Duration::from_secs(3600))),

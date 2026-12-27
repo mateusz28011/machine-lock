@@ -19,7 +19,11 @@ pub const ADVISE_AFTER: Duration = Duration::from_secs(30);
 const MEMORY: &str = "memory";
 
 /// The settings with a fixed name. Resources and commands have the names that people give them.
-const KNOWN: [(&str, &str); 18] = [
+const KNOWN: [(&str, &str); 22] = [
+    ("pressure", "min_free_memory"),
+    ("adaptive", "enabled"),
+    ("adaptive", "min_samples"),
+    ("adaptive", "headroom"),
     ("queue", "order"),
     ("queue", "backfill"),
     ("queue", "max_passed"),
@@ -63,6 +67,10 @@ impl Machine {
 pub struct Settings {
     machine: Machine,
     pub policy: Policy,
+    pub min_free_memory: u64,
+    pub adaptive_enabled: bool,
+    pub adaptive_min_samples: usize,
+    pub adaptive_headroom: f64,
     pub need: Need,
     pub timeout: Option<Duration>,
     /// How long a call of `run` or `wait` lasts before it answers that the job goes on.
@@ -110,7 +118,12 @@ impl Settings {
         let capacity = |name: &str| (name.to_owned(), machine.amount(name).unwrap_or(1));
         Settings {
             machine,
+            min_free_memory: 0,
+            adaptive_enabled: false,
+            adaptive_min_samples: 5,
+            adaptive_headroom: 1.25,
             policy: Policy {
+                memory_pressure: None,
                 capacities: auto.iter().chain(&["gpu"]).map(|n| capacity(n)).collect(),
                 order: Order::Arrival,
                 backfill: true,
@@ -213,6 +226,22 @@ impl Settings {
             ("commands", _) => {
                 let rule = value.as_str().ok_or("must be options in quotes")?;
                 self.commands.push(Rule::parse(key, rule)?);
+            }
+            ("pressure", "min_free_memory") => self.min_free_memory = bytes(value)?,
+            ("adaptive", "enabled") => {
+                self.adaptive_enabled = value.as_bool().ok_or("must be true or false")?;
+            }
+            ("adaptive", "min_samples") => {
+                self.adaptive_min_samples = usize::try_from(whole(value)?)
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or("must be at least 1")?;
+            }
+            ("adaptive", "headroom") => {
+                self.adaptive_headroom = above_zero(value)?;
+                if self.adaptive_headroom < 1.0 {
+                    return Err("must be at least 1".into());
+                }
             }
             ("queue", "order") => {
                 self.policy.order = match value.as_str() {
@@ -385,6 +414,10 @@ impl Settings {
         share.min(cores).min(by_memory).max(1)
     }
 
+    pub fn has_custom_need(&self) -> bool {
+        self.given.contains("defaults.use")
+    }
+
     /// Every setting in use.
     pub fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
@@ -400,6 +433,10 @@ impl Settings {
             Order::Fair => "fair",
         };
         let values = [
+            json!(self.min_free_memory),
+            json!(self.adaptive_enabled),
+            json!(self.adaptive_min_samples),
+            json!(self.adaptive_headroom),
             json!(order),
             json!(self.policy.backfill),
             max_passed,
@@ -477,6 +514,29 @@ fn limit(value: &Value) -> Result<Option<Duration>, String> {
     parse_limit(text).map_err(|error| format!("is wrong: {error}"))
 }
 
+/// Whole bytes or an explicitly sized amount. Report in bytes for stable JSON.
+fn bytes(value: &Value) -> Result<u64, String> {
+    if value.is_integer() {
+        return whole(value);
+    }
+    let text = value.as_str().unwrap_or_default();
+    for (suffix, scale) in [
+        ("MiB", 1 << 20),
+        ("GiB", 1 << 30),
+        ("MB", 1_000_000),
+        ("GB", 1_000_000_000),
+    ] {
+        if let Some(number) = text.strip_suffix(suffix) {
+            return number
+                .parse::<u64>()
+                .ok()
+                .and_then(|n| n.checked_mul(scale))
+                .ok_or_else(|| "must fit in a whole number of bytes, e.g. 4GB".into());
+        }
+    }
+    Err("must be bytes or a whole amount with MB, GB, MiB or GiB".into())
+}
+
 fn above_zero(value: &Value) -> Result<f64, String> {
     let whole = value.as_integer().map(|number| number as f64);
     let number = value.as_float().or(whole);
@@ -544,6 +604,33 @@ mod tests {
     }
 
     #[test]
+    fn optional_budgets_are_validated_before_the_settings_are_saved() {
+        let settings = Settings::built_in(LAPTOP);
+        for (name, value) in [
+            ("pressure.min_free_memory", "4GB"),
+            ("pressure.min_free_memory", "512MiB"),
+            ("pressure.min_free_memory", "0"),
+            ("adaptive.enabled", "true"),
+            ("adaptive.min_samples", "1"),
+            ("adaptive.headroom", "1.25"),
+        ] {
+            let (text, _) = settings.change("", name, value).unwrap();
+            let changed = Settings::parse(&text, LAPTOP).unwrap();
+            assert!(changed.given.contains(name));
+        }
+        for (name, value) in [
+            ("pressure.min_free_memory", "4XB"),
+            ("pressure.min_free_memory", "18446744073709551615GB"),
+            ("adaptive.enabled", "yes"),
+            ("adaptive.min_samples", "0"),
+            ("adaptive.headroom", "0.5"),
+            ("adaptive.headroom", "nan"),
+        ] {
+            assert!(settings.change("", name, value).is_err(), "{name} {value}");
+        }
+    }
+
+    #[test]
     fn an_empty_file_leaves_the_defaults() {
         let settings = Settings::parse("", LAPTOP).unwrap();
         for (name, value) in [
@@ -552,6 +639,10 @@ mod tests {
             ("resources.memory", "64"),
             ("resources.gpu", "1"),
             ("queue.order", "\"arrival\""),
+            ("pressure.min_free_memory", "0"),
+            ("adaptive.enabled", "false"),
+            ("adaptive.headroom", "1.25"),
+            ("adaptive.min_samples", "5"),
             ("queue.backfill", "true"),
             ("queue.max_passed", "5"),
             ("defaults.use", "\"slots=1\""),

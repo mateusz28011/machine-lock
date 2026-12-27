@@ -10,6 +10,8 @@ mod documents;
 mod hook;
 mod inside;
 mod jobs;
+mod path_locks;
+mod pressure;
 mod processes;
 mod queue;
 mod resources;

@@ -58,9 +58,13 @@ counts.
 | Jobs wait for a slot, and each uses little of the machine | `--use cores=N` with the number under `used at most`, rounded up |
 | Side by side everything crawls, or the memory runs out | `--use cores=N,memory=N` for the big ones |
 | A result is a time, or a test fails only beside others | `--exclusive` for that command alone |
-| Two commands fight over a port, a device, a licence or a folder that both install into | `machine-lock set resources.simulator 1`, then `--use slots=1,simulator=1` for both |
-| Two builds use one build folder, such as `target` or `.next` | `machine-lock set resources.web-build 1`, then `--use slots=1,web-build=1` for both |
+| Two commands fight over a port, a device, a licence | `machine-lock set resources.simulator 1`, then `--use slots=1,simulator=1` for both |
+| Two builds use one build folder, such as `target` or `.next` | `--lock-path target` or `--lock-path .next` on every writer |
 | Containers fill the memory of the machine that Docker runs in | `machine-lock set resources.docker 8` for the GB that it has, then `--use cores=2,docker=3` |
+
+To pause new load below 4 GB available, set `pressure.min_free_memory` to `4GB`. Zero turns it off.
+To learn from repeated measured runs, set `adaptive.enabled` to `true`. The defaults are
+`adaptive.min_samples = 5` and `adaptive.headroom = 1.25`. An explicit budget wins.
 
 A command that must never run beside the queue needs a rule in any case, if only `--use slots=1`: the hook of
 the machine-lock plugin refuses what has a rule and is started without `machine-lock`, and lets everything

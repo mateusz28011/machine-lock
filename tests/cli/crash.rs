@@ -145,10 +145,10 @@ fn what_a_newer_version_wrote_into_a_record_stays() {
 fn a_pool_of_a_newer_version_is_refused() {
     let place = Place::new();
     place.start(&[], "go", "first").succeed();
-    fs::write(place.pool.join("version"), "2\n").unwrap();
+    fs::write(place.pool.join("version"), "3\n").unwrap();
     for args in [&["status"][..], &["set", "slots", "9"], &["some-program"]] {
         let errors = place.refused(args, 2);
-        assert!(errors.contains("it is of version 2"), "{errors}");
+        assert!(errors.contains("it is of version 3"), "{errors}");
     }
     fs::write(place.pool.join("version"), "1\n").unwrap();
     fs::write(place.pool.join("settings.toml"), "version = 2\n").unwrap();
@@ -330,4 +330,20 @@ mod stopped {
         place.let_go("first", first);
         assert!(!place.has("asleep", "started"));
     }
+}
+
+#[test]
+fn old_waiters_can_finish_before_the_pool_excludes_legacy_schedulers() {
+    let place = Place::with("slots 2");
+    let version = place.pool.join("version");
+    fs::write(&version, "1\n").unwrap();
+    let old = record(1, "waiting", json!({"use":{"slots":1}}));
+    let lease = plant(&place, 1, Some(&old.to_string()));
+    let error = place.refused(&["--lock-path", "out", "never"], 2);
+    assert!(error.contains("old queue"), "{error}");
+    assert_eq!(fs::read_to_string(&version).unwrap().trim(), "1");
+    drop(lease);
+    let holder = place.hold(&["--lock-path", "out"], "holder");
+    assert_eq!(fs::read_to_string(&version).unwrap().trim(), "2");
+    place.let_go("holder", holder);
 }

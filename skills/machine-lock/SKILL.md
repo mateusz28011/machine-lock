@@ -49,8 +49,12 @@ a null `id`. Read `reason` and correct the call.
   environment, as a share of the machine. Others, such as make, Ninja, Jest, Vitest, Playwright and Gradle, need
   it as an argument: `machine-lock run sh -c 'make -j"$MACHINE_LOCK_JOBS"'`.
 - **Several steps** that belong together are one job: `machine-lock run sh -c 'make && make test'`.
-- **Two builds in one build folder**, such as Cargo's `target` or `.next`, wait for each other or break each
-  other: start the second when the first has ended.
+- **Shared build folder.** Give every writer the same exact path, as in
+  `machine-lock run --lock-path target cargo test`. Repeat for more paths. Nested calls share the
+  outer locks. A parent path does not lock its children.
+- **Low available RAM.** If `pressure.min_free_memory` is set, leave a waiting job in the queue.
+  With `adaptive.enabled`, check learned reservations with `machine-lock explain cargo test`.
+  Explicit resource requests take precedence. Both features are off by default.
 - **A server that a test needs** starts and ends inside the job of the test. As a job of its own it
   keeps its place, and an `--exclusive` test waits for it forever.
 - **A script that calls `machine-lock` for its own parts** asks for nothing itself:

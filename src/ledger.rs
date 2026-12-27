@@ -23,9 +23,12 @@ use crate::duration;
 use crate::files::{self, Stamp};
 use crate::record::{Record, State};
 use crate::schedule;
-use crate::settings::{self, Machine, Settings};
+use crate::settings::{Machine, Settings};
 use crate::setup;
 use crate::system;
+
+// Older schedulers cannot enforce path locks or memory pressure.
+const POOL_VERSION: i64 = 2;
 
 /// How old the last pass may be before a waiting command makes one.
 const PASS_EVERY: Duration = Duration::from_secs(1);
@@ -38,6 +41,7 @@ const SHORTEST_WAIT: u64 = 1000;
 
 /// The right to change the pool, until it is dropped.
 pub struct Mutex {
+    version: Option<i64>,
     file: File,
     _not_now: system::NotStoppedByTerminal,
 }
@@ -121,18 +125,21 @@ impl Ledger {
         self.mutex_file().exists()
     }
 
-    pub fn check_version(&self) -> Result<(), String> {
+    pub fn check_version(&self) -> Result<Option<i64>, String> {
         let text = match files::read(&self.directory.join("version")) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             result => result.map_err(self.cannot("read the version of"))?,
         };
-        match text.trim().parse() {
-            Ok(version) if version > settings::VERSION => Err(format!(
-                "cannot use the pool {}: {}",
-                self.directory.display(),
-                settings::too_new(version)
+        match text.trim().parse::<i64>() {
+            Ok(version) if version > POOL_VERSION => Err(format!(
+                "cannot use the pool {}: it is of version {version}, and this machine-lock knows {POOL_VERSION}; update it",
+                self.directory.display()
             )),
-            _ => Ok(()),
+            Ok(version) => Ok(Some(version)),
+            Err(_) => Err(format!(
+                "invalid pool version in {}",
+                self.directory.display()
+            )),
         }
     }
 
@@ -145,8 +152,11 @@ impl Ledger {
     }
 
     pub fn settings(&self) -> Result<Settings, String> {
-        Settings::parse(&self.settings_text()?, machine())
-            .map_err(|error| format!("cannot use {}: {error}", self.settings_file().display()))
+        let mut settings = Settings::parse(&self.settings_text()?, machine())
+            .map_err(|error| format!("cannot use {}: {error}", self.settings_file().display()))?;
+        // Each pass samples once. The scheduler uses the same observation to decide and explain.
+        settings.policy.memory_pressure = crate::pressure::blocked(settings.min_free_memory);
+        Ok(settings)
     }
 
     pub fn write_settings(&self, _mutex: &Mutex, text: &str) -> Result<(), String> {
@@ -167,10 +177,10 @@ impl Ledger {
                 let not_now = system::NotStoppedByTerminal::new();
                 if files::try_lock(&file).map_err(self.cannot("lock"))? {
                     let mutex = Mutex {
+                        version: self.check_version()?,
                         file,
                         _not_now: not_now,
                     };
-                    self.check_version()?;
                     // Only for the message below.
                     let _ = write_pid(&mutex.file);
                     return Ok(mutex);
@@ -213,8 +223,15 @@ impl Ledger {
         system::create_shared_directory(&self.requests()).map_err(&cannot)?;
         let mutex = self.lock(PATIENCE)?;
         let version = self.directory.join("version");
-        if !version.exists() {
-            files::replace(&version, &format!("{}\n", settings::VERSION)).map_err(&cannot)?;
+        if mutex.version != Some(POOL_VERSION) {
+            // A legacy waiter still needs to take the mutex to get its place.
+            if mutex.version.is_some() {
+                let (live, problem) = self.records(Some(&mutex))?;
+                if !live.is_empty() || problem.is_some() {
+                    return Err("let the old queue drain before upgrading the pool; check machine-lock status".into());
+                }
+            }
+            files::replace(&version, &format!("{POOL_VERSION}\n")).map_err(&cannot)?;
         }
         Ok(mutex)
     }
@@ -275,6 +292,13 @@ impl Ledger {
 
     fn write_record(&self, _mutex: &Mutex, record: &Record) -> io::Result<()> {
         let text = serde_json::to_string_pretty(record)?;
+        // Leave room for the grant timestamp and pass count on a new request.
+        let reserve = if record.state == State::Waiting {
+            256
+        } else {
+            0
+        };
+        files::check_length(text.len() + reserve)?;
         files::replace(&self.record_file(record.id), &text)
     }
 

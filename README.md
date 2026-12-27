@@ -6,6 +6,7 @@ allow, whichever project, terminal or script started them.
 
     machine-lock run cargo test                     # beside others, as many as there are slots
     machine-lock run --use cores=6 ./gradlew test   # beside others, as long as 6 cores are free
+    machine-lock run --lock-path target cargo test  # one build at a time in this target directory
     machine-lock run --exclusive cargo bench        # with no other load on the machine
     machine-lock status                             # what runs, what waits, and why
 
@@ -143,6 +144,19 @@ to write instead:
 
 `machine-lock usage` shows the same for all commands at once. [What is measured](docs/reference.md#what-a-command-uses)
 
+Give every writer of the same directory the same `--lock-path`. Paths are relative to the command's
+working directory. Repeat the option to reserve several paths together. A parent and its subdirectory
+are different locks. Only commands in this pool that ask for the lock take part.
+
+Two optional settings help when builds compete for RAM or CPU:
+
+    machine-lock set pressure.min_free_memory 4GB   # pause new load below 4 GB available
+    machine-lock set adaptive.enabled true          # learn from successful measured jobs
+
+Both are off by default. After five suitable runs of the same command in the same folder, adaptive
+mode reserves a slot and the measured CPU and memory peaks plus 25%, rounded up. Explicit resource
+requests win. Check the choice with `machine-lock explain cargo test`.
+
 ## Say what the machine has
 
     machine-lock settings                         # every setting, its value and where it comes from
@@ -167,6 +181,8 @@ Without the word `run`, a command keeps your terminal, its input and output, and
 
 ## Good to know
 
+- When upgrading from 0.3.x, let the queue drain and update every caller. The first write upgrades
+  the pool to format 2. Older versions then refuse to use it.
 - It knows only the commands that were started with it.
 - Each user has a queue of their own, unless you [share one](docs/reference.md#the-pool).
 - The command line and the output of a job are written to disk: keep passwords out of both. Nothing limits

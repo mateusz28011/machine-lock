@@ -291,7 +291,14 @@ impl<'a> Search<'a> {
         let rules: Vec<_> = of_project.into_iter().chain(of_pool).collect();
         let says = rules.iter().map(|(rule, file)| {
             let source = format!("\"{}\" in {}", rule.key, file.display());
-            (source, rule.options.clone())
+            let mut options = rule.options.clone();
+            if let Some(folder) = &self.folder {
+                for path in &mut options.lock_paths {
+                    // This folder can differ from the one of the outer command after a cd.
+                    *path = folder.join(&*path).to_string_lossy().into_owned();
+                }
+            }
+            (source, options)
         });
         let mut needs = rules.iter().filter(|(rule, _)| rule.options.need.is_some());
         let rule = needs.next();

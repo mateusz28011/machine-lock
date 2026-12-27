@@ -22,6 +22,8 @@ pub enum Order {
 
 #[derive(Clone, Debug)]
 pub struct Policy {
+    /// A snapshot taken outside the scheduler, refreshed on every queue pass.
+    pub memory_pressure: Option<String>,
     pub capacities: BTreeMap<String, u64>,
     pub order: Order,
     /// Whether a command that fits may pass an earlier one that does not fit yet.
@@ -143,11 +145,16 @@ impl Policy {
         named.chain(share)
     }
 
-    fn compete(&self, a: &Need, b: &Need) -> bool {
+    fn compete(&self, first: &Record, second: &Record) -> bool {
+        let (a, b) = (&first.need, &second.need);
         let is_wanted = |name: &str| self.takes(b).any(|other| other.name == name);
         (a.is_exclusive() && b.is_load())
             || (b.is_exclusive() && a.is_load())
             || self.takes(a).any(|own| is_wanted(own.name))
+            || first
+                .lock_paths
+                .iter()
+                .any(|path| second.lock_paths.contains(path))
     }
 
     /// What a command inside of one with this need can ask for: also its share of the cores, as far as
@@ -318,6 +325,15 @@ fn paused<'a>(need: &'a Need, policy: &Policy) -> Option<&'a str> {
     names.find(|name| is_zero(name))
 }
 
+fn pause_reason(need: &Need, policy: &Policy) -> Option<String> {
+    match paused(need, policy) {
+        Some(SLOTS) => Some("the queue is paused: slots is set to 0".into()),
+        Some(name) => Some(format!("{name} is set to 0")),
+        None if need.is_load() => policy.memory_pressure.clone(),
+        None => None,
+    }
+}
+
 /// What the running commands have.
 #[derive(Default)]
 struct Usage<'a> {
@@ -327,6 +343,7 @@ struct Usage<'a> {
     /// In parts, see `Policy::quantity`.
     units: BTreeMap<&'a str, u128>,
     whole: BTreeSet<&'a str>,
+    paths: BTreeSet<&'a str>,
 }
 
 impl<'a> Usage<'a> {
@@ -410,21 +427,30 @@ struct Barrier<'a> {
     exclusive: bool,
     load: bool,
     names: BTreeSet<&'a str>,
+    paths: BTreeSet<&'a str>,
 }
 
 impl<'a> Barrier<'a> {
-    fn add(&mut self, need: &'a Need, policy: &Policy) {
+    fn add(&mut self, record: &'a Record, policy: &Policy) {
+        let need = &record.need;
+        self.paths
+            .extend(record.lock_paths.iter().map(String::as_str));
         self.load |= need.is_load();
         self.exclusive |= need.is_exclusive();
         self.names.extend(policy.takes(need).map(|take| take.name));
     }
 
     /// The same question as `Policy::compete`, asked of all of them at once.
-    fn stops(&self, need: &Need, policy: &Policy) -> bool {
+    fn stops(&self, record: &Record, policy: &Policy) -> bool {
+        let need = &record.need;
         let mut names = policy.takes(need).map(|take| take.name);
         (need.is_exclusive() && self.load)
             || (self.exclusive && need.is_load())
             || names.any(|name| self.names.contains(name))
+            || record
+                .lock_paths
+                .iter()
+                .any(|path| self.paths.contains(path.as_str()))
     }
 }
 
@@ -477,6 +503,9 @@ impl<'a> Queue<'a> {
     fn run(&mut self, record: &'a Record, need: &'a Need) {
         self.running.push((record, need));
         self.usage.add(need, self.policy);
+        self.usage
+            .paths
+            .extend(record.lock_paths.iter().map(String::as_str));
         *self.load.entry(&record.project).or_default() += 1;
     }
 
@@ -528,14 +557,21 @@ impl<'a> Queue<'a> {
         for (place, waiter) in self.waiting.iter().enumerate() {
             let need = &waiter.record.need;
             // It waits for a decision of the owner, so it holds nobody else back meanwhile.
-            if paused(need, self.policy).is_some() {
+            if pause_reason(need, self.policy).is_some() {
                 continue;
             }
-            if !barrier.stops(need, self.policy) && self.usage.has_room_for(need, self.policy) {
+            if !barrier.stops(waiter.record, self.policy)
+                && !waiter
+                    .record
+                    .lock_paths
+                    .iter()
+                    .any(|path| self.usage.paths.contains(path.as_str()))
+                && self.usage.has_room_for(need, self.policy)
+            {
                 return Some(place);
             }
             if self.stops_later_ones(waiter) {
-                barrier.add(need, self.policy);
+                barrier.add(waiter.record, self.policy);
             }
         }
         None
@@ -551,8 +587,8 @@ impl<'a> Queue<'a> {
         for (index, waiter) in self.waiting.iter_mut().enumerate() {
             let came_first = waiter.record.id < granted.id || index < place;
             if came_first
-                && self.policy.compete(&waiter.record.need, &granted.need)
-                && paused(&waiter.record.need, self.policy).is_none()
+                && self.policy.compete(waiter.record, granted)
+                && pause_reason(&waiter.record.need, self.policy).is_none()
             {
                 waiter.passed = waiter.passed.saturating_add(1);
             }
@@ -563,15 +599,15 @@ impl<'a> Queue<'a> {
     }
 
     fn explain(&self, place: usize) -> Waiting {
-        let need = &self.waiting[place].record.need;
+        let record = self.waiting[place].record;
         let earlier: Vec<_> = self.waiting[..place]
             .iter()
             .filter(|other| {
-                self.policy.compete(need, &other.record.need)
-                    && paused(&other.record.need, self.policy).is_none()
+                self.policy.compete(record, other.record)
+                    && pause_reason(&other.record.need, self.policy).is_none()
             })
             .collect();
-        let (blocked_on, blocked_by) = self.reason(need, &earlier);
+        let (blocked_on, blocked_by) = self.reason(record, &earlier);
         Waiting {
             ahead: earlier.len(),
             blocked_on,
@@ -579,13 +615,10 @@ impl<'a> Queue<'a> {
         }
     }
 
-    fn reason(&self, need: &Need, earlier: &[&Waiter]) -> (String, Vec<Blocker>) {
-        if let Some(name) = paused(need, self.policy) {
-            let text = match name {
-                SLOTS => "the queue is paused: slots is set to 0".to_owned(),
-                _ => format!("{name} is set to 0"),
-            };
-            return (text, Vec::new());
+    fn reason(&self, record: &Record, earlier: &[&Waiter]) -> (String, Vec<Blocker>) {
+        let need = &record.need;
+        if let Some(reason) = pause_reason(need, self.policy) {
+            return (reason, Vec::new());
         }
         let running_with = |is_in_the_way: &dyn Fn(&Need) -> bool| -> Vec<Blocker> {
             let running = self.running.iter();
@@ -602,6 +635,20 @@ impl<'a> Queue<'a> {
         }
         let mut texts = Vec::new();
         let mut by = BTreeSet::new();
+        for path in &record.lock_paths {
+            if self.usage.paths.contains(path.as_str()) {
+                texts.push(format!("locked path {path}"));
+                by.extend(
+                    self.running
+                        .iter()
+                        .filter(|(other, _)| other.lock_paths.contains(path))
+                        .map(|(other, _)| Blocker {
+                            id: other.id,
+                            since: other.granted_at,
+                        }),
+                );
+            }
+        }
         if need.is_exclusive() && self.usage.loading > 0 {
             texts.push("needs the machine alone".to_owned());
             by.extend(running_with(&Need::is_load));
@@ -640,6 +687,7 @@ mod tests {
             panic!("resources, not {resources}");
         };
         let mut policy = Policy {
+            memory_pressure: None,
             capacities: BTreeMap::new(),
             order: Order::Arrival,
             backfill: false,
@@ -681,6 +729,7 @@ mod tests {
                     _ => panic!("no state {state}"),
                 },
                 need: parse_need(need).unwrap(),
+                lock_paths: Vec::new(),
                 priority: 0,
                 passed: 0,
                 project: "one".into(),
@@ -733,6 +782,47 @@ mod tests {
 
     /// What it shows, resources, settings, commands, what starts, who was passed.
     type Start<'a> = (&'a str, &'a str, &'a str, &'a str, &'a [u64], &'a str);
+
+    #[test]
+    fn paths_are_acquired_together_and_share_the_queue_order() {
+        let mut policy = policy("slots=2,cores=4,port=1", "");
+        let mut jobs = records("1 runs cores=1\n2 waits slots=1\n3 waits port=1");
+        jobs[0].lock_paths = vec!["a".into()];
+        jobs[1].lock_paths = vec!["a".into(), "b".into()];
+        jobs[2].lock_paths = vec!["b".into()];
+        assert!(plan(&jobs, &policy).grants.is_empty());
+        let why = waiting(&jobs, &policy);
+        assert_eq!(why[0].1.blocked_on, "locked path a");
+        assert_eq!(why[0].1.blocked_by[0].id, 1);
+        assert_eq!(why[1].1.ahead, 1);
+        policy.backfill = true;
+        let result = plan(&jobs, &policy);
+        assert_eq!(result.grants, [3]);
+        assert_eq!(result.passed[&2], 1);
+        assert_eq!(plan(&jobs[1..], &policy).grants, [2]);
+    }
+
+    #[test]
+    fn an_orphaned_child_keeps_the_path_until_its_lease_ends() {
+        let mut jobs = records("2 runs slots=1 inside=1:slots=1\n3 waits slots=1");
+        for job in &mut jobs {
+            job.lock_paths = vec!["build".into()];
+        }
+        let policy = policy("slots=2", "");
+        assert!(plan(&jobs, &policy).grants.is_empty());
+        assert_eq!(plan(&jobs[1..], &policy).grants, [3]);
+    }
+
+    #[test]
+    fn memory_pressure_only_holds_back_load_and_clears_on_the_next_pass() {
+        let mut policy = policy("slots=2,port=1", "");
+        let jobs = records("1 waits exclusive\n2 waits slots=1\n3 waits port=1");
+        policy.memory_pressure = Some("low memory".into());
+        assert_eq!(plan(&jobs, &policy).grants, [3]);
+        assert_eq!(waiting(&jobs, &policy)[0].1.blocked_on, "low memory");
+        policy.memory_pressure = None;
+        assert_eq!(plan(&jobs, &policy).grants, [1, 3]);
+    }
 
     #[test]
     fn what_starts() {

@@ -83,7 +83,7 @@ fn read_all(file: File, length: u64) -> io::Result<String> {
         .map_err(|_| io::Error::new(ErrorKind::InvalidData, "it is no text in UTF-8"))
 }
 
-fn check_length(length: usize) -> io::Result<()> {
+pub fn check_length(length: usize) -> io::Result<()> {
     if length as u64 > LONGEST {
         return Err(io::Error::other("it is larger than 1 MB"));
     }

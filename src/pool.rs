@@ -125,6 +125,9 @@ impl Pool {
             folder,
         )?;
         request.around = self.around()?;
+        if self.settings.adaptive_enabled {
+            crate::job::adaptive::apply(self, &mut request);
+        }
         Ok(request)
     }
 
@@ -155,6 +158,16 @@ impl Pool {
         let Some(outer) = outer else {
             return Ok(None);
         };
+        if let Some(path) = request
+            .lock_paths
+            .iter()
+            .find(|path| !outer.lock_paths.contains(path))
+        {
+            return Err(format!(
+                "command {} has no lock on {path}; add --lock-path to the outer command",
+                outer.id
+            ));
+        }
         let has = self.settings.policy.holds(&outer.need);
         if request.fits_in(&has) {
             return Ok(Some(outer));
@@ -235,7 +248,14 @@ impl Pool {
     ) -> Result<Held, String> {
         // What asks for nothing has no share, and what it starts gets its own.
         let has_a_share = !request.need.value.is_nothing() || inside.is_some();
+        // An inner job can outlive its parent. Its lease then protects all the parent's locks.
+        let inherited = inside
+            .as_ref()
+            .and_then(|outer| request.around.iter().find(|record| record.id == outer.id));
         let running = |id| Record {
+            lock_paths: inherited
+                .map(|record| record.lock_paths.clone())
+                .unwrap_or_default(),
             state: State::Running,
             granted_at: Some(now()),
             without_place: Some(reason.to_owned()),
@@ -375,6 +395,9 @@ impl Pool {
         }
         // A command may have ended without a pass, and then others would start first.
         for record in &mut records {
+            if let Some(passed) = plan.passed.get(&record.id) {
+                record.passed = *passed;
+            }
             if plan.grants.contains(&record.id) {
                 record.state = State::Running;
             } else if plan.refused.contains_key(&record.id) {
@@ -756,6 +779,21 @@ mod tests {
         let options = Options::parse(options).unwrap();
         let words = ["program".to_owned()];
         pool.resolve(&options, &words, pool.directory()).unwrap()
+    }
+
+    #[test]
+    fn oversized_paths_cannot_leave_an_unreadable_live_request() {
+        let pool = pool("huge-paths", "");
+        let mut huge = request(&pool, "");
+        huge.lock_paths = vec!["x".repeat(1024 * 1024)];
+        assert!(
+            pool.enqueue(&huge)
+                .err()
+                .unwrap()
+                .contains("larger than 1 MB")
+        );
+        assert!(pool.try_now(&request(&pool, "")).unwrap().is_ok());
+        fs::remove_dir_all(pool.directory()).unwrap();
     }
 
     #[test]

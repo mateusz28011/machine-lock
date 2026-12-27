@@ -65,6 +65,76 @@ fn write_rule(place: &Place, words: &str, options: &str) -> String {
 }
 
 #[test]
+fn adaptive_budgets_need_enough_reliable_runs_for_the_same_command_and_folder() {
+    let place = twelve_cores();
+    let words = place.helper("go", "job");
+    let explain = |folder: &std::path::Path, options: &[&str], extra: Option<&str>| {
+        let output = place
+            .tool()
+            .current_dir(folder)
+            .args(["explain", "run"])
+            .args(options)
+            .args(&words)
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let asks = |text: &str, need: &str| {
+        assert!(text.starts_with(&format!("asks for    {need}  ")), "{text}");
+    };
+    after(&place, &[], &[1.0, 1.1, 1.5, 1.6, 1.9]);
+    asks(&explain(&place.root, &[], None), "slots=1");
+    place.set("adaptive.enabled", "true");
+    let whole = place.job_record(3);
+    let edits: [fn(&mut Value); 4] = [
+        |r: &mut Value| r["usage"]["memory_peak"] = Value::Null,
+        |r: &mut Value| r["conditions"]["load"] = 1e6.into(),
+        |r: &mut Value| r["request"]["around"] = json!([1]),
+        |r: &mut Value| r["result"] = "failed".into(),
+    ];
+    for edit in edits {
+        change(&place, 3, edit);
+        asks(&explain(&place.root, &[], None), "slots=1");
+        change(&place, 3, |r| *r = whole.clone());
+    }
+
+    let text = explain(&place.root, &[], None);
+    asks(&text, "cores=3,memory=2,slots=1");
+    assert!(text.contains("adaptive history, 5 measured jobs"), "{text}");
+    let run = Watcher::new(place.run(&[], "go", "job")).finish();
+    assert_eq!(run.status, Some(0), "{run:?}");
+    assert_eq!(
+        place.job_record(6)["request"]["need"],
+        json!({ "use": { "cores": 3, "memory": 2, "slots": 1 } })
+    );
+    asks(&explain(&place.root, &[], Some("extra")), "slots=1");
+    let other = place.root.join("other");
+    fs::create_dir(&other).unwrap();
+    asks(&explain(&other, &[], None), "slots=1");
+    asks(
+        &explain(&place.root, &["--use", "slots=1"], None),
+        "slots=1",
+    );
+    place.set("adaptive.min_samples", "6");
+    asks(&explain(&place.root, &[], None), "slots=1");
+    place.set("adaptive.min_samples", "5");
+    place.set("adaptive.headroom", "2");
+    place.set("cores", "3");
+    place.set("memory", "1");
+    asks(&explain(&place.root, &[], None), "cores=3,memory=1,slots=1");
+    place.set("slots", "0");
+    asks(&explain(&place.root, &[], None), "slots=1");
+    place.set("slots", "2");
+    place.set("defaults.use", "slots=1");
+    asks(&explain(&place.root, &[], None), "slots=1");
+    place.ask(&["unset", "defaults.use"]);
+    rule(&place, "--use slots=1");
+    asks(&explain(&place.root, &[], None), "slots=1");
+}
+
+#[test]
 fn what_a_job_used_is_measured_with_the_children_that_ended() {
     let place = Place::for_jobs();
     let mut job = Watcher::new(place.run(&["--json"], "work", "job"));

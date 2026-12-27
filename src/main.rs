@@ -10,7 +10,9 @@ mod ledger;
 mod limited;
 mod options;
 mod owner;
+mod path_lock;
 mod pool;
+mod pressure;
 mod project;
 mod record;
 mod report;
@@ -48,8 +50,7 @@ usage: machine-lock [run] [options] [--] <command> [args...]
 Everything else is in `machine-lock --help`.";
 
 const HELP: &str = "\
-machine-lock is the queue for the heavy commands of everybody on this machine. As many run at once as
-there is room for. Put it in front of builds, tests and benchmarks.
+machine-lock queues builds, tests and benchmarks from all projects on this machine.
 
   machine-lock run [options] <command>   run it as a job, and print a short result when it has ended
   machine-lock wait ID                   the result of a job, if the call of `run` was cut off
@@ -70,6 +71,7 @@ wait ID`. If the ID is lost: `machine-lock status --recent`. A job ends with the
 
 Options, with or without `run`:
   --use NAME[=N],...    what it needs, such as cores=4,memory=8. Who names cores takes no slot
+  --lock-path PATH      reserve this exact path in the pool while running. Repeat for more paths
   --all NAME            all there is of one resource
   --use none            no room at all, for a script whose parts ask with machine-lock themselves
   --exclusive           no other load on the machine, for benchmarks. Without any of these the
@@ -103,6 +105,10 @@ Edits that would make settings.toml larger than 1 MiB leave it unchanged.
 
   resources.NAME       how much there is: of slots, cores, memory (in GB), gpu, or any other name.
                        The first three can be auto. `machine-lock set slots 0` pauses the queue
+  pressure.min_free_memory  pause new load below this much available RAM (4GB, 512MiB or bytes, 0 off)
+  adaptive.enabled      learn cores and memory from past jobs for default requests (false)
+  adaptive.min_samples  how many reliable measurements are needed (5)
+  adaptive.headroom     multiply measured peaks by this factor before rounding up (1.25)
   queue.order          arrival, or fair: first the project with the fewest commands running
   queue.backfill       true: a command that fits may pass an earlier one that does not fit yet
   queue.max_passed     after being passed so often a command is passed no more; none: no limit

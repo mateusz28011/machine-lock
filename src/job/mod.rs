@@ -3,6 +3,7 @@
 //! `run` starts a supervisor, which does everything (see `supervisor`), and from then on only
 //! watches the job's record, as `wait` does. So killing either of them changes nothing for the job.
 
+pub mod adaptive;
 mod advice;
 pub mod answer;
 mod excerpt;
@@ -197,7 +198,13 @@ pub fn run(args: &[OsString]) -> Result<End, String> {
     watch.json = options.json;
     // The supervisor has found the same, and has no way to say it.
     let folder = std::env::current_dir().unwrap_or_default();
-    let request = pool.resolve(&options.common, &crate::texts(&words), &folder);
+    let request = crate::request::Request::resolve(
+        &pool.settings,
+        &pool.settings_file(),
+        &options.common,
+        &crate::texts(&words),
+        &folder,
+    );
     if let Some(note) = request.ok().and_then(|request| request.note) {
         watch.mention(&note);
     }

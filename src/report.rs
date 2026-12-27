@@ -112,6 +112,12 @@ fn line(record: &Record, what: &str, time: String, more: Option<String>) -> Line
         folder(&record.folder),
     );
     let mut rest = format!("{command}  ({folder}, {}", who(record));
+    if !record.lock_paths.is_empty() {
+        rest += &format!(
+            ", lock paths {}",
+            one_line(&record.lock_paths.join(", "), LONGEST_COMMAND)
+        );
+    }
     if record.priority != 0 {
         rest += &format!(", priority {}", record.priority);
     }
@@ -324,10 +330,14 @@ pub fn explain(pool: &Pool, request: &Request, is_inside: bool, now: &str) -> St
         true => "not set, so that what it starts gets its own".to_owned(),
         false => pool.settings.jobs(&request.need.value).to_string(),
     };
+    let paths = match request.lock_paths.is_empty() {
+        true => String::new(),
+        false => format!("\nlock paths  {}", request.lock_paths.join(", ")),
+    };
     let note = request.note.as_ref();
     let note = note.map(|note| format!("\nnote        {note}"));
     format!(
-        "asks for    {}  ({need})\n\
+        "asks for    {}  ({need}){paths}\n\
          priority    {}  ({priority})\n\
          timeout     {}  ({timeout})\n\
          build jobs  {jobs}\n\

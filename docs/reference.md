@@ -21,6 +21,11 @@ runs already does not have the plugin yet. Codex asks once, at its next start, w
 **Update.** `machine-lock update` runs the installer for the folder that the program is in, and `setup` for
 those agents that have the plugin. What runs or waits goes on undisturbed.
 
+Before upgrading from 0.3.x, let running and waiting commands finish and update every caller.
+The first command that creates or opens the queue for writing upgrades an idle pool to format 2
+under its mutex. A busy old pool refuses new submissions until it drains. Older programs refuse
+format 2 because they cannot enforce directory locks or the memory threshold.
+
 **Remove.** Delete the program and the folder of the pool, which `machine-lock settings` names, and call
 `claude plugin uninstall machine-lock`, `codex plugin remove machine-lock@machine-lock` or
 `agy plugin uninstall machine-lock`.
@@ -151,6 +156,7 @@ With or without `run`:
 
 | Option | Meaning |
 |---|---|
+| `--lock-path PATH` | reserve this exact path in this pool together with the resources. Repeat for more paths |
 | `--use NAME[=N],...` | ask for this much of these resources, such as `cores=4,memory=8`; without a number, 1 |
 | `--all NAME` | ask for all of one resource |
 | `--use none` | ask for nothing, for a script that puts `machine-lock` in front of its own parts. It starts at once, and its parts queue like any other command |
@@ -172,6 +178,18 @@ Only with `run`:
 Without `--use`, `--all` or `--exclusive` a command asks for what [its project](#rules-for-commands)
 or the settings say about it, and otherwise for one slot. With slots and without `cores` it also takes
 [its share of the cores](#the-pool).
+
+**Shared output directories.** Use `machine-lock run --lock-path target cargo test` and the same
+option for every other writer. The queue grants all paths and resources together. It creates no file
+there. Paths from rules and the command line add up. Relative paths start at the command's working
+directory, including a known `cd` in a shell rule. Existing symlinks are resolved. A directory may
+still be missing. Windows and case-insensitive macOS volumes fold case. The parent and a subdirectory
+have different keys. `status --json` lists reserved paths under `lock_paths`.
+
+The lock belongs to a queue place. Nested calls share the outer locks, so siblings inside one place
+can run together. Ask for every path on the outer command or let each part queue independently.
+A command with `--use none` cannot reserve a path. Commands outside the pool or with the queue off
+can still write there.
 
 The command is not run by a shell. (Windows itself runs `.cmd` and `.bat` files, which `npx` and
 `gradlew` are there, through its command interpreter, so arguments with special characters may be
@@ -249,6 +267,23 @@ permissions of the shared directory, so others may read and change it.
 
 ## Settings
 
+**Available RAM.** `machine-lock set pressure.min_free_memory 4GB` pauses new requests for slots,
+cores, memory, GPUs or exclusive use while available memory is below the threshold. Named resources
+alone can still start. Running jobs continue. Each queue pass checks again. `--try` returns 4 if
+blocked. Set the value to 0 to disable the check. MB and GB are decimal, MiB and GiB binary.
+Linux reports MemAvailable, Windows available physical memory and macOS an estimate from free and
+inactive pages. An unavailable reading permits admission. This is a snapshot, not a memory limit.
+
+**Adaptive budgets.** `machine-lock set adaptive.enabled true` lets the queue learn from `run` jobs.
+It looks at up to 500 recent jobs (more if `adaptive.min_samples` is higher), with a 500 ms search
+budget. It needs matching arguments and working directory, successful complete jobs with both peaks,
+and a run time of at least `answer.advise_after` (30 s if disabled). Nested jobs, jobs outside the
+queue and measurements distorted by other load are skipped. The default is five qualifying samples.
+Each maximum times `adaptive.headroom` is rounded up to whole cores and GiB, capped at capacity.
+One slot stays reserved. An explicit resource rule, command option or `defaults.use` takes precedence.
+With insufficient history or a disabled resource the ordinary request stands. Use `machine-lock explain
+cargo test` to see the choice. No rule is written to disk.
+
 `machine-lock settings` lists every setting, its value and where it comes from. `machine-lock set` changes
 one for everybody, at once, and `machine-lock set "commands.cargo bench" --exclusive` adds a rule. It
 writes `settings.toml` in the pool's directory. You can edit that file as well. The file may be at most
@@ -261,6 +296,14 @@ slots = "auto"       # one per six cores, at least 2
 cores = "auto"       # those of the machine
 memory = "auto"      # that of the machine, in GB
 gpu = 1
+
+[pressure]
+min_free_memory = 0  # bytes, or e.g. "4GB" or "512MiB". Zero disables the check
+
+[adaptive]
+enabled = false      # learn CPU and memory reservations for default requests
+min_samples = 5      # at least one
+headroom = 1.25      # at least 1
 
 [queue]
 order = "arrival"    # or "fair": first the project with the fewest commands running
@@ -554,7 +597,7 @@ seconds and name the process, for you to continue or to end. Ctrl-Z cannot cause
 - What a job starts inside its place shares that place, and nothing adds it up: a script with one slot that runs
   three suites side by side loads the machine three times. Give the script `--use none`, and start each suite in
   it with `machine-lock run`.
-- It does not know which commands write to the same build folder. See
+- Writers of the same build folder have to name it with `--lock-path`. See
   [Tune the queue](../skills/machine-lock/TUNING.md).
 - Nothing limits the log of a job while it runs, so mind servers that print without end.
 - `gpu=1` says that a GPU is free, not which one.
