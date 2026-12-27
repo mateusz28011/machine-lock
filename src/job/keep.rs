@@ -31,14 +31,18 @@ fn tidy_listed(jobs: &Jobs, settings: &Settings, listed: Vec<(SystemTime, u64)>)
         let age = SystemTime::now().duration_since(last_word);
         let age = age.unwrap_or_default();
         if age > days.max(FRESH) {
-            let _ = fs::remove_dir_all(jobs.folder(id));
+            if jobs.can_remove(id, FRESH) {
+                let _ = fs::remove_dir_all(jobs.folder(id));
+            } else {
+                room = room.saturating_sub(size(id));
+            }
         } else {
             ended.push((id, age));
         }
     }
     for (id, age) in ended {
         let size = size(id);
-        if size > room && age > FRESH {
+        if size > room && age > FRESH && jobs.can_remove(id, FRESH) {
             let _ = fs::remove_file(jobs.log(id));
         }
         room = room.saturating_sub(size);
@@ -119,6 +123,50 @@ mod tests {
         owns.remove(0).save_end(|| {});
         tidy_listed(&jobs, &limits, listed);
         assert_eq!(jobs.numbers(), [1]);
+        fs::remove_dir_all(pool).unwrap();
+    }
+
+    #[test]
+    fn a_job_whose_supervisor_died_gets_the_same_time_for_its_log() {
+        let (pool, jobs, mut owns) = pool("machine-lock-keep-interrupted", &[(1, 60)]);
+        let mut own = owns.pop().unwrap();
+        own.record.result = None;
+        own.record.starts();
+        own.save().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(60 * 60);
+        fs::File::options()
+            .write(true)
+            .open(jobs.folder(1).join("record.json"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let requests = pool.join("requests");
+        fs::create_dir(&requests).unwrap();
+        let lease = fs::File::create(requests.join("1.lease")).unwrap();
+        lease.lock().unwrap();
+        drop(own);
+
+        let mut limits = built_in_settings();
+        limits.keep_mb = 0;
+        let detected = jobs.folder(1).join("found-ended");
+        tidy(&jobs, &limits);
+        assert_eq!(logs(&jobs), [1]);
+        assert!(!detected.exists());
+        drop(lease);
+        tidy(&jobs, &limits);
+        assert_eq!(logs(&jobs), [1]);
+        assert_eq!(jobs.look(1).unwrap().state(), State::Interrupted);
+        limits.keep_days = 0;
+        tidy(&jobs, &limits);
+        assert_eq!(logs(&jobs), [1]);
+        fs::File::options()
+            .write(true)
+            .open(detected)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        tidy(&jobs, &limits);
+        assert!(jobs.numbers().is_empty());
         fs::remove_dir_all(pool).unwrap();
     }
 

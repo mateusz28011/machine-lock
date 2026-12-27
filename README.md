@@ -92,6 +92,9 @@ From there on:
     machine-lock cancel 6             # stop the job; one of another session only with --force
     machine-lock status --recent      # find a job whose number is lost
 
+For scripts, `run --json` and `wait --json` print one object on stdout. Even a usage error gives a
+`reason` and a null `id` with exit status 2.
+
 A job ends with the session that started it, so that nothing runs on for nobody. `machine-lock explain
 run <command>` says which process that is, and `--outlive-session` lets the job go on without it.
 
@@ -127,7 +130,9 @@ there is. [How rules are compared](docs/reference.md#rules-for-commands)
 A command that nobody says anything about asks for one slot, and with it takes that share of the cores: one of
 two slots on twelve cores is six of them. One that asks for `cores=6` takes six cores and no slot; for both,
 write `--use cores=6,slots=1`. A script that puts `machine-lock` in front of its own parts asks for nothing
-itself: `"scripts/verify" = "--use none"`.
+itself: `"scripts/verify" = "--use none"`. This exemption covers only that script. A command beside it
+with just a priority still needs its usual place. In a pipeline the hook skips exempt scripts when
+choosing the first command to queue.
 
 These are budgets: `machine-lock` adds them up and does not limit what a command really takes. But it
 measures that, and if a job asks for far more or far less than it uses, time and again, its answer says what

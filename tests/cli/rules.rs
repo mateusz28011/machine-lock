@@ -350,6 +350,20 @@ fn the_program_of_a_virtual_environment_has_the_rule_of_its_name() {
 }
 
 #[test]
+fn a_rule_without_a_need_keeps_the_default_beside_a_command_that_asks_for_nothing() {
+    let place = Place::with("slots 0\ncommands.prepare --use none\ncommands.check --priority 5");
+    let text = place.refused(&["run", "--try", "sh", "-c", "prepare && check"], 4);
+    assert!(text.contains("the queue is paused"), "{text}");
+
+    let text = place.ask(&["explain", "sh", "-c", "prepare && check"]);
+    assert!(
+        text.starts_with("asks for    slots=1  (the default)"),
+        "{text}"
+    );
+    assert!(text.contains("priority    5 "), "{text}");
+}
+
+#[test]
 fn commands_of_one_text_keep_the_cores_that_go_with_a_slot() {
     let place = Place::with("resources.cores 12\nslots 2");
     let rules =

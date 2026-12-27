@@ -82,7 +82,7 @@ Options of `run`:
   --run-limit DURATION  end the job after this time; it counts as failed
   --answer-in DURATION  answer after this time at the latest; the job goes on. Also for `wait`
   --outlive-session     let the job go on when the session ends that started it
-  --json                answer with one JSON object. Also for `wait`, `status`, `usage`, `settings`
+  --json                one object even on usage errors in run or wait. Also for status, usage, settings
 
 Do not set job counts: builds find theirs in MACHINE_LOCK_JOBS and in the variables of common tools.
 Variables may stand before the command: `machine-lock run CI=true yarn test`. `--` ends the options.
@@ -98,6 +98,7 @@ const HELP_SETTINGS: &str = "\
 Settings hold for everybody in the pool. `machine-lock settings` lists them with their values, and
 `machine-lock set NAME VALUE` changes one at once: for those that wait too, if it is about how much there
 is or who goes first. What a command asks for is settled when it joins the queue.
+Edits that would make settings.toml larger than 1 MiB leave it unchanged.
 `machine-lock unset NAME` takes one out of the file, so that its default counts again.
 
   resources.NAME       how much there is: of slots, cores, memory (in GB), gpu, or any other name.
@@ -131,6 +132,7 @@ A file .machine-lock.toml in a repository says the same about the commands of th
   \"cargo bench\" = \"--exclusive\"
   \"./gradlew\" = \"--use cores=6,memory=8\"
 
+In a pipeline the hook skips rules with --use none and asks you to queue at most one command.
 A rule that asks for more than there is takes all there is; on the command line that is an error.
 The command line goes before the project, and the project before the settings. `machine-lock explain
 <command>` says which of them counted.";

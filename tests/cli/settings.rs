@@ -67,6 +67,24 @@ fn set_says_what_it_did_and_refuses_what_it_does_not_know() {
 }
 
 #[test]
+fn an_edit_that_would_make_settings_too_large_keeps_the_old_file() {
+    let place = Place::with("slots 9");
+    let file = place.pool.join("settings.toml");
+    let settings = "[resources]\nslots = 9\n";
+    let before = "#".repeat((1 << 20) - settings.len() - 1) + "\n" + settings;
+    fs::write(&file, &before).unwrap();
+    assert!(place.ask(&["settings"]).contains("  9  (settings.toml)"));
+
+    let errors = place.refused(&["set", "slots", "10"], 2);
+    assert!(errors.contains("it is larger than 1 MB"), "{errors}");
+    assert!(
+        fs::read_to_string(&file).unwrap() == before,
+        "the file was changed"
+    );
+    assert_eq!(place.ask(&["set", "slots", "8"]), "resources.slots = 8\n");
+}
+
+#[test]
 fn unset_takes_a_setting_away_and_says_what_counts_now() {
     let place =
         Place::with("slots 2000\nresources.tape 1\ncommands.make --exclusive\njobs.memory 0.5");

@@ -248,6 +248,29 @@ impl Jobs {
         data.or_else(|_| fs::symlink_metadata(folder))?.modified()
     }
 
+    /// Once the job and its command are gone, remember when an unsaved end was first noticed.
+    /// Only call this when the last word is old enough for removal.
+    pub fn can_remove(&self, id: u64, fresh: Duration) -> bool {
+        if self.read(id).is_some_and(|record| record.is_over()) {
+            return true;
+        }
+        let Ok(folder) = self.own_folder(id) else {
+            return false;
+        };
+        let found = folder.join("found-ended");
+        let data = match File::create_new(&found) {
+            Ok(_) => return false,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                fs::symlink_metadata(found)
+            }
+            Err(_) => return false,
+        };
+        data.and_then(|data| data.modified())
+            .ok()
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|age| age > fresh)
+    }
+
     /// The jobs of this user with the times of their last words, the last one first.
     pub fn by_last_word(&self) -> Vec<(SystemTime, u64)> {
         let numbers = self.numbers().into_iter();
@@ -261,8 +284,13 @@ impl Jobs {
     /// Asks the job's supervisor to stop it. The first reason counts.
     pub fn ask_to_cancel(&self, id: u64, reason: &str) -> io::Result<()> {
         let folder = self.own_folder(id)?;
+        let _not_stopped = crate::system::NotStoppedByTerminal::new();
+        let Some(_reserve) = lock_reserve(&folder)? else {
+            // It was used for a request or for writing the end.
+            return Ok(());
+        };
         let cancel = folder.join("cancel");
-        if cancel.exists() {
+        if cancel.exists() || !folder.join("reserve").exists() {
             return Ok(());
         }
         // Renamed, so that the supervisor never reads half a reason.
@@ -296,10 +324,28 @@ impl Jobs {
             log,
             _lock: lock,
         };
-        let size = own.save()?;
+        let text = serde_json::to_string(&own.record)?;
         let mut reserve = File::create_new(own.reserve())?;
-        reserve.write_all(&vec![b' '; size + RESERVE])?;
+        reserve.write_all(&vec![b' '; text.len() + RESERVE])?;
+        // A caller can ask to stop the job as soon as it sees the record.
+        files::replace(&folder.join("record.json"), &text)?;
         Ok(own)
+    }
+}
+
+/// Serializes requests with a file that already exists, even when the disk has no room left.
+fn lock_reserve(folder: &Path) -> io::Result<Option<File>> {
+    let reserve = files::open(
+        File::options().read(true).write(true),
+        &folder.join("reserve"),
+    );
+    match reserve {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        reserve => {
+            let reserve = reserve?;
+            reserve.lock()?;
+            Ok(Some(reserve))
+        }
     }
 }
 
@@ -316,11 +362,9 @@ impl Own {
         self.folder.join("reserve")
     }
 
-    /// Returns the length of what it wrote.
-    pub fn save(&self) -> io::Result<usize> {
+    pub fn save(&self) -> io::Result<()> {
         let text = serde_json::to_string(&self.record)?;
-        files::replace(&self.folder.join("record.json"), &text)?;
-        Ok(text.len())
+        files::replace(&self.folder.join("record.json"), &text)
     }
 
     /// Writes the end into the room of the reserve. If that is not enough, `make_room` can help, or
@@ -441,6 +485,7 @@ pub mod tests {
         let draft = format!("cancel-{}", std::process::id());
         fs::create_dir(jobs.folder(1).join(draft)).unwrap();
         jobs.ask_to_cancel(1, "a reason").unwrap();
+        jobs.ask_to_cancel(1, "a later reason").unwrap();
         assert_eq!(own.cancel_request().as_deref(), Some("on request"));
         fs::remove_dir_all(pool).unwrap();
     }
@@ -458,6 +503,39 @@ pub mod tests {
         own.forget();
         assert!(jobs.numbers().is_empty());
         assert!(jobs.ask_to_cancel(1, "late").is_err());
+        fs::remove_dir_all(pool).unwrap();
+    }
+
+    #[test]
+    fn a_cancel_request_waits_for_the_writer_before_checking_for_a_reason() {
+        let pool =
+            std::env::temp_dir().join(format!("machine-lock-cancel-race-{}", std::process::id()));
+        fs::create_dir(&pool).unwrap();
+        let jobs = Jobs::of_directory(&pool);
+        let own = jobs.create(record(1, State::Running)).unwrap();
+        let folder = jobs.folder(1);
+        let guard = lock_reserve(&folder).unwrap().unwrap();
+        let reserve = fs::File::options()
+            .write(true)
+            .open(folder.join("reserve"))
+            .unwrap();
+        assert!(!files::try_lock(&reserve).unwrap());
+        drop(reserve);
+        thread::scope(|scope| {
+            let (started, ready) = channel();
+            let jobs = &jobs;
+            let second = scope.spawn(move || {
+                started.send(()).unwrap();
+                jobs.ask_to_cancel(1, "second")
+            });
+            ready.recv().unwrap();
+            let first = fs::write(folder.join("cancel"), "first");
+            drop(guard);
+            first.unwrap();
+            second.join().unwrap().unwrap();
+        });
+        assert_eq!(own.cancel_request().as_deref(), Some("first"));
+        drop(own);
         fs::remove_dir_all(pool).unwrap();
     }
 }

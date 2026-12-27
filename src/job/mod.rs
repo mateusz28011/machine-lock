@@ -149,17 +149,23 @@ fn find_owner(options: &Options, settings: &Settings) -> Result<io::Result<Optio
     }
 }
 
+fn problem(json: bool, id: Option<u64>, status: i32, state: &str, reason: String) -> End {
+    if json {
+        print(&json!({ "id": id, "state": state, "reason": reason }).to_string());
+        End::Exit(status)
+    } else {
+        End::Failed(status, reason)
+    }
+}
+
 pub fn run(args: &[OsString]) -> Result<End, String> {
     let begun = Instant::now();
-    let (options, words) = parse(args)?;
-    // With `--json` there is an object on stdout whatever happens.
-    let no_job = |status, state, reason: String| match options.json {
-        true => {
-            print(&json!({ "id": null, "state": state, "reason": reason }).to_string());
-            End::Exit(status)
-        }
-        false => End::Failed(status, reason),
+    let mut options = Options::default();
+    let words = match command_of(args, |given| options.take(given)) {
+        Ok(words) => words,
+        Err(reason) => return Ok(problem(options.json, None, 2, "refused", reason)),
     };
+    let no_job = |status, state, reason| problem(options.json, None, status, state, reason);
     let submitted = || {
         let pool = Pool::open()?;
         let (limit, _) = answer_limit(options.answer_in, &pool)?;
@@ -279,7 +285,7 @@ fn no_job(pool: &Pool, id: u64) -> Result<String, String> {
 pub fn wait(args: &[OsString]) -> Result<End, String> {
     let mut answer_in = None;
     let mut json = false;
-    let words = split_args(args, Until::TheEnd, |given| {
+    let id = split_args(args, Until::TheEnd, |given| {
         match given.name {
             "--json" => json = true,
             "--answer-in" => answer_in = Some(given.limit()?),
@@ -287,22 +293,23 @@ pub fn wait(args: &[OsString]) -> Result<End, String> {
         }
         Ok(true)
     })
-    .map_err(|error| wrong_usage(&error))?;
-    let [id] = &words[..] else {
-        return Err(wrong_usage("wait takes the number of one job"));
+    .map_err(|error| wrong_usage(&error))
+    .and_then(|words| match &words[..] {
+        [id] => number(id),
+        _ => Err(wrong_usage("wait takes the number of one job")),
+    });
+    let id = match id {
+        Ok(id) => id,
+        Err(reason) => return Ok(problem(json, None, 2, "unknown", reason)),
     };
-    let id = number(id)?;
     let begun = Instant::now();
     let opened = open_for_control().and_then(|pool| {
         let (limit, _) = answer_limit(answer_in, &pool)?;
         Ok((pool, limit))
     });
     let (pool, limit) = match opened {
-        Err(reason) if json => {
-            print(&json!({ "id": id, "state": "unknown", "reason": reason }).to_string());
-            return Ok(End::Exit(2));
-        }
-        opened => opened?,
+        Err(reason) => return Ok(problem(json, Some(id), 2, "unknown", reason)),
+        Ok(opened) => opened,
     };
     let mut watch = Watch::new(id, &pool, limit.map(|limit| begun + limit));
     watch.json = json;
@@ -437,7 +444,10 @@ impl<'a> Watch<'a> {
 
     fn answer(&self, record: Option<Record>) -> Result<End, String> {
         let Some(record) = record else {
-            let text = no_job(self.pool, self.id)?;
+            let text = match no_job(self.pool, self.id) {
+                Ok(text) => text,
+                Err(reason) => return Ok(problem(self.json, Some(self.id), 2, "unknown", reason)),
+            };
             print(&match self.json {
                 true => serde_json::json!({ "id": self.id, "state": "unknown", "reason": text })
                     .to_string(),

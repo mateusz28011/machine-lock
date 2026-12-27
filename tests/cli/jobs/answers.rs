@@ -128,6 +128,47 @@ fn json_is_one_object_with_fields_that_stay() {
 }
 
 #[test]
+fn json_survives_usage_errors_but_belongs_only_to_the_caller() {
+    let place = Place::for_jobs();
+    for (args, state) in [
+        (&["run", "--json"][..], "refused"),
+        (&["run", "--timeout", "5", "--json", "program"], "refused"),
+        (&["run", "--json", "--bad"], "refused"),
+        (&["wait", "bad", "--json"], "unknown"),
+        (&["wait", "--answer-in=bad", "--json", "1"], "unknown"),
+        (&["wait", "--json"], "unknown"),
+    ] {
+        let answer = place.answer(args);
+        assert_eq!(answer.status, Some(2), "{args:?}");
+        let object: Value = serde_json::from_str(&answer.text).expect("one object");
+        assert_eq!(object["state"], state);
+        assert_eq!(object.get("id"), Some(&Value::Null));
+        assert!(object["reason"].as_str().unwrap().contains("usage:"));
+    }
+    for args in [
+        &["run", "--label", "--json"][..],
+        &["run", "--bad", "program", "--json"],
+        &["wait", "--", "--json"],
+    ] {
+        let output = place.tool().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn wait_reports_an_unreadable_lease_in_json() {
+    let place = Place::for_jobs();
+    fs::create_dir_all(place.requests().join("8.lease")).unwrap();
+    let answer = place.answer(&["wait", "8", "--json"]);
+    assert_eq!(answer.status, Some(2));
+    let object: Value = serde_json::from_str(&answer.text).expect("one object");
+    assert_eq!(object["id"], 8);
+    assert_eq!(object["state"], "unknown");
+    assert!(object["reason"].as_str().unwrap().contains("8.lease"));
+}
+
+#[test]
 fn with_json_a_refusal_is_an_object_too() {
     let place = Place::with("slots 1");
     let first = place.hold(&[], "first");

@@ -150,7 +150,8 @@ impl Ledger {
     }
 
     pub fn write_settings(&self, _mutex: &Mutex, text: &str) -> Result<(), String> {
-        files::replace(&self.settings_file(), text).map_err(self.cannot("write the settings of"))
+        files::replace_settings(&self.settings_file(), text)
+            .map_err(self.cannot("write the settings of"))
     }
 
     /// Waits for the right to change the pool. While others get it in turn, this goes on waiting.

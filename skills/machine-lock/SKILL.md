@@ -32,14 +32,18 @@ Everything light you run directly. So does a server that stays up, which would k
    work, and commit it with that, or tell your user where the project wants no other changes. Leave the rule
    if a compiler server, a build daemon or Docker does the work: their cores are not in the number.
 
+For a script, use `run --json` or `wait --json`. A usage error returns status 2 and one object with
+a null `id`. Read `reason` and correct the call.
+
 ## Give it the plain command
 
 - **Output.** Let the call print straight to you, without `| tail` or `| grep`, which would get only the
   answer. That is about twenty lines: the ID, the lines that name the error, and the exit status is that of
   the job. All the rest is kept, so search it with `machine-lock log ID | grep …` instead of running the
   command again. If a file or another program needs the whole output, leave out `run`:
-  `machine-lock pg_dump app > app.sql`. In a pipeline put it in front of one command only, or two of them can
-  wait for each other forever.
+  `machine-lock pg_dump app > app.sql`. In a pipeline put it in front of the first command with a rule
+  that needs a place. Skip rules with `--use none`. Two commands that each ask for a place can wait
+  for each other forever.
 - **Build jobs.** Write no number of your own. Cargo, `cmake --build` and `pytest -n auto` find theirs in the
   environment, as a share of the machine. Others, such as make, Ninja, Jest, Vitest, Playwright and Gradle, need
   it as an argument: `machine-lock run sh -c 'make -j"$MACHINE_LOCK_JOBS"'`.

@@ -311,7 +311,7 @@ fn together(commands: Vec<Option<Found>>, capacities: &BTreeMap<String, u64>) ->
     if found.is_empty() {
         return None;
     }
-    let has_others = found.len() < count;
+    let has_default_need = found.iter().filter(|found| found.need().is_some()).count() < count;
     let is_alone = count == 1;
     let (mut keys, mut sources) = (Vec::new(), Vec::new());
     let mut most: Option<Need> = None;
@@ -342,8 +342,9 @@ fn together(commands: Vec<Option<Found>>, capacities: &BTreeMap<String, u64>) ->
             most = most.map(|most| most.or_more(&share));
         }
     }
-    // That one command asks for nothing says nothing about the others.
-    let need = most.filter(|need| !(has_others && need.is_nothing()));
+    // The text needs the default place if some of its commands leave the need to the default
+    // and the rest ask for nothing.
+    let need = most.filter(|need| !(has_default_need && need.is_nothing()));
     let need = Options {
         need,
         ..Options::default()

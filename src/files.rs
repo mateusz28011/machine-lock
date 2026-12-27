@@ -78,11 +78,16 @@ fn read_all(file: File, length: u64) -> io::Result<String> {
     // Without this it is read in many small steps, and a pass reads the records of everybody.
     let mut bytes = Vec::with_capacity(length.min(LONGEST) as usize + 1);
     file.take(LONGEST + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > LONGEST {
-        return Err(io::Error::other("it is larger than 1 MB"));
-    }
+    check_length(bytes.len())?;
     String::from_utf8(bytes)
         .map_err(|_| io::Error::new(ErrorKind::InvalidData, "it is no text in UTF-8"))
+}
+
+fn check_length(length: usize) -> io::Result<()> {
+    if length as u64 > LONGEST {
+        return Err(io::Error::other("it is larger than 1 MB"));
+    }
+    Ok(())
 }
 
 /// Reads a file that belongs to a person, who may well keep it somewhere else and link to it.
@@ -93,6 +98,12 @@ pub fn read_settings(path: &Path) -> io::Result<String> {
         return Err(io::Error::other("not a file"));
     }
     read_all(file, data.len())
+}
+
+/// Replaces the settings only if the new text fits the read limit.
+pub fn replace_settings(path: &Path, text: &str) -> io::Result<()> {
+    check_length(text.len())?;
+    replace(path, text)
 }
 
 /// The name under which `replace` prepares a file.

@@ -287,6 +287,8 @@ pub fn split_args(
 ) -> Result<Vec<OsString>, String> {
     let mut words = Vec::new();
     let mut args = args.iter();
+    // Keep reading options after the first error: a later --json decides how to report it.
+    let mut error = None;
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy();
         if text == "--" {
@@ -301,10 +303,17 @@ pub fn split_args(
         }
         let mut next = || Some(args.next()?.to_string_lossy().into_owned());
         let mut given = Given::new(&text, &mut next);
-        if !take(&mut given)? {
-            return Err(format!("unknown option {text}"));
+        let result = match take(&mut given) {
+            Ok(true) => given.done(),
+            Ok(false) => Err(format!("unknown option {text}")),
+            Err(reason) => Err(reason),
+        };
+        if let Err(reason) = result {
+            error.get_or_insert(reason);
         }
-        given.done()?;
+    }
+    if let Some(reason) = error {
+        return Err(reason);
     }
     words.extend(args.cloned());
     Ok(words)

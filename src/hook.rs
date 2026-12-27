@@ -82,10 +82,8 @@ fn find(text: &str, language: Language, mut search: Search) -> Result<Vec<Heavy>
     let count = commands.len();
     let queued = one_of_each_pipeline(&commands, &search);
     for (index, (found, call)) in commands.into_iter().enumerate() {
-        // A script that asks for nothing puts its own parts into the queue.
         let is_heavy = |found: &Found| {
-            found.need().is_none_or(|(_, need)| !need.is_nothing())
-                && call.pipelines.iter().all(|(id, part)| queued[id] == *part)
+            needs_place(found) && call.pipelines.iter().all(|(id, part)| queued[id] == *part)
         };
         if let Some(found) = found.filter(is_heavy) {
             let words = &call.words[found.place..];
@@ -108,15 +106,20 @@ fn find(text: &str, language: Language, mut search: Search) -> Result<Vec<Heavy>
     Ok(all)
 }
 
+/// A script that asks for nothing puts its own parts into the queue.
+fn needs_place(found: &Found) -> bool {
+    found.need().is_none_or(|(_, need)| !need.is_nothing())
+}
+
 /// The part of each pipeline that goes through the queue: one that is there already, or else the first that
-/// has a rule. The others pass, because the parts run together: one that has its place and one that waits for
+/// has a rule and needs a place. The others pass, because one that has its place and one that waits for
 /// its own could wait for each other forever.
 fn one_of_each_pipeline(commands: &Commands, search: &Search) -> BTreeMap<usize, usize> {
     let mut parts = BTreeMap::new();
     let is_queued = |(_, call): &&(Option<Found>, Call)| search.is_queued(&call.words);
-    let has_rule = |(found, _): &&(Option<Found>, Call)| found.is_some();
+    let needs_queue = |(found, _): &&(Option<Found>, Call)| found.as_ref().is_some_and(needs_place);
     let first = commands.iter().filter(is_queued);
-    for (_, call) in first.chain(commands.iter().filter(has_rule)) {
+    for (_, call) in first.chain(commands.iter().filter(needs_queue)) {
         for (id, part) in &call.pipelines {
             parts.entry(*id).or_insert(*part);
         }
@@ -421,6 +424,8 @@ mod tests {
             "ML pg_dump app 2> errors >> backup.sql",
             // One of a pipeline: two that wait for each other's place would wait forever.
             "ML pg_dump app | psql other",
+            "cargo bench --no-run | ML pg_dump app | psql other",
+            "scripts/verify | ML make | psql other",
             "ML pg_dump app |& (cd api; make | psql other)",
             "{ ML make && ML cargo test; } | psql app",
             "cat a | ML psql app | make; RUN make",

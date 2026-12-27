@@ -70,7 +70,7 @@ them end in the same way, and `cancel` answers when all have ended. If something
 say `cancel --force`: somebody waits for its result. A shell in the terminal that an agent was started from
 counts as the session of that agent. A process that has left the process group of the job
 lives on; on Windows none can. `cancel` works only for jobs. It says which process runs any other command,
-and leaves it alone.
+and leaves it alone. If several callers cancel a job, the first cancellation reason stands.
 
 **Twice the same.** The same command in the same folder can run twice. `run` says so when another one is
 still there, and does not stop you.
@@ -87,6 +87,9 @@ command has left before you start it again. On macOS and Linux the command may r
 **For programs.** With `--json`, `run` and `wait` print one object on stdout, and everything else on stderr:
 
     {"id":7,"state":"failed","exit_code":101,"signal":null,"waited_ms":0,"ran_ms":1022,"parts_waited_ms":0,"log":"/…/jobs/7/log","reason":null,"conditions":{"load":9.4,"cores":12,"disk_free":212000000000},"usage":{"cores_mean":2.1,"cores_peak":2.8,"memory_peak":910000000},"advice":null}
+
+On a usage error the exit status is 2, `id` is null and `reason` explains the error. The state is
+`refused` for `run` and `unknown` for `wait`. Put `--json` before the command passed to `run`.
 
 `state` is `waiting`, `running`, `passed`, `failed`, `cancelled`, `interrupted`, `gave_up`, `unknown`, or
 `refused` if no job was started. `conditions` is what the answer calls `While it ran`; on Windows there is
@@ -248,8 +251,9 @@ permissions of the shared directory, so others may read and change it.
 
 `machine-lock settings` lists every setting, its value and where it comes from. `machine-lock set` changes
 one for everybody, at once, and `machine-lock set "commands.cargo bench" --exclusive` adds a rule. It
-writes `settings.toml` in the pool's directory. You can edit that file as well. This is what applies where
-it says nothing:
+writes `settings.toml` in the pool's directory. You can edit that file as well. The file may be at most
+1 MiB. An edit with `set` or `unset` that would exceed this limit leaves the file unchanged.
+The following settings apply by default.
 
 ```toml
 [resources]          # what there is; add your own
@@ -298,6 +302,8 @@ interpreters = ["sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3"]
 - A new capacity, order or `backfill` counts for those that wait already. What a command asks for, its
   priority and its timeout are settled when it joins the queue.
 - Old jobs are cleared away when another one ends. One that ended less than ten minutes ago stays.
+  If a supervisor left no final record, the first cleanup that would remove the log or job starts
+  a ten-minute grace period. This can only happen once both the supervisor and command are gone.
 - `machine-lock unset NAME` takes a setting, a resource or a rule out of the file again.
 - With less room than before, whoever runs goes on, and nobody new starts until there is room.
 - `machine-lock set slots 0` pauses the queue: what runs goes on, what waits stays. Another resource
@@ -377,9 +383,9 @@ says the same for all projects:
   starts at the root of the repository, and counts as well wherever somebody types the same words.
 - `sh -c '...'` has the rules of the commands in its text, also after a `cd` in it. If there are several, the
   job asks for the most of each resource that one of them asks for, the cores that go with a slot included,
-  and runs alone if one of them has to. Two things of a rule count only if there is no other command in the
-  text besides `cd`: its `--run-limit`, which would be too short for all of them, and its `--use none`,
-  because the others do not queue for themselves.
+  and runs alone if one of them has to. A rule’s `--run-limit` applies only when the command is
+  alone apart from `cd`. A rule with `--use none` covers only its own command. If the rest leave their
+  needs unspecified, even with a priority or label, the job uses `defaults.use`.
 - `machine-lock explain <command>` names the rules that count. They are the same for `run` and for
   [the hook](#the-hook).
 - A repository can come to a machine that has less than its rules ask for. A rule for `cores=12` then takes all
@@ -410,7 +416,8 @@ stdin, and refuses a command that has a rule and does not go through the queue. 
   behind `|`, in front of `|` unless that program only shows what it gets (`tail`, `less`), and with `> file`
   unless the errors go there too, as in `> log 2>&1`. `grep` and `tee` need the whole output too. To search
   it more than once, use `run`, and then `machine-lock log ID | grep ...`.
-- **In a pipeline** only the first command that has a rule goes through the queue, and the others pass, as in
+- **In a pipeline** the hook skips rules with `--use none` and selects the first remaining command
+  with a rule. If one command already goes through the queue, the others pass, as in
   `machine-lock pg_dump a | psql b`. They run together, so two that each need a place could wait for each other
   forever. Keep to that where you write `machine-lock` yourself.
 - **A `| tail` or `| head` at the very end** is left out of that call: the answer of `run` is short, and
