@@ -35,6 +35,51 @@ fn antigravity_event(command: &str, folder: &Path) -> Value {
     })
 }
 
+fn subagent_event(folder: &Path) -> Value {
+    json!({
+        "session_id": "1",
+        "hook_event_name": "SubagentStart",
+        "agent_id": "a1",
+        "agent_type": "general-purpose",
+        "cwd": folder,
+    })
+}
+
+fn assert_subagent_guidance(output: &str) {
+    let response = parse(output);
+    let hook = &response["hookSpecificOutput"];
+    assert_eq!(hook["hookEventName"], "SubagentStart");
+    let text = hook["additionalContext"].as_str().expect("guidance");
+    for instruction in [
+        "machine-lock run",
+        "--use",
+        "--exclusive",
+        "--reason",
+        "MACHINE_LOCK_JOBS",
+        "short batches",
+        "assigned scope",
+    ] {
+        assert!(
+            text.contains(instruction),
+            "missing {instruction} in {text}"
+        );
+    }
+}
+
+#[test]
+fn subagents_receive_queue_guidance_even_before_a_pool_exists() {
+    let place = Place::new();
+    let mut event = subagent_event(&place.root);
+    assert_subagent_guidance(&place.hook(&event));
+    event["turn_id"] = json!("2"); // Codex adds the current turn.
+    assert_subagent_guidance(&place.hook(&event));
+    assert_eq!(
+        place.hook_with(&event.to_string(), &[("MACHINE_LOCK", "off")]),
+        ""
+    );
+    assert!(!place.pool.exists());
+}
+
 fn denied(reason: &str) -> Value {
     json!({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
@@ -306,6 +351,33 @@ fn run_line(place: &Place, shell: &[&str], line: &str, folder: &Path, has_tool: 
     #[cfg(windows)]
     command.env("PATH", system_folders());
     command
+}
+
+#[test]
+fn the_plugin_delivers_subagent_guidance_and_fails_open_without_the_program() {
+    let place = Place::new();
+    let event = subagent_event(&place.root).to_string();
+    let config = manifest("hooks/hooks.json");
+    let entry = &config["hooks"]["SubagentStart"][0];
+    assert_eq!(entry["matcher"], Value::Null, "applies to any agent type");
+    let hook = &entry["hooks"][0];
+    let (shell, line) = if cfg!(windows) {
+        (
+            ["cmd.exe", "/C"],
+            format!("\"{}\"", hook["commandWindows"].as_str().unwrap()),
+        )
+    } else {
+        (
+            ["/bin/sh", "-c"],
+            hook["command"].as_str().unwrap().to_owned(),
+        )
+    };
+    let result = |has_tool| {
+        let command = run_line(&place, &shell, &line, &place.root, has_tool);
+        answer(command, &event)
+    };
+    assert_subagent_guidance(&result(true));
+    assert_eq!(result(false), "");
 }
 
 #[cfg(windows)]

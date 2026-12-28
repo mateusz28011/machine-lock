@@ -1,12 +1,111 @@
 //! When repeated exclusive runs leave room for other work.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
+
+use serde::Serialize;
 
 use super::advice::explains_load;
 use super::record::{Record, State};
+use crate::duration::show;
 use crate::options::{CORES, Need};
 use crate::settings::Settings;
+
+/// One peer's measured wait overlapping the exclusive reservation.
+pub(super) fn waited_during(job: &Record, other: &Record, at_least: Duration) -> bool {
+    if job.id() == other.id() || !other.request.need.is_load() {
+        return false;
+    }
+    let (Some(start), Some(end)) = (job.request.granted_at, job.ended_at) else {
+        return false;
+    };
+    let until = match other.request.granted_at.or(other.ended_at) {
+        Some(until) => until.min(end),
+        None if other.state() == State::Waiting => end,
+        None => return false,
+    };
+    let overlap = until.saturating_sub(start.max(other.request.queued_at));
+    let waited = overlap.min(other.waited_ms.unwrap_or(u64::MAX));
+    waited > 0 && Duration::from_millis(waited) >= at_least
+}
+
+#[derive(Serialize)]
+pub(super) struct SerialMeasurement {
+    job: u64,
+    ran_ms: u64,
+    cores_mean: f64,
+    cores_peak: f64,
+    waiting_jobs: usize,
+    pub message: String,
+}
+
+/// A mostly idle reservation may be a serial measurement with bursts of compilation or setup.
+/// The mean describes the long hold and is unsuitable for sizing the peak reservation.
+pub(super) fn serial_measurement(
+    job: &Record,
+    records: &[Record],
+    outer: &HashSet<u64>,
+    at_least: Duration,
+) -> Option<SerialMeasurement> {
+    let ran_ms = job.ran_ms?;
+    if Duration::from_millis(ran_ms) < at_least
+        || !job.request.need.is_exclusive()
+        || !matches!(job.state(), State::Passed | State::Cancelled)
+        || job.is_left
+        || job.request.without_place.is_some()
+        || job.request.inside.is_some()
+        || !job.request.around.is_empty()
+        || outer.contains(&job.id())
+        || !job.origin.as_ref().is_some_and(|origin| origin.is_whole)
+    {
+        return None;
+    }
+    let usage = job.usage?;
+    let cores_mean = usage.cores_mean;
+    let cores_peak = usage.cores_peak?;
+    let host = job.conditions?;
+    if host.cores < 2
+        || !(0.0..=host.cores as f64 / 4.0).contains(&cores_mean)
+        || !cores_peak.is_finite()
+        || cores_peak < cores_mean
+        || !explains_load(
+            cores_peak,
+            host.cores,
+            host.load.unwrap_or_default(),
+            job.load_before,
+        )
+    {
+        return None;
+    }
+    let waiting_jobs = records
+        .iter()
+        .filter(|other| waited_during(job, other, at_least))
+        .count();
+    if waiting_jobs == 0 {
+        return None;
+    }
+    let waited = if waiting_jobs == 1 {
+        "1 job waited".into()
+    } else {
+        format!("{waiting_jobs} jobs waited")
+    };
+    Some(SerialMeasurement {
+        job: job.id(),
+        ran_ms,
+        cores_mean,
+        cores_peak,
+        waiting_jobs,
+        message: format!(
+            "Job {} held the machine for {} while {waited}. It averaged {cores_mean:.2} of {} cores \
+             and peaked at {cores_peak:.2}. Check for serial measurements or external workers. \
+             Split independent measurements into smaller batches and queue build and setup phases \
+             separately with --use when they can share the machine.",
+            job.id(),
+            show(Duration::from_millis(ran_ms)),
+            host.cores,
+        ),
+    })
+}
 
 pub(super) fn advice(jobs: &[&Record], all: &[Record], settings: &Settings) -> Option<String> {
     let at_least = settings.advise_after?;
@@ -62,26 +161,11 @@ pub(super) fn advice(jobs: &[&Record], all: &[Record], settings: &Settings) -> O
             continue;
         }
         samples += 1;
-        if let (Some(start), Some(end)) = (job.request.granted_at, job.ended_at) {
-            for other in all {
-                if other.id() == job.id() || !other.request.need.is_load() {
-                    continue;
-                }
-                let until = match other.request.granted_at.or(other.ended_at) {
-                    Some(until) => until.min(end),
-                    None if other.state() == State::Waiting => end,
-                    None => continue,
-                };
-                let overlap = until.saturating_sub(start.max(other.request.queued_at));
-                if overlap > 0
-                    && other.waited_ms != Some(0)
-                    && Duration::from_millis(overlap.min(other.waited_ms.unwrap_or(u64::MAX)))
-                        >= at_least
-                {
-                    waiters.insert(other.id());
-                }
-            }
-        }
+        waiters.extend(
+            all.iter()
+                .filter(|other| waited_during(job, other, at_least))
+                .map(Record::id),
+        );
     }
     let cores = (peaks.0 * settings.adaptive_headroom).ceil() as u64;
     let memory = (peaks.1 as f64 * settings.adaptive_headroom / (1_u64 << 30) as f64).ceil() as u64;

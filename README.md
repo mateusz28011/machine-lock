@@ -7,7 +7,7 @@ allow, whichever project, terminal or script started them.
     machine-lock run cargo test                     # beside others, as many as there are slots
     machine-lock run --use cores=6 ./gradlew test   # beside others, as long as 6 cores are free
     machine-lock run --lock-path target cargo test  # one build at a time in this target directory
-    machine-lock run --exclusive cargo bench        # with no other load on the machine
+    machine-lock run --exclusive --reason "measure latency" cargo bench        # with no other load on the machine
     machine-lock status                             # what runs, what waits, and why
 
 - **Nobody polls.** The call answers when the job has ended, with a few lines instead of the whole output.
@@ -44,6 +44,7 @@ build it yourself, see [the reference](docs/reference.md#install-update-and-remo
 - A [hook](docs/reference.md#the-hook) refuses a heavy command that the agent starts without `machine-lock`, and
   tells it what to call instead. Heavy is what has a [rule](#say-what-a-command-needs); everything else passes.
   A mention of `machine-lock` in a quoted message or comment does not queue a pipeline stage.
+  Claude Code and Codex subagents receive queue and isolation guidance at startup.
   Codex asks once, at its next start, whether you trust the hook, and does not run it before that.
 
 For other agents there is the skill alone:
@@ -162,6 +163,17 @@ Different packages and repositories stay separate. Use `machine-lock insights` t
 count, why others were skipped, and how low available RAM fell during queue checks in the last day.
 It also flags repeated exclusive runs that left room for waiting jobs. Keep benchmarks isolated.
 `machine-lock insights --json` includes all groups and timestamped RAM readings.
+
+### Keep long measurements from blocking the queue
+
+Set `machine-lock set queue.reason_after 5m` to require `--reason` for exclusive reservations
+without a runtime limit or with a limit of at least five minutes. This check is off by default.
+Use a short explanation such as `--reason "measure latency without interference"`. Give ordinary
+builds a shared budget and split independent measurements into smaller batches.
+
+While you are attached, `run` and `wait` warn once on stderr if your job uses less than half its
+reserved cores and blocks another job past `queue.warn_after`. Check `machine-lock insights`
+for possible serial measurements after a job ends. These warnings never stop a running job.
 
 ## Say what the machine has
 

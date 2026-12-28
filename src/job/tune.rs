@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use super::advice::{Advice, Kind, Run, explains_load, for_job, for_usage};
 use super::answer::roughly;
+use super::exclusive::{serial_measurement, waited_during};
 use super::record::{Jobs, Record, State};
 use crate::options::Need;
 use crate::pool::Pool;
@@ -95,28 +96,10 @@ impl Kept {
         if !record.request.need.is_exclusive() {
             return 0;
         }
-        let (Some(start), Some(end)) = (record.request.granted_at, record.ended_at) else {
-            return 0;
-        };
-        let waited = |other: &&Record| {
-            let until = match other.request.granted_at.or(other.ended_at) {
-                Some(until) => until,
-                None if other.state() == State::Waiting => end,
-                // Nobody knows when it was gone.
-                None => return false,
-            };
-            let beside = until
-                .min(end)
-                .saturating_sub(other.request.queued_at.max(start));
-            // The clock may have been set meanwhile.
-            let waited = beside.min(other.waited_ms.unwrap_or(u64::MAX));
-            waited > 0 && Duration::from_millis(waited) >= at_least
-        };
-        // Who loads nothing can run beside it, and waits for something else.
-        let is_in_its_way =
-            |other: &&Record| other.id() != record.id() && other.request.need.is_load();
-        let others = self.records.iter().filter(is_in_its_way);
-        others.filter(waited).count()
+        self.records
+            .iter()
+            .filter(|other| waited_during(record, other, at_least))
+            .count()
     }
 }
 
@@ -177,13 +160,27 @@ fn line(advice: &Advice, record: &Record, folder: &str, waited: usize) -> String
 
 /// What the answer of a job adds, if that changes what somebody should do.
 pub fn advice(pool: &Pool, jobs: &Jobs, record: &Record) -> Option<String> {
-    let at_least = pool.settings.advise_after?;
-    let own_key = key(record)?;
-    let is_long = |ran| Duration::from_millis(ran) >= at_least;
-    if record.state() != State::Passed || !record.ran_ms.is_some_and(is_long) {
+    let ran = Duration::from_millis(record.ran_ms?);
+    let at_least = pool
+        .settings
+        .advise_after
+        .filter(|limit| record.state() == State::Passed && ran >= *limit);
+    let serial_after = pool.settings.warn_after.filter(|limit| {
+        matches!(record.state(), State::Passed | State::Cancelled)
+            && record.request.need.is_exclusive()
+            && ran >= *limit
+    });
+    if at_least.is_none() && serial_after.is_none() {
         return None;
     }
     let kept = Kept::new(jobs.last(LAST, LIMIT));
+    if let Some(serial) =
+        serial_after.and_then(|limit| serial_measurement(record, &kept.records, &kept.outer, limit))
+    {
+        return Some(serial.message);
+    }
+    let at_least = at_least?;
+    let own_key = key(record)?;
     kept.run(record, at_least)?;
     let passed = kept.passed().remove(&own_key)?;
     let until_now = passed.into_iter().filter(|other| other.id() <= record.id());

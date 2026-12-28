@@ -168,6 +168,9 @@ fn submit(args: &[OsString]) -> Result<(Job, Turn), Word> {
         Some(outer) => pool.enter_inside(&request, outer)?,
         None => None,
     };
+    if !is_off && inside.is_none() {
+        request.check_isolation(&pool.settings, true)?;
+    }
     let around = request.numbers_around();
     let turn = if is_off {
         Turn::Now(pool.enter_without_a_queue(&request)?)

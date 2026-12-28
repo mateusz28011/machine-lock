@@ -81,6 +81,8 @@ pub struct Record {
     pub words: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclusive_reason: Option<String>,
     /// Whether `run` started it, so that its output and its end are kept.
     #[serde(default)]
     pub job: bool,

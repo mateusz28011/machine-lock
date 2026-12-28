@@ -333,6 +333,7 @@ pub struct Options {
     pub run_limit: Option<Option<Duration>>,
     pub only_now: bool,
     pub label: Option<String>,
+    pub exclusive_reason: Option<String>,
 }
 
 impl Options {
@@ -342,6 +343,14 @@ impl Options {
         let wrong = |error: String| format!("{name}: {error}");
         match name {
             "--exclusive" => self.add(Need::Exclusive)?,
+            "--reason" => {
+                let text = given.value("why the command needs the machine alone")?;
+                let text = text.trim();
+                if text.is_empty() || text.starts_with("--") || text.chars().any(char::is_control) {
+                    return Err("--reason needs a nonempty single line explaining isolation".into());
+                }
+                self.exclusive_reason = Some(text.to_owned());
+            }
             "--lock-path" => {
                 let path = given.value("a path")?;
                 if path.is_empty() {
@@ -483,6 +492,7 @@ mod tests {
             run_limit: Some(Some(Duration::from_secs(3600))),
             only_now: true,
             label: Some("nightly".to_owned()),
+            exclusive_reason: None,
         };
         assert_eq!(Options::parse(text), Ok(expected));
         let none = Options::parse("--timeout none").unwrap();

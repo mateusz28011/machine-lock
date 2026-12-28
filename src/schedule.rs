@@ -773,6 +773,7 @@ mod tests {
                 folder: "one".into(),
                 words: Vec::new(),
                 label: None,
+                exclusive_reason: None,
                 job: false,
                 owner: None,
                 pid: 1,

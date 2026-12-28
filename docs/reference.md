@@ -185,6 +185,7 @@ With or without `run`:
 | `--use NAME[=N],...` | ask for this much of these resources, such as `cores=4,memory=8`; without a number, 1 |
 | `--all NAME` | ask for all of one resource |
 | `--use none` | ask for nothing, for a script that puts `machine-lock` in front of its own parts. It starts at once, and its parts queue like any other command |
+| `--reason TEXT` | explain why the command needs exclusive access. One nonempty line, stored up to 200 characters in `exclusive_reason` on exclusive requests and shown in `explain` |
 | `--exclusive` | run while nobody else loads the machine, that is, asks for slots, cores, memory or a GPU. Those who have only [things of their own names](#the-pool) stay. With `--use port=1` besides, it waits for that too |
 | `--priority N` | go before waiting commands with a lower number; 0 if not given, and it can be negative |
 | `--timeout DURATION` | give up waiting after `90s`, `5m` or `1h`; `none`: never |
@@ -338,6 +339,7 @@ headroom = 1.25      # at least 1
 order = "arrival"    # or "fair": first the project with the fewest commands running
 backfill = true      # may a command that fits now pass an earlier one that does not fit yet?
 short_below = "30s"  # prefer known short jobs, or "none" to disable
+reason_after = "none" # require a reason for unbounded or long exclusive reservations, e.g. "5m"
 warn_after = "5m"    # report delays in status, or "none" to disable
 max_passed = 5       # after being passed so often a command is passed no more; "none": no limit
 
@@ -385,6 +387,27 @@ interpreters = ["sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3"]
 - A command line that asks for more than there is of something, or for a resource that is not in the settings,
   is refused. If a command already waits when the number is lowered below what it asks for, it ends with
   status 2 and the reason. With a rule [it is different](#rules-for-commands).
+
+### Exclusive reservations
+
+Set `queue.reason_after` to a duration to require `--reason` before an exclusive request enters
+the queue. This includes rules and foreground commands, which have no enforced runtime limit.
+A supervised job with an effective `--run-limit` strictly below that duration is exempt.
+The waiting or answer timeout never counts as a runtime limit. A rule can supply the reason.
+Without a reason the command exits with status 2 before creating a job. `explain` previews
+the refusal. A command running inside an existing reservation needs no new reason.
+Set `none` (the default) to disable this check. Use `0s` to cover all exclusive reservations.
+
+An attached `run` or `wait` can warn once on stderr, even with `--json`, when a fresh sample
+shows less than half the reserved CPU in use and this job is blocking another for at least
+`queue.warn_after`. Short calls can end before a sample is available. The job keeps its reservation.
+
+After a successful or cancelled standalone exclusive job, `insights` and the job answer can flag
+possible serial measurements if another job waited through at least `queue.warn_after` of the run.
+This uses a measured mean of at most a quarter of the machine's cores, even with brief peaks.
+Check for external work, separate shared setup and build steps, and split independent measurements
+into smaller batches. Text shows up to 20 candidates. `insights --json` lists them in
+`serial_measurements`. Setting `queue.warn_after` to `none` disables both diagnostics.
 
 ### Who goes first
 
@@ -494,6 +517,10 @@ says the same for all projects:
   a rule for the command counts, then the settings of the pool. The command line goes before both.
 
 ## The hook
+
+On `SubagentStart` the Claude Code and Codex plugin supplies queue guidance in
+`hookSpecificOutput.additionalContext`. It covers shared budgets, isolation, batch size and
+task scope. With `MACHINE_LOCK=off` the hook stays silent on this event.
 
 `machine-lock hook` is for the programs of agents: Claude Code, Codex and Antigravity call it before each
 shell command, once [the plugin](../README.md#tell-your-agents) is installed. It reads what they tell on

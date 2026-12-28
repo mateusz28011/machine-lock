@@ -1,5 +1,5 @@
-//! `machine-lock hook`: refuses the heavy commands that an agent starts beside the queue. It reads what
-//! Claude Code, Codex and Antigravity tell before each shell command.
+//! `machine-lock hook`: points subagents to the queue and refuses heavy commands started beside it.
+//! It reads events from Claude Code, Codex and Antigravity.
 //!
 //! It is never in the way: whatever it does not understand, or cannot read, passes.
 
@@ -19,6 +19,14 @@ const LONGEST_TEXT: usize = 100_000;
 const LONGEST_CALL: usize = 200;
 const LONGEST_LIST: usize = 5;
 
+const SUBAGENT_GUIDANCE: &str = concat!(
+    "Use `machine-lock run` for builds, test suites and benchmarks. ",
+    "Use a shared `--use` budget for ordinary builds and tests. Use `MACHINE_LOCK_JOBS` for worker counts. ",
+    "Reserve `--exclusive` for work that needs isolation and explain it with `--reason`. ",
+    "Keep repeated measurements in short batches so other jobs can run between them. ",
+    "Stay within your assigned scope and leave other agents' jobs alone."
+);
+
 /// What to print about an event, if anything.
 pub fn answer(event: &str) -> Option<String> {
     let event: Value = serde_json::from_str(event).ok()?;
@@ -33,6 +41,15 @@ pub fn answer(event: &str) -> Option<String> {
             |reason| json!({"decision": "deny", "reason": reason}),
         );
         return Some(answer.to_string());
+    }
+    if event["hook_event_name"] == "SubagentStart" && event["agent_type"].is_string() {
+        return (!is_off()).then(|| {
+            json!({"hookSpecificOutput": {
+                "hookEventName": "SubagentStart",
+                "additionalContext": SUBAGENT_GUIDANCE,
+            }})
+            .to_string()
+        });
     }
     // Codex, which numbers its turns, says Bash on Windows too, but starts PowerShell there.
     let is_codex_on_windows = cfg!(windows) && event.get("turn_id").is_some();
@@ -61,10 +78,14 @@ fn folder(value: &Value) -> Option<PathBuf> {
     folder.is_absolute().then_some(folder)
 }
 
+fn is_off() -> bool {
+    env::var_os("MACHINE_LOCK").is_some_and(|value| value == "off")
+}
+
 /// Why the agent may not start this, and what to call instead.
 fn refusal(text: &Value, language: Language, folder: Option<PathBuf>) -> Option<String> {
     let text = text.as_str().filter(|text| text.len() <= LONGEST_TEXT)?;
-    if env::var_os("MACHINE_LOCK").is_some_and(|value| value == "off") {
+    if is_off() {
         return None;
     }
     let pool = Pool::open().ok()?;

@@ -479,6 +479,78 @@ fn a_job_that_had_the_machine_alone_hears_of_it_only_if_others_waited() {
     assert_eq!(advice(&place, 3).as_deref(), Some(expected));
 }
 
+#[test]
+fn serial_measurement_advice_uses_average_cpu_across_distinct_commands() {
+    let place = twelve_cores();
+    for (options, name) in [
+        (&["--exclusive"][..], "before"),
+        (&["--exclusive"][..], "after"),
+        (&[][..], "peer"),
+    ] {
+        let output = Watcher::new(place.run(options, "go", name)).finish();
+        assert_eq!(output.status, Some(0));
+    }
+
+    let start = 1_000_000;
+    let run_ms = 360_000;
+    for (id, mean) in [(1, 2.5), (2, 0.1)] {
+        let begin = start + (id - 1) * run_ms;
+        change(&place, id, |record| {
+            record["request"]["granted_at"] = json!(begin);
+            record["ended_at"] = json!(begin + run_ms);
+            record["ran_ms"] = json!(run_ms);
+            record["usage"] = json!({"cores_mean":mean,"cores_peak":10.0,"memory_peak":1 << 30});
+            record["conditions"] = json!({"cores":12,"load":null,"disk_free":null});
+            record["origin"]["is_whole"] = json!(true);
+        });
+    }
+    change(&place, 2, |record| record["result"] = json!("cancelled"));
+    change(&place, 3, |record| {
+        record["request"]["queued_at"] = json!(start + 100);
+        record["request"]["granted_at"] = json!(start + 2 * run_ms);
+        record["waited_ms"] = json!(2 * run_ms - 100);
+    });
+
+    let reports = || parsed(&place.ask(&["insights", "--json"]))["serial_measurements"].clone();
+    let found = reports();
+    assert_eq!(found.as_array().unwrap().len(), 2, "{found}");
+    for (row, id) in found.as_array().unwrap().iter().zip([2, 1]) {
+        assert_eq!(row["job"], id);
+        assert_eq!(row["waiting_jobs"], 1);
+        assert_eq!(row["cores_peak"], 10.0);
+        assert_eq!(row["ran_ms"], run_ms);
+        let message = row["message"].as_str().unwrap();
+        assert!(message.contains("smaller batches"), "{message}");
+        assert!(message.contains("--use"), "{message}");
+        assert!(place.ask(&["insights"]).contains(message));
+        let waited = place
+            .tool()
+            .args(["wait", "--json", &id.to_string()])
+            .output()
+            .unwrap();
+        let waited = parsed(&String::from_utf8(waited.stdout).unwrap());
+        assert_eq!(waited["advice"], message, "{waited}");
+    }
+
+    // Busy jobs and named resources held by a peer are not evidence of serial blockage.
+    change(&place, 1, |record| {
+        record["usage"]["cores_mean"] = json!(8.0)
+    });
+    assert_eq!(reports().as_array().unwrap().len(), 1);
+    let peer = place.job_record(3);
+    change(&place, 3, |record| {
+        record["request"]["need"] = json!({"use": {"simulator": 1}});
+    });
+    assert_eq!(reports(), json!([]));
+    change(&place, 3, |record| *record = peer);
+    assert_eq!(reports().as_array().unwrap().len(), 1);
+
+    place.set("queue.warn_after", "10m");
+    assert_eq!(reports(), json!([]));
+    place.set("queue.warn_after", "none");
+    assert_eq!(reports(), json!([]));
+}
+
 /// Nobody may ever call it with the same words again, so there is no waiting for the third time.
 #[test]
 fn one_job_is_enough_if_the_call_itself_asked_for_the_whole_machine() {

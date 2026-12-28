@@ -118,6 +118,12 @@ carries less than you wrote: raise what the command asks for.
 
 ### When the queue stalls
 
+Use `machine-lock set queue.reason_after 5m` to require an explanation for long or unbounded
+exclusive reservations. Use `none` to restore the default. Keep the timing step isolated and
+let separate setup and build jobs share the machine. Check `serial_measurements` in
+`machine-lock insights --json` for past jobs that left others waiting.
+
+
 After `queue.warn_after` (5m), check `machine-lock status` for exclusive blockers, spare capacity
 and low average CPU use. Check external workers before lowering a reservation. Review fixed
 worker flags in batch files with `machine-lock explain` and use `MACHINE_LOCK_JOBS`.

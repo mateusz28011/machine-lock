@@ -95,10 +95,17 @@ pub(super) fn report(pool: &Pool, as_json: bool) -> String {
         .iter()
         .filter(|j| j.request.need.is_exclusive())
         .count();
+    let serial: Vec<_> = settings.warn_after.map_or_else(Vec::new, |at_least| {
+        records
+            .iter()
+            .filter_map(|job| exclusive::serial_measurement(job, &records, &outer, at_least))
+            .collect()
+    });
     if as_json {
         return json!({"jobs":count,"samples":total,"rejected":rejected,"exclusive_jobs":exclusive,
             "adaptive_enabled":enabled,"min_samples":minimum,"headroom":settings.adaptive_headroom,
-            "min_free_memory":settings.min_free_memory,"pressure":pressure,"commands":rows})
+            "min_free_memory":settings.min_free_memory,"pressure":pressure,"commands":rows,
+            "serial_measurements":serial})
         .to_string();
     }
     let mode = if enabled { "on" } else { "off" };
@@ -109,6 +116,9 @@ pub(super) fn report(pool: &Pool, as_json: bool) -> String {
         let _ = write!(text, "\nrejected: {}", reasons(&rejected));
     }
     let _ = write!(text, "\n{}", ram(&pressure));
+    for measurement in serial.iter().take(20) {
+        let _ = write!(text, "\n{}", measurement.message);
+    }
     if !rows.is_empty() {
         text.push_str("\nEstimates for default requests only. Check current rules with machine-lock explain <command>.");
     }
@@ -132,8 +142,8 @@ pub(super) fn report(pool: &Pool, as_json: bool) -> String {
             let _ = write!(text, "\n  {advice}");
         }
     }
-    if rows.len() > 20 {
-        text.push_str("\nFor all commands: machine-lock insights --json");
+    if rows.len() > 20 || serial.len() > 20 {
+        text.push_str("\nFor the full report: machine-lock insights --json");
     }
     text
 }

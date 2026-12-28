@@ -1,5 +1,17 @@
 {
   "hooks": {
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/pre-tool-use.sh\"",
+            "commandWindows": "set NoDefaultCurrentDirectoryInExePath=1& machine-lock hook 2>nul || \"%LOCALAPPDATA%\\Programs\\machine-lock\\machine-lock.exe\" hook 2>nul & exit 0",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "Bash",

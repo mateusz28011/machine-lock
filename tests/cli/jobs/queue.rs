@@ -284,3 +284,62 @@ fn old_jobs_go_when_another_one_ends() {
         .expect(0, "passed");
     wait_until("the old job to go", || (place.jobs() == [2]).then_some(()));
 }
+
+#[test]
+fn long_exclusive_reservations_need_a_reason_before_admission() {
+    let place = Place::with("queue.reason_after 5m");
+    for limit in ["5m", "1h", "none"] {
+        let output = place
+            .run(
+                &["--json", "--exclusive", "--run-limit", limit],
+                "go",
+                "forbidden",
+            )
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(answer["id"].is_null());
+        assert!(answer["reason"].as_str().unwrap().contains("--reason"));
+    }
+    assert!(
+        place
+            .refused(&["--exclusive", "echo"], 2)
+            .contains("--reason")
+    );
+    assert!(
+        place
+            .refused(&["run", "--exclusive", "--reason", "  ", "echo"], 2)
+            .contains("--reason")
+    );
+    assert!(
+        place
+            .ask(&["explain", "run", "--exclusive", "echo"])
+            .contains("--reason")
+    );
+    assert!(!place.has("forbidden", "started"));
+    let mut job = place.hold_job(
+        &[
+            "--exclusive",
+            "--reason",
+            "  compare latency  ",
+            "--label",
+            "benchmark",
+        ],
+        "first",
+    );
+    assert_eq!(
+        place.job_record(1)["request"]["exclusive_reason"],
+        "compare latency"
+    );
+    assert!(place.ask(&["status", "--json"]).contains("compare latency"));
+    place.release("first");
+    job.finish().expect(0, "passed");
+    Watcher::new(place.run(&["--exclusive", "--run-limit", "4m"], "go", "short"))
+        .finish()
+        .expect(0, "passed");
+    place.set("queue.reason_after", "none");
+    Watcher::new(place.run(&["--exclusive"], "go", "legacy"))
+        .finish()
+        .expect(0, "passed");
+}

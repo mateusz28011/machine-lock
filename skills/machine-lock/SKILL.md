@@ -18,6 +18,13 @@ memory with `--use` and use the same `--lock-path` on every writer to shared out
 timing or tests that require it. Check `machine-lock explain` for fixed worker counts above the
 budget or inside exclusive builds. Use `MACHINE_LOCK_JOBS` instead of a fixed `-j` count.
 
+When delegating to a subagent, pass on the queue rules, scope and output paths. Claude Code and
+Codex also receive a reminder on `SubagentStart`. Give an explicit `--reason` for isolation.
+With `queue.reason_after` enabled, an exclusive command needs it unless a supervised runtime
+limit is shorter. Split independent measurements into short batches. If `run` or `wait` warns
+on stderr about a blocked peer, check external workers and use `machine-lock insights` to review
+possible serial measurements. Leave other sessions' jobs alone.
+
 ## Run a job
 
 1. **Start it so that you are called when it ends.** In Claude Code and Antigravity that is a background
@@ -68,7 +75,7 @@ a null `id`. Read `reason` and correct the call.
 - **A script that calls `machine-lock` for its own parts** asks for nothing itself:
   `machine-lock run --use none scripts/verify`.
 - **A result that is a time**, such as a benchmark, needs the machine alone, however short it is:
-  `machine-lock run --exclusive cargo bench`. Meanwhile all other heavy work waits, so builds and ordinary
+  `machine-lock run --exclusive --reason "measure latency" cargo bench`. Meanwhile all other heavy work waits, so builds and ordinary
   tests leave that option out.
 - **A script or batch file of your own** hides from the rules what it starts, so say what that needs:
   `machine-lock run --use cores=4 sh /tmp/build.sh`.

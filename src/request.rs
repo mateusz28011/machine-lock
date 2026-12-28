@@ -43,6 +43,7 @@ pub struct Request {
     pub lock_paths: Vec<String>,
     pub estimated_run_ms: Option<u64>,
     label: Option<String>,
+    pub exclusive_reason: Option<String>,
     /// Whether the rule of a project asks for it, which can name things that nobody has set up here.
     pub is_of_project: bool,
     /// What the rule asks for that is not on this machine, and what becomes of that.
@@ -128,6 +129,13 @@ impl Request {
         let timeout = resolve(places(), |options| options.timeout, || settings.timeout);
         let run_limit = resolve(places(), |options| options.run_limit, || settings.run_limit);
         let label = places().find_map(|(_, options)| options.label.as_ref());
+        let exclusive_reason = if need.value.is_exclusive() {
+            places()
+                .find_map(|(_, options)| options.exclusive_reason.as_ref())
+                .map(|text| text.chars().take(LONGEST_LABEL).collect())
+        } else {
+            None
+        };
         Ok(Request {
             need,
             priority,
@@ -137,6 +145,7 @@ impl Request {
             estimated_run_ms: None,
             only_now: places().any(|(_, options)| options.only_now),
             label: label.map(|label| label.chars().take(LONGEST_LABEL).collect()),
+            exclusive_reason,
             is_of_project,
             note,
             origin,
@@ -162,6 +171,21 @@ impl Request {
         }
     }
 
+    /// Only supervised jobs have an enforceable runtime limit.
+    pub fn check_isolation(&self, settings: &Settings, job: bool) -> Result<(), String> {
+        if self.need.value.is_exclusive()
+            && self.exclusive_reason.is_none()
+            && let Some(threshold) = settings.reason_after
+            && !(job && self.run_limit.value.is_some_and(|limit| limit < threshold))
+        {
+            return Err(format!(
+                "queue.reason_after requires --reason TEXT for exclusive work without a run limit below {}. Explain why isolation is needed or share the machine with --use",
+                crate::duration::show(threshold)
+            ));
+        }
+        Ok(())
+    }
+
     pub fn numbers_around(&self) -> Vec<u64> {
         self.around.iter().map(|record| record.id).collect()
     }
@@ -180,6 +204,7 @@ impl Request {
             folder: self.folder.clone(),
             words: shorten(&self.words),
             label: self.label.clone(),
+            exclusive_reason: self.exclusive_reason.clone(),
             job: self.job,
             owner: self.owner.clone(),
             pid: std::process::id(),

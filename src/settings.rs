@@ -19,7 +19,7 @@ pub const ADVISE_AFTER: Duration = Duration::from_secs(30);
 const MEMORY: &str = "memory";
 
 /// The settings with a fixed name. Resources and commands have the names that people give them.
-const KNOWN: [(&str, &str); 24] = [
+const KNOWN: [(&str, &str); 25] = [
     ("pressure", "min_free_memory"),
     ("adaptive", "enabled"),
     ("adaptive", "min_samples"),
@@ -29,6 +29,7 @@ const KNOWN: [(&str, &str); 24] = [
     ("queue", "max_passed"),
     ("queue", "short_below"),
     ("queue", "warn_after"),
+    ("queue", "reason_after"),
     ("defaults", "use"),
     ("defaults", "timeout"),
     ("defaults", "answer_in"),
@@ -70,6 +71,7 @@ pub struct Settings {
     machine: Machine,
     pub policy: Policy,
     pub warn_after: Option<Duration>,
+    pub reason_after: Option<Duration>,
     pub min_free_memory: u64,
     pub adaptive_enabled: bool,
     pub adaptive_min_samples: usize,
@@ -126,6 +128,7 @@ impl Settings {
             adaptive_min_samples: 5,
             adaptive_headroom: 1.25,
             warn_after: Some(Duration::from_secs(300)),
+            reason_after: None,
             policy: Policy {
                 short_below: Some(Duration::from_secs(30)),
                 memory_pressure: None,
@@ -260,6 +263,7 @@ impl Settings {
             }
             ("queue", "short_below") => self.policy.short_below = limit(value)?,
             ("queue", "warn_after") => self.warn_after = limit(value)?,
+            ("queue", "reason_after") => self.reason_after = limit(value)?,
             ("queue", "max_passed") => {
                 self.policy.max_passed = match value.as_str() {
                     Some("none") => None,
@@ -449,6 +453,7 @@ impl Settings {
             max_passed,
             json!(show_limit(self.policy.short_below)),
             json!(show_limit(self.warn_after)),
+            json!(show_limit(self.reason_after)),
             json!(self.need.to_string()),
             json!(show_limit(self.timeout)),
             json!(show_limit(self.answer_in)),
@@ -656,6 +661,7 @@ mod tests {
             ("queue.max_passed", "5"),
             ("queue.short_below", "\"30s\""),
             ("queue.warn_after", "\"5m\""),
+            ("queue.reason_after", "\"none\""),
             ("defaults.use", "\"slots=1\""),
             ("defaults.timeout", "\"none\""),
             ("defaults.answer_in", "\"none\""),
@@ -755,6 +761,7 @@ mod tests {
             ("queue.backfill = \"yes\"", "queue.backfill must be"),
             ("queue.short_below = -1", "queue.short_below must be"),
             ("queue.warn_after = 5", "queue.warn_after must be"),
+            ("queue.reason_after = 5", "queue.reason_after must be"),
             ("queue.max_passed = -1", "queue.max_passed must be"),
             ("defaults.use = 1", "defaults.use must be a text"),
             (

@@ -347,6 +347,8 @@ struct Watch<'a> {
     is_asked: bool,
     /// Whether it was said that this is not possible.
     has_complained: bool,
+    /// Next live warning check, or none if disabled or a warning was already printed.
+    next_warning_check: Option<Instant>,
 }
 
 impl<'a> Watch<'a> {
@@ -365,6 +367,7 @@ impl<'a> Watch<'a> {
             until,
             is_asked: false,
             has_complained: false,
+            next_warning_check: pool.settings.warn_after.map(|_| Instant::now()),
         }
     }
 
@@ -401,11 +404,38 @@ impl<'a> Watch<'a> {
             if record.is_over() || is_late || (is_news(&record) && !self.is_asked) {
                 return Some(record);
             }
+            self.warn_if_blocking(&record, left);
             let pause = look_after(begun.elapsed());
-            let pause = left.unwrap_or(pause).min(pause);
+            let pause = self.until.map_or(pause, |until| {
+                until.saturating_duration_since(Instant::now()).min(pause)
+            });
             if let Err(RecvTimeoutError::Disconnected) = self.over.recv_timeout(pause) {
                 thread::sleep(pause);
             }
+        }
+    }
+
+    fn warn_if_blocking(&mut self, record: &Record, left: Option<Duration>) {
+        let Some(next) = self.next_warning_check else {
+            return;
+        };
+        let instant = Instant::now();
+        if self.is_asked
+            || record.state() != State::Running
+            || record.running_mean.is_none()
+            || instant < next
+            // A snapshot can briefly wait for the ledger lock.
+            || left.is_some_and(|left| left <= 2 * crate::ledger::SHORT_PATIENCE)
+        {
+            return;
+        }
+        let Some(warn_after) = self.pool.settings.warn_after else {
+            return;
+        };
+        self.next_warning_check = Some(instant + Duration::from_secs(10));
+        if let Some(message) = report::blocked_waiter_warning(self.pool, record, warn_after) {
+            say(&format!("warning: {message}"));
+            self.next_warning_check = None;
         }
     }
 

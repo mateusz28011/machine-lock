@@ -7,8 +7,9 @@ use serde::Serialize;
 use crate::duration::show;
 use crate::ledger::now;
 use crate::options::{CORES, SLOTS};
-use crate::pool::Snapshot;
-use crate::schedule::Quantity;
+use crate::pool::{Pool, Snapshot};
+use crate::record::Record;
+use crate::schedule::{self, Policy, Quantity};
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -94,15 +95,11 @@ pub(super) fn for_snapshot(
         if !job.job || job.without_place.is_some() {
             continue;
         }
-        let Some((at, mean)) = jobs.look(job.id).and_then(|record| record.running_mean) else {
+        let sample = jobs.look(job.id).and_then(|record| record.running_mean);
+        let Some(mean) = recent_mean(sample, observed) else {
             continue;
         };
-        let resource = crate::schedule::in_use(std::slice::from_ref(job), &settings.policy);
-        let Some((used, _)) = resource.get(CORES) else {
-            continue;
-        };
-        let reserved = used.as_f64();
-        if underused(observed, at, mean, reserved) {
+        if let Some(reserved) = underused(job, &settings.policy, mean) {
             warnings.push(Warning::LowCpuUse {
                 message: format!("job {} averaged {mean} cores with {reserved} reserved. Check for external workers before reducing its budget", job.id),
                 job:job.id,cores_mean:mean,reserved,
@@ -152,14 +149,65 @@ pub(super) fn for_snapshot(
     warnings
 }
 
-fn underused(now: u64, at: u64, mean: f64, reserved: f64) -> bool {
-    now.checked_sub(at).is_some_and(|age| age <= 60_000) && mean >= 0.0 && mean * 2.0 < reserved
+/// A live warning goes to the caller of the underused job when placement also shows it as a blocker.
+pub(crate) fn blocked_waiter_warning(
+    pool: &Pool,
+    job: &crate::job::record::Record,
+    warn_after: Duration,
+) -> Option<String> {
+    let observed = now();
+    let mean = recent_mean(job.running_mean, observed)?;
+    let reserved = underused(&job.request, &pool.settings.policy, mean)?;
+    let snapshot = pool.snapshot().ok()?;
+    let id = job.id();
+    if snapshot.problem.is_some() || !snapshot.running.iter().any(|record| record.id == id) {
+        return None;
+    }
+    let (waiting, _) = snapshot
+        .waiting
+        .iter()
+        .filter(|(record, reason)| {
+            Duration::from_millis(observed.saturating_sub(record.queued_at)) >= warn_after
+                && reason.blocked_by.iter().any(|blocker| blocker.id == id)
+        })
+        .min_by_key(|(record, _)| (record.queued_at, record.id))?;
+    Some(format!(
+        "job {id} averaged {mean} cores with {reserved} reserved and is blocking overdue job {}. Check for external workers before reducing its budget",
+        waiting.id
+    ))
+}
+
+fn recent_mean(sample: Option<(u64, f64)>, now: u64) -> Option<f64> {
+    let (at, mean) = sample?;
+    (now.checked_sub(at)? <= 60_000 && mean.is_finite() && mean >= 0.0).then_some(mean)
+}
+
+fn underused(job: &Record, policy: &Policy, mean: f64) -> Option<f64> {
+    let resource = schedule::in_use(std::slice::from_ref(job), policy);
+    let reserved = resource.get(CORES)?.0.as_f64();
+    (mean * 2.0 < reserved).then_some(reserved)
 }
 
 #[test]
-fn low_usage_needs_a_fresh_sample_below_half_the_reservation() {
-    assert!(underused(100_000, 80_000, 1.9, 4.0));
-    assert!(!underused(100_000, 80_000, 2.0, 4.0));
-    assert!(!underused(100_000, 10_000, 0.0, 4.0));
-    assert!(!underused(100_000, 110_000, 0.0, 4.0));
+fn low_usage_needs_a_fresh_and_valid_sample() {
+    assert_eq!(recent_mean(Some((80_000, 1.9)), 100_000), Some(1.9));
+    for (at, mean) in [
+        (10_000, 0.0),
+        (110_000, 0.0),
+        (80_000, -1.0),
+        (80_000, f64::NAN),
+    ] {
+        assert_eq!(recent_mean(Some((at, mean)), 100_000), None);
+    }
+}
+
+#[test]
+fn low_usage_means_less_than_half_the_reservation() {
+    use crate::job::record::{State, tests::record};
+
+    let mut job = record(1, State::Running).request;
+    job.need = crate::options::parse_need("cores=4").unwrap();
+    let settings = crate::ledger::built_in_settings();
+    assert_eq!(underused(&job, &settings.policy, 1.99), Some(4.0));
+    assert_eq!(underused(&job, &settings.policy, 2.0), None);
 }

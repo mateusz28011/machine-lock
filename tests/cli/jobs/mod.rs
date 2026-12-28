@@ -4,6 +4,7 @@ mod answers;
 mod beside;
 mod ending;
 mod insights;
+mod live;
 mod nothing;
 mod queue;
 #[cfg(unix)]

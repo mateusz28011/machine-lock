@@ -58,14 +58,14 @@ machine-lock queues builds, tests and benchmarks from all projects on this machi
   machine-lock log ID [--tail N]         everything that a job printed, or its last lines
   machine-lock cancel [--force] ID...    stop jobs; those of other sessions only with --force
   machine-lock status [--recent]         what runs, what waits and why, and which jobs have ended
-  machine-lock insights [--json]         learned budgets, rejected samples, exclusive use and RAM history
+  machine-lock insights [--json]         budgets, samples, serial measurements, exclusive use and RAM history
   machine-lock usage                     what each command asked for and used, and what to correct
   machine-lock [options] <command>       run it here, for programs that need a terminal or input
   machine-lock explain [run] [options] <command>    what it would ask for and wait for; runs nothing
   machine-lock priority ID N             let a waiting command go earlier or later
   machine-lock settings                  every setting; to change one: machine-lock help settings
   machine-lock setup, machine-lock update    teach it to your agents, and get the newest version
-  machine-lock hook                      what the plugin of the agents calls before each command
+  machine-lock hook                      guide subagents and check shell commands
 
 `run` answers when the job has ended: start it in the background if you can, and leave it running. Its
 first line has the ID. If the call is cut off or ends with status 75, the job goes on: `machine-lock
@@ -77,7 +77,7 @@ Options, with or without `run`:
   --all NAME            all there is of one resource
   --use none            no room at all, for a script whose parts ask with machine-lock themselves
   --exclusive           block other heavy work for timing or isolation. Check fixed worker counts.
-                        Otherwise use project rules, settings or one slot with its share of cores.
+  --reason TEXT         why isolation is needed for an exclusive reservation (queue.reason_after)
   --priority N          go before waiting commands with a lower number; 0 if not given
   --timeout DURATION    give up after 90s, 5m or 1h in the queue
   --try                 do not wait in the queue: status 4 if there is no room now
@@ -112,7 +112,8 @@ Edits that would make settings.toml larger than 1 MiB leave it unchanged.
   adaptive.min_samples  how many reliable measurements are needed (5)
   adaptive.headroom     multiply measured peaks by this factor before rounding up (1.25)
   queue.short_below    prefer known short jobs below this duration within the pass limit (30s, none off)
-  queue.warn_after     warn in status after this much waiting (5m, none off)
+  queue.warn_after     warn in status and live on stderr in run/wait after this wait (5m, none off)
+  queue.reason_after   require --reason for exclusive work unbounded or limited to this long or more (none off)
   queue.order          arrival, or fair: first the project with the fewest commands running
   queue.backfill       true: a command that fits may pass an earlier one that does not fit yet
   queue.max_passed     after being passed so often a command is passed no more; none: no limit
@@ -316,6 +317,7 @@ fn run(options: &Options, words: &[OsString]) -> Result<End, String> {
     if pool.outer(&request)?.is_some() {
         return Ok(system::run_without_lock(command));
     }
+    request.check_isolation(&pool.settings, false)?;
     if let Some(note) = &request.note {
         say(note);
     }
@@ -412,6 +414,8 @@ fn explain(args: &[OsString]) -> Result<End, String> {
         "it would start at once, without a place (MACHINE_LOCK=off)".to_owned()
     } else if let Some(outer) = outer {
         format!("it would run at once, inside command {outer}")
+    } else if let Err(reason) = request.check_isolation(&pool.settings, is_job) {
+        format!("it would be refused: {reason}")
     } else if request.need.value.is_nothing() {
         "it would start at once, without a place".to_owned()
     } else if let Some(waiting) = pool.would_wait(&request)? {
@@ -425,6 +429,9 @@ fn explain(args: &[OsString]) -> Result<End, String> {
         "it would start at once".to_owned()
     };
     let mut text = report::explain(&pool, &request, outer.is_some(), &now);
+    if let Some(reason) = &request.exclusive_reason {
+        text += &format!("\nisolation   {reason}");
+    }
     if is_job {
         text += &format!("\n{}", job::explain(&options, &pool, &request)?);
     }
