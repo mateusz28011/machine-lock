@@ -173,7 +173,8 @@ builds a shared budget and split independent measurements into smaller batches.
 
 While you are attached, `run` and `wait` warn once on stderr if your job uses less than half its
 reserved cores and blocks another job past `queue.warn_after`. Check `machine-lock insights`
-for possible serial measurements after a job ends. These warnings never stop a running job.
+for possible serial measurements after a job ends. A missing CPU peak still permits warnings
+based on the measured average. Adaptive budgets still require both peaks. Warnings never stop a running job.
 
 ## Say what the machine has
 

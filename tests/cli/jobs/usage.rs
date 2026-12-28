@@ -773,3 +773,64 @@ fn the_list_has_a_line_for_each_command() {
     let labels = rows.as_array().unwrap().iter().map(|row| &row["label"]);
     assert!(labels.into_iter().any(|label| label == "the nightly"));
 }
+
+#[test]
+fn a_missing_cpu_peak_still_allows_serial_advice_but_never_a_budget() {
+    let place =
+        Place::with("cores 16\nslots 2\nmemory 24\nadaptive.enabled true\nadaptive.min_samples 1");
+    for (options, name) in [(&["--exclusive"][..], "measure"), (&[][..], "peer")] {
+        Watcher::new(place.run(options, "go", name))
+            .finish()
+            .expect(0, "passed");
+    }
+    let start = 1_000_000;
+    let ran = 4_849_136;
+    change(&place, 1, |r| {
+        r["request"]["granted_at"] = json!(start);
+        r["ended_at"] = json!(start + ran);
+        r["ran_ms"] = json!(ran);
+        r["usage"] = json!({"cores_mean":3.81,"cores_peak":null,"memory_peak":6_u64<<30});
+        r["conditions"] = json!({"cores":16,"load":null,"disk_free":null});
+        r["origin"]["is_whole"] = json!(true);
+    });
+    change(&place, 2, |r| {
+        r["request"]["queued_at"] = json!(start + 100);
+        r["request"]["granted_at"] = json!(start + ran);
+        r["waited_ms"] = json!(ran - 100);
+    });
+    let report = || parsed(&place.ask(&["insights", "--json"]));
+    let insights = report();
+    let row = &insights["serial_measurements"][0];
+    assert_eq!(row["job"], 1, "{insights}");
+    assert_eq!(row["cores_mean"], 3.81);
+    assert_eq!(row.get("cores_peak"), Some(&Value::Null));
+    let message = row["message"].as_str().unwrap();
+    assert!(message.contains("peak unavailable"), "{message}");
+    assert!(place.ask(&["insights"]).contains(message));
+    assert_eq!(
+        parsed(&place.ask(&["wait", "1", "--json"]))["advice"],
+        message
+    );
+    let group = insights["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["last_job"] == 1)
+        .unwrap();
+    assert_eq!(group["samples"], 0);
+    assert!(group["budget"].is_null());
+    assert_eq!(group["rejected"]["CPU peak is missing or zero"], 1);
+    change(&place, 1, |r| {
+        r["load_before"] = json!(1.0);
+        r["conditions"]["load"] = json!(10.0);
+    });
+    assert_eq!(report()["serial_measurements"], json!([]));
+    change(&place, 1, |r| r["conditions"]["load"] = Value::Null);
+    for (mean, peak) in [(4.01, None), (3.81, Some(3.0)), (-1.0, None)] {
+        change(&place, 1, |r| {
+            r["usage"]["cores_mean"] = json!(mean);
+            r["usage"]["cores_peak"] = json!(peak);
+        });
+        assert_eq!(report()["serial_measurements"], json!([]));
+    }
+}

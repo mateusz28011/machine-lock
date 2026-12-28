@@ -58,7 +58,7 @@ machine-lock queues builds, tests and benchmarks from all projects on this machi
   machine-lock log ID [--tail N]         everything that a job printed, or its last lines
   machine-lock cancel [--force] ID...    stop jobs; those of other sessions only with --force
   machine-lock status [--recent]         what runs, what waits and why, and which jobs have ended
-  machine-lock insights [--json]         budgets, samples, serial measurements, exclusive use and RAM history
+  machine-lock insights [--json]         budgets, serial work even without CPU peaks, exclusive use and RAM history
   machine-lock usage                     what each command asked for and used, and what to correct
   machine-lock [options] <command>       run it here, for programs that need a terminal or input
   machine-lock explain [run] [options] <command>    what it would ask for and wait for; runs nothing

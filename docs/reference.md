@@ -107,7 +107,8 @@ every five seconds if there are so many processes that a look takes long.
 
 - `cores_mean`: how many cores they kept busy, on average over the whole time.
 - `cores_peak`: the same over the busiest ten seconds, because a build that compiles on eight cores and then
-  links on one needs its eight.
+  links on one needs its eight. A gap longer than ten seconds between readings, including
+  the first reading after startup, makes this value null. The cumulative CPU time still gives a mean.
 - `memory_peak`: the most bytes that all of them had together. Memory that several processes share can
   count more than once, and a peak between two looks is missed.
 
@@ -405,6 +406,9 @@ shows less than half the reserved CPU in use and this job is blocking another fo
 After a successful or cancelled standalone exclusive job, `insights` and the job answer can flag
 possible serial measurements if another job waited through at least `queue.warn_after` of the run.
 This uses a measured mean of at most a quarter of the machine's cores, even with brief peaks.
+Live warnings can resume on a fresh reading after a sampling gap. Serial measurement advice
+also works with a missing peak. The text says CPU peak unavailable and `cores_peak` stays null in
+JSON. Such a run cannot teach a resource budget.
 Check for external work, separate shared setup and build steps, and split independent measurements
 into smaller batches. Text shows up to 20 candidates. `insights --json` lists them in
 `serial_measurements`. Setting `queue.warn_after` to `none` disables both diagnostics.
