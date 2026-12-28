@@ -107,10 +107,8 @@ impl Watcher {
 
     /// Only publish a mean when the most recent measurement is still fresh.
     pub fn running_mean(&self) -> Option<f64> {
-        let since = self.started.elapsed().saturating_sub(5 * EACH);
         let seen = self.seen.try_lock().ok()?;
-        let usage = seen.1.usage(since)?;
-        usage.cores_peak.map(|_| usage.cores_mean)
+        recent_mean(&seen.1, self.started.elapsed())
     }
 
     /// The worst since the start and what the command took, with a last look unless that takes too long.
@@ -121,6 +119,12 @@ impl Watcher {
         let seen = self.seen.lock().expect("nobody fails with it");
         (seen.0, seen.1.usage(end))
     }
+}
+
+// CPU time is cumulative even when a gap invalidates the busiest ten seconds.
+fn recent_mean(meter: &Meter, elapsed: Duration) -> Option<f64> {
+    let since = elapsed.saturating_sub(5 * EACH);
+    Some(meter.usage(since)?.cores_mean)
 }
 
 /// `load 31 on 12 cores · 0.2 GB of disk free`, or nothing when the system says nothing.
@@ -186,6 +190,19 @@ mod tests {
         is_first.recv().unwrap();
         thread::sleep(Duration::from_millis(50));
         assert_eq!(watcher.stop().1, None);
+    }
+
+    #[test]
+    fn a_fresh_cumulative_cpu_reading_recovers_after_a_sampling_gap() {
+        let mut meter = Meter::default();
+        for second in [1, 12, 13] {
+            let time = Duration::from_secs(second);
+            meter.look(time, Spent { time, memory: None });
+        }
+        let end = Duration::from_secs(13);
+        assert_eq!(meter.usage(end).unwrap().cores_peak, None);
+        assert_eq!(recent_mean(&meter, end), Some(1.0));
+        assert_eq!(recent_mean(&meter, end + 6 * EACH), None);
     }
 
     #[test]

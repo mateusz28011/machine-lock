@@ -23,7 +23,8 @@ Codex also receive a reminder on `SubagentStart`. Give an explicit `--reason` fo
 With `queue.reason_after` enabled, an exclusive command needs it unless a supervised runtime
 limit is shorter. Split independent measurements into short batches. If `run` or `wait` warns
 on stderr about a blocked peer, check external workers and use `machine-lock insights` to review
-possible serial measurements. Leave other sessions' jobs alone.
+possible serial measurements. A missing CPU peak still permits a warning based on the average.
+Never size a reservation from that average alone. Leave other sessions' jobs alone.
 
 ## Run a job
 

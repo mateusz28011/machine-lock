@@ -34,7 +34,7 @@ pub(super) struct SerialMeasurement {
     job: u64,
     ran_ms: u64,
     cores_mean: f64,
-    cores_peak: f64,
+    cores_peak: Option<f64>,
     waiting_jobs: usize,
     pub message: String,
 }
@@ -62,14 +62,14 @@ pub(super) fn serial_measurement(
     }
     let usage = job.usage?;
     let cores_mean = usage.cores_mean;
-    let cores_peak = usage.cores_peak?;
+    let cores_peak = usage.cores_peak;
     let host = job.conditions?;
     if host.cores < 2
         || !(0.0..=host.cores as f64 / 4.0).contains(&cores_mean)
-        || !cores_peak.is_finite()
-        || cores_peak < cores_mean
+        || cores_peak.is_some_and(|peak| !peak.is_finite() || peak < cores_mean)
+        // Without a reliable peak only credit the measured mean for a rise in system load.
         || !explains_load(
-            cores_peak,
+            cores_peak.unwrap_or(cores_mean),
             host.cores,
             host.load.unwrap_or_default(),
             job.load_before,
@@ -89,6 +89,10 @@ pub(super) fn serial_measurement(
     } else {
         format!("{waiting_jobs} jobs waited")
     };
+    let peak = match cores_peak {
+        Some(peak) => format!(" and peaked at {peak:.2}"),
+        None => " (CPU peak unavailable)".to_owned(),
+    };
     Some(SerialMeasurement {
         job: job.id(),
         ran_ms,
@@ -96,8 +100,8 @@ pub(super) fn serial_measurement(
         cores_peak,
         waiting_jobs,
         message: format!(
-            "Job {} held the machine for {} while {waited}. It averaged {cores_mean:.2} of {} cores \
-             and peaked at {cores_peak:.2}. Check for serial measurements or external workers. \
+            "Job {} held the machine for {} while {waited}. It averaged {cores_mean:.2} of {} cores{peak}. \
+             Check for serial measurements or external workers. \
              Split independent measurements into smaller batches and queue build and setup phases \
              separately with --use when they can share the machine.",
             job.id(),
