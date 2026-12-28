@@ -172,8 +172,17 @@ It also flags repeated exclusive runs that left room for waiting jobs. Keep benc
     machine-lock set queue.max_passed 20          # how many may pass a command that does not fit yet
     machine-lock set slots 0                      # pause: what runs goes on, what waits keeps its place
 
-A setting holds for everybody, at once. Without any, there is one slot per six cores, and commands start in
-the order in which they came, except that up to five that fit may pass one that does not fit yet. While a
+Settings apply to everyone. By default there is one slot per six cores. Up to five competing
+commands may pass an earlier one. Among equals, jobs that took at most 30 seconds in at least
+three matching successful runs get preference. Set `queue.short_below` to `none` to disable it.
+After five minutes of waiting, `machine-lock status` flags delays, exclusive blockers and signs
+of unused capacity. Set `queue.warn_after` to change this threshold or `none` to silence warnings.
+
+Use `machine-lock explain` before reserving the whole machine for a build. It flags unnecessary
+isolation and fixed worker counts that may override the budget, including in local batch files.
+The command and its reservation stay as requested.
+
+While a
 command runs, macOS and Windows do not fall asleep by themselves. Each command finds in
 `MACHINE_LOCK_JOBS`, `CARGO_BUILD_JOBS` and `CMAKE_BUILD_PARALLEL_LEVEL` how many jobs to start: the cores that
 it asked for by number, or else twice its share of them, because builds seldom keep all their jobs busy.

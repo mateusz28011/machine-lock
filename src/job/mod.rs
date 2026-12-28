@@ -210,6 +210,16 @@ pub fn run(args: &[OsString]) -> Result<End, String> {
     if let Some(note) = request.ok().and_then(|request| request.note) {
         watch.mention(&note);
     }
+    if let Some(job) = watch.jobs.look(id)
+        && job.request.without_place.is_none()
+        && job.request.around.is_empty()
+    {
+        for warning in
+            crate::guidance::warnings(&job.request.words, &job.request.need, &pool.settings)
+        {
+            say(&warning);
+        }
+    }
     watch.announce_and_answer(why, is_refused)
 }
 

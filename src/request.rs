@@ -41,6 +41,7 @@ pub struct Request {
     pub run_limit: Sourced<Option<Duration>>,
     pub only_now: bool,
     pub lock_paths: Vec<String>,
+    pub estimated_run_ms: Option<u64>,
     label: Option<String>,
     /// Whether the rule of a project asks for it, which can name things that nobody has set up here.
     pub is_of_project: bool,
@@ -133,6 +134,7 @@ impl Request {
             timeout,
             run_limit,
             lock_paths,
+            estimated_run_ms: None,
             only_now: places().any(|(_, options)| options.only_now),
             label: label.map(|label| label.chars().take(LONGEST_LABEL).collect()),
             is_of_project,
@@ -171,6 +173,7 @@ impl Request {
             state: State::Waiting,
             need: self.need.value.clone(),
             priority: self.priority.value,
+            estimated_run_ms: self.estimated_run_ms,
             lock_paths: self.lock_paths.clone(),
             passed: 0,
             project: self.project.clone(),

@@ -337,6 +337,8 @@ headroom = 1.25      # at least 1
 [queue]
 order = "arrival"    # or "fair": first the project with the fewest commands running
 backfill = true      # may a command that fits now pass an earlier one that does not fit yet?
+short_below = "30s"  # prefer known short jobs, or "none" to disable
+warn_after = "5m"    # report delays in status, or "none" to disable
 max_passed = 5       # after being passed so often a command is passed no more; "none": no limit
 
 [defaults]
@@ -390,6 +392,20 @@ A higher priority goes first. Among equals it is the order of arrival, or with `
 project with the fewest commands running. A project is a repository, or a folder outside of one, and
 a second worktree counts as a project of its own.
 
+Within a tie in priority and project load, shorter jobs can move ahead. The estimate is the
+longest of at least three recent successful, fully measured standalone runs of the same command
+in the same project folder with the same reservation. Matching Git worktrees share history.
+`explain` shows the estimate when available, as does `estimated_run_ms` in queue records.
+This works independently of adaptive budgets. The queue prefers estimates at or below
+`queue.short_below` (default 30s). This preference never crosses an exclusive request or a path
+lock and requires backfill and a finite pass limit. Set the threshold to `none` to disable it.
+
+After a wait of `queue.warn_after` (default 5m), `status` and the `warnings` array in
+`status --json` identify the delay and may flag an exclusive blocker, unreserved capacity or
+a running job averaging less than half its reserved cores. Running averages refresh about every
+30 seconds. Samples older than a minute are ignored. Check external workers before reducing a
+reservation. Set the threshold to `none` to disable these warnings.
+
 A command that does not fit yet can be passed by later ones that do. That keeps the machine busy, and a big
 command waits a little longer: once it was passed `max_passed` times it goes before everybody else, whatever
 their priority, and those that want the same resource wait behind it even if there is room for them. With
@@ -397,6 +413,14 @@ their priority, and those that want the same resource wait behind it even if the
 count.
 
 ### How many build jobs
+
+`explain`, foreground commands and `run` give advice on exclusive builds and tests and on
+recognized fixed worker counts such as `-j 12` above the supplied budget. For exclusive builds
+even a smaller fixed count can be a problem when switching to a shared budget. Checks include
+simple shell commands and local UTF-8 batch files up to 1 MiB, without executing scripts or
+following nested includes. They can miss dynamic commands or flag branches that never run.
+Advice never changes arguments, reservations or exit codes.
+
 
 The command finds in `MACHINE_LOCK_JOBS` how many parallel jobs it should start: the cores that it asked
 for, or else its share of the cores by slots, times `overcommit`. Builds seldom keep all their jobs busy, so

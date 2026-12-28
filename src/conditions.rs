@@ -105,6 +105,14 @@ impl Watcher {
         watcher
     }
 
+    /// Only publish a mean when the most recent measurement is still fresh.
+    pub fn running_mean(&self) -> Option<f64> {
+        let since = self.started.elapsed().saturating_sub(5 * EACH);
+        let seen = self.seen.try_lock().ok()?;
+        let usage = seen.1.usage(since)?;
+        usage.cores_peak.map(|_| usage.cores_mean)
+    }
+
     /// The worst since the start and what the command took, with a last look unless that takes too long.
     pub fn stop(self) -> (Option<Conditions>, Option<Usage>) {
         let end = self.started.elapsed();

@@ -135,6 +135,34 @@ fn adaptive_budgets_need_enough_reliable_runs_for_the_same_command_and_folder() 
 }
 
 #[test]
+fn short_job_preference_uses_three_matching_successes() {
+    let place = Place::with("cores 8\nslots 1\nqueue.short_below 30s");
+    after(&place, &[], &[1.0; 3]);
+    for (id, ms) in [(1, 1_000), (2, 1_500), (3, 2_000)] {
+        change(&place, id, |record| record["ran_ms"] = json!(ms));
+    }
+
+    let mut first = place.hold_job(&["--exclusive"], "holder");
+    let mut long = place.queue_job(&[], "hold", "without_history");
+    let mut short = place.queue_job(&[], "go", "job");
+    let waiting = || parsed(&place.ask(&["status", "--json"]))["waiting"].clone();
+    assert_eq!(waiting()[0]["id"], short.id());
+    assert_eq!(waiting()[0]["estimated_run_ms"], 2_000);
+    assert_eq!(waiting()[1]["id"], long.id());
+
+    place.set("queue.short_below", "none");
+    assert_eq!(waiting()[0]["id"], long.id());
+    place.set("queue.short_below", "30s");
+    assert_eq!(waiting()[0]["id"], short.id());
+
+    place.release("holder");
+    first.finish().expect(0, "passed");
+    short.finish().expect(0, "passed");
+    place.release("without_history");
+    long.finish().expect(0, "passed");
+}
+
+#[test]
 fn adaptive_history_follows_the_same_package_across_worktrees() {
     let place = twelve_cores();
     let app = place.root.join("app");

@@ -381,8 +381,16 @@ impl Job {
         let watched = group.clone();
         let folder = std::env::current_dir().unwrap_or_default();
         let watcher = Watcher::start(folder, started, move || watched.spent());
+        let mut next_sample = Duration::from_secs(30);
         let result = loop {
             let ran = started.elapsed();
+            if ran >= next_sample && self.pool.settings.warn_after.is_some() {
+                next_sample = ran + Duration::from_secs(30);
+                if let Some(mean) = watcher.running_mean() {
+                    self.own.record.running_mean = Some((now(), mean));
+                    let _ = self.own.save();
+                }
+            }
             let left = self.run_limit.map(|(limit, _)| limit.saturating_sub(ran));
             let pause = look_after(ran);
             match ended.recv_timeout(left.map_or(pause, |left| left.min(pause))) {
@@ -404,6 +412,7 @@ impl Job {
             }
         };
         group.leave();
+        self.own.record.running_mean = None;
         (self.own.record.conditions, self.own.record.usage) = watcher.stop();
         result
     }

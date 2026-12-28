@@ -7,6 +7,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::time::Duration;
 
 use serde::{Serialize, Serializer};
 
@@ -30,6 +31,8 @@ pub struct Policy {
     pub backfill: bool,
     /// How often a command is passed at most, whatever the reason.
     pub max_passed: Option<u32>,
+    /// Prefer fitting jobs with an estimate at or below this duration.
+    pub short_below: Option<Duration>,
 }
 
 /// So much of a resource, exactly, although a share of the cores need not be a whole number.
@@ -110,6 +113,14 @@ struct Take<'a> {
 }
 
 impl Policy {
+    pub fn short_preference(&self) -> Option<Duration> {
+        if self.backfill && self.max_passed.is_some() {
+            self.short_below
+        } else {
+            None
+        }
+    }
+
     /// Of a thing that only the rule of a project names there is one.
     fn capacity(&self, name: &str) -> u64 {
         self.capacities.get(name).copied().unwrap_or(1)
@@ -548,6 +559,30 @@ impl<'a> Queue<'a> {
     fn sort(&mut self) {
         let mut waiting = std::mem::take(&mut self.waiting);
         waiting.sort_by_cached_key(|waiter| self.rank(waiter));
+        if let Some(limit) = self.policy.short_preference() {
+            let permits_preference = |waiter: &Waiter<'_>| {
+                self.may_be_passed(waiter)
+                    && !waiter.record.need.is_exclusive()
+                    && waiter.record.lock_paths.is_empty()
+            };
+            // Move short jobs only within a tie in priority and project load. An exclusive
+            // request or a path reservation keeps its original place in that order.
+            for tied in waiting.chunk_by_mut(|first, second| {
+                let (_, priority, load, _) = self.rank(first);
+                let (_, other_priority, other_load, _) = self.rank(second);
+                priority == other_priority
+                    && load == other_load
+                    && permits_preference(first)
+                    && permits_preference(second)
+            }) {
+                tied.sort_by_key(|waiter| {
+                    waiter
+                        .record
+                        .estimated_run_ms
+                        .is_none_or(|ms| Duration::from_millis(ms) > limit)
+                });
+            }
+        }
         self.waiting = waiting;
     }
 
@@ -692,6 +727,7 @@ mod tests {
             order: Order::Arrival,
             backfill: false,
             max_passed: Some(20),
+            short_below: None,
         };
         for (name, amount) in amounts {
             // `all` stands for 0, which is no amount that can be asked for.
@@ -731,6 +767,7 @@ mod tests {
                 need: parse_need(need).unwrap(),
                 lock_paths: Vec::new(),
                 priority: 0,
+                estimated_run_ms: None,
                 passed: 0,
                 project: "one".into(),
                 folder: "one".into(),
@@ -782,6 +819,53 @@ mod tests {
 
     /// What it shows, resources, settings, commands, what starts, who was passed.
     type Start<'a> = (&'a str, &'a str, &'a str, &'a str, &'a [u64], &'a str);
+
+    #[test]
+    fn short_jobs_are_preferred_only_within_the_same_rank() {
+        let mut policy = policy("cores=8", "backfill max=1");
+        policy.short_below = Some(Duration::from_secs(30));
+        let mut jobs = records("1 waits cores=8\n2 waits cores=2");
+        jobs[1].estimated_run_ms = Some(30_000);
+        let first = plan(&jobs, &policy);
+        assert_eq!(first.grants, [2]);
+        assert_eq!(first.passed, BTreeMap::from([(1, 1)]));
+
+        jobs[0].passed = 1;
+        assert_eq!(plan(&jobs, &policy).grants, [1]);
+        jobs[0].passed = 0;
+        jobs[0].priority = 1;
+        assert_eq!(plan(&jobs, &policy).grants, [1]);
+        jobs[0].priority = 0;
+        jobs[1].estimated_run_ms = Some(30_001);
+        assert_eq!(plan(&jobs, &policy).grants, [1]);
+        jobs[1].estimated_run_ms = Some(1_000);
+        policy.short_below = None;
+        assert_eq!(plan(&jobs, &policy).grants, [1]);
+        policy.short_below = Some(Duration::from_secs(30));
+        policy.backfill = false;
+        assert_eq!(plan(&jobs, &policy).grants, [1]);
+        policy.backfill = true;
+        policy.max_passed = None;
+        assert_eq!(plan(&jobs, &policy).grants, [1]);
+    }
+
+    #[test]
+    fn short_jobs_respect_fair_order_exclusive_jobs_and_paths() {
+        let mut policy = policy("cores=8", "backfill fair");
+        policy.short_below = Some(Duration::from_secs(30));
+        let mut jobs = records("1 runs cores=1 in=two\n2 waits cores=7\n3 waits cores=2 in=two");
+        jobs[2].estimated_run_ms = Some(1_000);
+        assert_eq!(plan(&jobs, &policy).grants, [2]);
+
+        let mut jobs = records("1 waits cores=8\n2 waits exclusive\n3 waits cores=2");
+        jobs[2].estimated_run_ms = Some(1_000);
+        assert_eq!(plan(&jobs, &policy).grants, [1]);
+
+        jobs.remove(1);
+        jobs[0].lock_paths.push("/out".into());
+        jobs[1].lock_paths.push("/out".into());
+        assert_eq!(plan(&jobs, &policy).grants, [1]);
+    }
 
     #[test]
     fn paths_are_acquired_together_and_share_the_queue_order() {

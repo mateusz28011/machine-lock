@@ -19,7 +19,7 @@ pub const ADVISE_AFTER: Duration = Duration::from_secs(30);
 const MEMORY: &str = "memory";
 
 /// The settings with a fixed name. Resources and commands have the names that people give them.
-const KNOWN: [(&str, &str); 22] = [
+const KNOWN: [(&str, &str); 24] = [
     ("pressure", "min_free_memory"),
     ("adaptive", "enabled"),
     ("adaptive", "min_samples"),
@@ -27,6 +27,8 @@ const KNOWN: [(&str, &str); 22] = [
     ("queue", "order"),
     ("queue", "backfill"),
     ("queue", "max_passed"),
+    ("queue", "short_below"),
+    ("queue", "warn_after"),
     ("defaults", "use"),
     ("defaults", "timeout"),
     ("defaults", "answer_in"),
@@ -67,6 +69,7 @@ impl Machine {
 pub struct Settings {
     machine: Machine,
     pub policy: Policy,
+    pub warn_after: Option<Duration>,
     pub min_free_memory: u64,
     pub adaptive_enabled: bool,
     pub adaptive_min_samples: usize,
@@ -122,7 +125,9 @@ impl Settings {
             adaptive_enabled: false,
             adaptive_min_samples: 5,
             adaptive_headroom: 1.25,
+            warn_after: Some(Duration::from_secs(300)),
             policy: Policy {
+                short_below: Some(Duration::from_secs(30)),
                 memory_pressure: None,
                 capacities: auto.iter().chain(&["gpu"]).map(|n| capacity(n)).collect(),
                 order: Order::Arrival,
@@ -253,6 +258,8 @@ impl Settings {
             ("queue", "backfill") => {
                 self.policy.backfill = value.as_bool().ok_or("must be true or false")?;
             }
+            ("queue", "short_below") => self.policy.short_below = limit(value)?,
+            ("queue", "warn_after") => self.warn_after = limit(value)?,
             ("queue", "max_passed") => {
                 self.policy.max_passed = match value.as_str() {
                     Some("none") => None,
@@ -440,6 +447,8 @@ impl Settings {
             json!(order),
             json!(self.policy.backfill),
             max_passed,
+            json!(show_limit(self.policy.short_below)),
+            json!(show_limit(self.warn_after)),
             json!(self.need.to_string()),
             json!(show_limit(self.timeout)),
             json!(show_limit(self.answer_in)),
@@ -645,6 +654,8 @@ mod tests {
             ("adaptive.min_samples", "5"),
             ("queue.backfill", "true"),
             ("queue.max_passed", "5"),
+            ("queue.short_below", "\"30s\""),
+            ("queue.warn_after", "\"5m\""),
             ("defaults.use", "\"slots=1\""),
             ("defaults.timeout", "\"none\""),
             ("defaults.answer_in", "\"none\""),
@@ -742,6 +753,8 @@ mod tests {
             ("resources.\"a b\" = 1", "resources.a b is no name"),
             ("queue.order = \"random\"", "queue.order must be"),
             ("queue.backfill = \"yes\"", "queue.backfill must be"),
+            ("queue.short_below = -1", "queue.short_below must be"),
+            ("queue.warn_after = 5", "queue.warn_after must be"),
             ("queue.max_passed = -1", "queue.max_passed must be"),
             ("defaults.use = 1", "defaults.use must be a text"),
             (

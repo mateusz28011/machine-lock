@@ -4,12 +4,14 @@
 //! report that a command waits, and it reads the records of the pool. Every wait gives up after
 //! `support::HANG`.
 
+mod batch;
 mod command_line;
 mod crash;
 mod documents;
 mod hook;
 mod inside;
 mod jobs;
+mod parallel;
 mod path_locks;
 mod pressure;
 mod processes;

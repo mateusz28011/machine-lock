@@ -125,9 +125,7 @@ impl Pool {
             folder,
         )?;
         request.around = self.around()?;
-        if self.settings.adaptive_enabled {
-            crate::job::adaptive::apply(self, &mut request);
-        }
+        crate::job::adaptive::apply(self, &mut request);
         Ok(request)
     }
 

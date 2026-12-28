@@ -13,6 +13,11 @@ of all agents, as the machine carries:
 
 Everything light you run directly. So does a server that stays up, which would keep its place forever.
 
+Before an ordinary build or test, including a batch script, omit `--exclusive`. Reserve cores and
+memory with `--use` and use the same `--lock-path` on every writer to shared outputs. Isolate only
+timing or tests that require it. Check `machine-lock explain` for fixed worker counts above the
+budget or inside exclusive builds. Use `MACHINE_LOCK_JOBS` instead of a fixed `-j` count.
+
 ## Run a job
 
 1. **Start it so that you are called when it ends.** In Claude Code and Antigravity that is a background
@@ -26,8 +31,8 @@ Everything light you run directly. So does a server that stays up, which would k
    was cut off, or ended with status 75, the job still goes on: get its answer with `machine-lock wait ID`,
    started like in step 1. The first line of `run` has the ID, and so has `machine-lock status --recent`.
 4. **Before you mend what failed**, read `While it ran`. With a load of twice the cores or more, or with less
-   than a few GB of disk, a time limit or a write may have failed and not the code: run the failed test alone,
-   with `--exclusive`, or make room first.
+   than a few GB of disk, a time limit or a write may have failed and not the code: make room first,
+   then retry only the failed test.
 5. **When a line says what the job `asked for` and `used`**, correct the rule as it says in the same piece of
    work, and commit it with that, or tell your user where the project wants no other changes. Leave the rule
    if a compiler server, a build daemon or Docker does the work: their cores are not in the number.

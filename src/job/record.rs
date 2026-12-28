@@ -73,6 +73,9 @@ pub struct Record {
     /// What the command took of the machine.
     #[serde(default)]
     pub usage: Option<Usage>,
+    /// Sample time and mean CPU cores since start, only while running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_mean: Option<(u64, f64)>,
     /// How many build jobs it was told to start.
     #[serde(default)]
     pub build_jobs: Option<u64>,
@@ -101,6 +104,7 @@ impl Record {
             is_left: false,
             conditions: None,
             usage: None,
+            running_mean: None,
             build_jobs: None,
             load_before: None,
             origin: None,

@@ -104,3 +104,72 @@ fn after_two_dashes_status_is_a_program() {
         assert!(text.starts_with("machine-lock "), "{output:?}");
     }
 }
+
+#[test]
+fn overdue_waits_report_unreserved_capacity_and_respect_the_setting() {
+    use serde_json::json;
+
+    use crate::crash::{plant, record};
+
+    let place = Place::with(
+        "resources.cores 8
+resources.memory 16
+slots 2
+queue.warn_after 5m",
+    );
+    let running = record(1, "running", json!({ "use": { "cores": 3, "memory": 8 } }));
+    let _holder = plant(&place, 1, Some(&running.to_string()));
+    let overdue = record(2, "waiting", json!({ "use": { "cores": 6 } }));
+    let _overdue = plant(&place, 2, Some(&overdue.to_string()));
+    let mut fresh = record(3, "waiting", json!("exclusive"));
+    fresh["queued_at"] = json!(u64::MAX);
+    let _fresh = plant(&place, 3, Some(&fresh.to_string()));
+
+    let text = place.ask(&["status"]);
+    assert!(text.contains("warning: job 2 has waited"), "{text}");
+    assert!(
+        text.contains("cores=5, memory=8, slots=2 unreserved in the pool"),
+        "{text}"
+    );
+    let status = || serde_json::from_str::<Value>(&place.ask(&["status", "--json"])).unwrap();
+    let warnings = status()["warnings"].clone();
+    assert_eq!(warnings[0]["kind"], "long_wait");
+    assert_eq!(warnings[0]["job"], 2);
+    assert_eq!(warnings[0]["waiting_jobs"], 1);
+    assert_eq!(warnings[1]["kind"], "unreserved_capacity");
+    assert_eq!(warnings[1]["unreserved"]["cores"].as_f64(), Some(5.0));
+    assert_eq!(warnings[1]["unreserved"]["memory"].as_f64(), Some(8.0));
+    assert_eq!(warnings[1]["unreserved"]["slots"].as_f64(), Some(2.0));
+    place.set("queue.warn_after", "none");
+    assert_eq!(status()["warnings"], json!([]));
+    assert!(!place.ask(&["status"]).contains("warning:"));
+}
+
+#[test]
+fn an_exclusive_blocker_points_to_insights_and_reserves_all_compute_capacity() {
+    use serde_json::json;
+
+    use crate::crash::{plant, record};
+
+    let place = Place::with(
+        "resources.cores 8
+queue.warn_after 5m",
+    );
+    let running = record(1, "running", json!("exclusive"));
+    let _holder = plant(&place, 1, Some(&running.to_string()));
+    let waiting = record(2, "waiting", json!({ "use": { "cores": 1 } }));
+    let _waiter = plant(&place, 2, Some(&waiting.to_string()));
+    let json: Value = serde_json::from_str(&place.ask(&["status", "--json"])).unwrap();
+    let warnings = json["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2);
+    assert_eq!(warnings[0]["kind"], "long_wait");
+    assert_eq!(warnings[1]["kind"], "exclusive_blocker");
+    assert_eq!(warnings[1]["job"], 1);
+    let text = place.ask(&["status"]);
+    assert!(
+        text.contains("job 1 reserved the machine exclusively"),
+        "{text}"
+    );
+    assert!(text.contains("machine-lock insights"), "{text}");
+    assert!(!text.contains("unreserved"), "{text}");
+}

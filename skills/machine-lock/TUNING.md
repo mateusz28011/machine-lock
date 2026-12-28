@@ -115,3 +115,12 @@ or set `MACHINE_LOCK_ANSWER_IN=9m` in the environment of that tool alone. For ev
 `machine-lock explain run <command>` names your rule as the one that counts. Then start several of the
 jobs at once: they run side by side, and none runs much longer than alone. If one does, the machine
 carries less than you wrote: raise what the command asks for.
+
+### When the queue stalls
+
+After `queue.warn_after` (5m), check `machine-lock status` for exclusive blockers, spare capacity
+and low average CPU use. Check external workers before lowering a reservation. Review fixed
+worker flags in batch files with `machine-lock explain` and use `MACHINE_LOCK_JOBS`.
+Jobs with at least three matching successes and a maximum duration up to `queue.short_below`
+(30s) get preference within ties, subject to backfill and a finite pass limit. Set either
+duration to `none` to turn its feature off.

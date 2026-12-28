@@ -72,6 +72,8 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lock_paths: Vec<String>,
     pub priority: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_run_ms: Option<u64>,
     /// How often a command that came later, or ranks lower, got a place before this one.
     pub passed: u32,
     pub project: String,

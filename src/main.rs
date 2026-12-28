@@ -4,12 +4,14 @@
 mod conditions;
 mod duration;
 mod files;
+mod guidance;
 mod hook;
 mod job;
 mod ledger;
 mod limited;
 mod options;
 mod owner;
+mod parallel;
 mod path_lock;
 mod pool;
 mod pressure;
@@ -74,8 +76,8 @@ Options, with or without `run`:
   --lock-path PATH      reserve this exact path in the pool while running. Repeat for more paths
   --all NAME            all there is of one resource
   --use none            no room at all, for a script whose parts ask with machine-lock themselves
-  --exclusive           no other load on the machine, for benchmarks. Without any of these the
-                        project's .machine-lock.toml or the settings decide; else one slot with its cores
+  --exclusive           block other heavy work for timing or isolation. Check fixed worker counts.
+                        Otherwise use project rules, settings or one slot with its share of cores.
   --priority N          go before waiting commands with a lower number; 0 if not given
   --timeout DURATION    give up after 90s, 5m or 1h in the queue
   --try                 do not wait in the queue: status 4 if there is no room now
@@ -109,6 +111,8 @@ Edits that would make settings.toml larger than 1 MiB leave it unchanged.
   adaptive.enabled      learn across Git worktrees for matching commands and directories (false)
   adaptive.min_samples  how many reliable measurements are needed (5)
   adaptive.headroom     multiply measured peaks by this factor before rounding up (1.25)
+  queue.short_below    prefer known short jobs below this duration within the pass limit (30s, none off)
+  queue.warn_after     warn in status after this much waiting (5m, none off)
   queue.order          arrival, or fair: first the project with the fewest commands running
   queue.backfill       true: a command that fits may pass an earlier one that does not fit yet
   queue.max_passed     after being passed so often a command is passed no more; none: no limit
@@ -230,7 +234,20 @@ fn texts(words: &[OsString]) -> Vec<String> {
 fn resolve(options: &Options, words: &[OsString]) -> Result<(Pool, Request), String> {
     let pool = Pool::open()?;
     let folder = env::current_dir().unwrap_or_default();
-    let request = pool.resolve(options, &texts(words), &folder)?;
+    let mut request = pool.resolve(options, &texts(words), &folder)?;
+    if !is_off()? && request.around.is_empty() {
+        let warnings = guidance::warnings(&request.words, &request.need.value, &pool.settings);
+        if !warnings.is_empty() {
+            request.note = Some(
+                request
+                    .note
+                    .into_iter()
+                    .chain(warnings)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        }
+    }
     Ok((pool, request))
 }
 

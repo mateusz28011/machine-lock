@@ -148,39 +148,65 @@ impl Samples {
 }
 
 pub fn apply(pool: &Pool, request: &mut Request) {
-    let settings = &pool.settings;
-    if !settings.adaptive_enabled
-        || settings.has_custom_need()
-        || request.need.is_explicit()
-        || !request.around.is_empty()
-        || !matches!(&request.need.value, Need::Use(parts)
-            if parts.len() == 1 && parts.get(SLOTS) == Some(&Amount::Units(1)))
-        // A non-Unicode argument or folder may have been stored with replacement characters.
+    // A non-Unicode argument or folder may have been stored with replacement characters.
+    if !request.around.is_empty()
         || request.folder().contains('\u{fffd}')
         || request.words.iter().any(|word| word.contains('\u{fffd}'))
     {
         return;
     }
-
-    let records = recent(pool);
+    let settings = &pool.settings;
+    let adaptive = settings.adaptive_enabled
+        && !settings.has_custom_need()
+        && !request.need.is_explicit()
+        && matches!(&request.need.value, Need::Use(parts)
+            if parts.len() == 1 && parts.get(SLOTS) == Some(&Amount::Units(1)));
+    let short = settings.policy.short_preference().is_some()
+        && request.need.value.is_load()
+        && !request.need.value.is_exclusive()
+        && request.lock_paths.is_empty();
+    let records = match (adaptive, short) {
+        (true, _) => recent(pool),
+        (false, true) => Jobs::of_pool(pool).last(100, Duration::from_millis(50)),
+        (false, false) => return,
+    };
     let outer: HashSet<_> = records
         .iter()
         .flat_map(|job| &job.request.around)
         .copied()
         .collect();
-    let at_least = settings.advise_after.unwrap_or(ADVISE_AFTER);
-    let mut samples = Samples::default();
     let identity = group_key(request.folder(), &request.words);
-    for job in &records {
-        if job.request.words.len() == request.words.len() && record_key(job) == identity {
+    let matching: Vec<_> = records
+        .iter()
+        .filter(|job| job.request.words.len() == request.words.len() && record_key(job) == identity)
+        .collect();
+    if adaptive {
+        let at_least = settings.advise_after.unwrap_or(ADVISE_AFTER);
+        let mut samples = Samples::default();
+        for job in &matching {
             let _ = samples.add(job, &outer, at_least);
         }
+        if let Some(need) = samples.budget(settings) {
+            request.apply_budget(
+                need,
+                format!("adaptive history, {} measured jobs", samples.count),
+            );
+        }
     }
-    if let Some(need) = samples.budget(settings) {
-        request.apply_budget(
-            need,
-            format!("adaptive history, {} measured jobs", samples.count),
-        );
+    if short {
+        let mut count = 0;
+        let mut longest = 0;
+        for job in matching {
+            if job.request.need == request.need.value
+                && !outer.contains(&job.id())
+                && incomplete(job).is_none()
+                && let Some(ms) = job.ran_ms
+            {
+                count += 1;
+                longest = longest.max(ms);
+            }
+        }
+        request.estimated_run_ms = (count >= 3).then_some(longest);
     }
 }
 
@@ -206,7 +232,7 @@ fn budget(settings: &Settings, samples: usize, cores: f64, memory: u64) -> Optio
     ])))
 }
 
-fn rejection(job: &Record, at_least: Duration) -> Option<&'static str> {
+fn incomplete(job: &Record) -> Option<&'static str> {
     if job.state() != State::Passed {
         return Some("job did not pass");
     }
@@ -221,6 +247,13 @@ fn rejection(job: &Record, at_least: Duration) -> Option<&'static str> {
     }
     if !job.origin.as_ref().is_some_and(|origin| origin.is_whole) {
         return Some("whole command was not measured");
+    }
+    None
+}
+
+fn rejection(job: &Record, at_least: Duration) -> Option<&'static str> {
+    if let Some(reason) = incomplete(job) {
+        return Some(reason);
     }
     if job
         .ran_ms

@@ -1,5 +1,7 @@
 //! What `status`, `settings` and `explain` print.
 
+mod warnings;
+
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -154,6 +156,7 @@ pub fn status(
     machine: &Conditions,
 ) -> String {
     let in_use = schedule::in_use(&snapshot.running, &pool.settings.policy);
+    let warnings = warnings::for_snapshot(snapshot, &pool.settings, &in_use, jobs);
     let in_use: Vec<_> = in_use
         .iter()
         .map(|(name, (used, capacity))| format!("{name} {used} of {capacity}"))
@@ -165,6 +168,10 @@ pub fn status(
     );
     if let Some(problem) = &snapshot.problem {
         text += &format!("problem: {problem}\n");
+    }
+
+    for warning in warnings {
+        text += &format!("warning: {}\n", warning.message());
     }
 
     let running = snapshot.running.iter().map(|record| {
@@ -243,6 +250,7 @@ pub fn status_json(
     machine: &Conditions,
 ) -> Value {
     let in_use = schedule::in_use(&snapshot.running, &pool.settings.policy);
+    let warnings = warnings::for_snapshot(snapshot, &pool.settings, &in_use, jobs);
     let resources: serde_json::Map<_, _> = in_use
         .into_iter()
         .map(|(name, (used, capacity))| {
@@ -276,6 +284,7 @@ pub fn status_json(
         "running": running.collect::<Vec<_>>(),
         "waiting": waiting,
         "problem": snapshot.problem,
+        "warnings": warnings,
     });
     if let Some(recent) = recent {
         let ended = recent.iter().map(|record| ended_json(record, jobs));
@@ -334,13 +343,17 @@ pub fn explain(pool: &Pool, request: &Request, is_inside: bool, now: &str) -> St
         true => String::new(),
         false => format!("\nlock paths  {}", request.lock_paths.join(", ")),
     };
+    let estimate = request
+        .estimated_run_ms
+        .map(|ms| format!("\nestimate    {ms} ms maximum from matching runs"))
+        .unwrap_or_default();
     let note = request.note.as_ref();
     let note = note.map(|note| format!("\nnote        {note}"));
     format!(
         "asks for    {}  ({need}){paths}\n\
          priority    {}  ({priority})\n\
          timeout     {}  ({timeout})\n\
-         build jobs  {jobs}\n\
+         build jobs  {jobs}{estimate}\n\
          now         {now}{}",
         request.need.value,
         request.priority.value,
