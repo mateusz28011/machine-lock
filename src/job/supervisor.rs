@@ -173,9 +173,11 @@ pub fn supervise(args: &[OsString]) {
 }
 
 fn submit(args: &[OsString]) -> Result<(Job, Turn), Word> {
-    let [_, owner, args @ ..] = args else {
+    let [until, owner, args @ ..] = args else {
         return Err("no owner given".to_owned().into());
     };
+    // In the queue it could pass others, which only let so many go first.
+    in_time(until)?;
     let (options, words) = parse(args)?;
     let owner: Option<Owner> = serde_json::from_str(&owner.to_string_lossy()).unwrap_or(None);
     let folder = std::env::current_dir()
@@ -250,10 +252,13 @@ fn submit(args: &[OsString]) -> Result<(Job, Turn), Word> {
     Ok((job, turn))
 }
 
-/// Whether the caller has given up by now. `until` is in milliseconds since 1970.
-fn is_too_late(until: &OsString) -> bool {
+/// An error once the caller has given up. `until` is in milliseconds since 1970.
+fn in_time(until: &OsString) -> Result<(), String> {
     let until = until.to_str().and_then(|until| until.parse::<u64>().ok());
-    until.is_none_or(|until| now() > until)
+    match until.is_none_or(|until| now() > until) {
+        true => Err("the job could not be submitted in time, and nothing was started".into()),
+        false => Ok(()),
+    }
 }
 
 impl Job {
@@ -261,10 +266,7 @@ impl Job {
     fn is_ready(&self, until: &OsString) -> Result<(), String> {
         system::write_to(&self.own.log)
             .map_err(|error| format!("cannot write to the log of the job: {error}"))?;
-        match is_too_late(until) {
-            true => Err("the job could not be submitted in time, and nothing was started".into()),
-            false => Ok(()),
-        }
+        in_time(until)
     }
 
     fn reason_to_stop(&self) -> Option<String> {
@@ -479,9 +481,9 @@ mod tests {
 
     #[test]
     fn a_caller_that_has_given_up_gets_no_job() {
-        let until = |time: u64| is_too_late(&time.to_string().into());
-        assert!(until(now() - 1000));
-        assert!(!until(now() + 60_000));
-        assert!(is_too_late(&"soon".into()));
+        let until = |time: u64| in_time(&time.to_string().into());
+        assert!(until(now() - 1000).is_err());
+        assert!(until(now() + 60_000).is_ok());
+        assert!(in_time(&"soon".into()).is_err());
     }
 }
