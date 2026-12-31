@@ -54,10 +54,11 @@ or with no disk left, a test can fail that is right. For a command that passed, 
 `ran 14m 5s (5m 37s of it in the queue)` is a script whose own parts had to wait.
 `machine-lock log 2` prints everything.
 
-**A call that is cut off** changes nothing. If `run` or `wait` is killed, whether by a time limit or with
-its whole process group, the job goes on, and `machine-lock wait` finds it. Ctrl-C is different: on `run` it
-cancels the job, on `wait` it only ends the waiting. On Windows, a program that closes all its processes
-together with a job object that nobody may leave ends the job as well.
+**A call that is cut off** changes nothing once `run` has named the job. If `run` or `wait` is killed then,
+whether by a time limit, with its whole process group or with all processes below it, the job goes on, and
+`machine-lock wait` finds it. Ctrl-C is different: on `run` it cancels the job, on `wait` it only ends the
+waiting. On Windows, a program that closes all its processes together with a job object that nobody may
+leave ends the job as well.
 
 **A job ends with the session that started it.** The session is the nearest program behind the call that is
 neither a shell nor a wrapper: the agent, the terminal, or a tool such as make. This is a guess from the
@@ -692,4 +693,3 @@ seconds and name the process, for you to continue or to end. Ctrl-Z cannot cause
   `--answer-in`.
 - A settings file that cannot be read lets nobody start until it is put right. `status`, `wait`, `log` and
   `cancel` still work, with the built-in settings.
-- The tests run on macOS, Linux and Windows. On Windows it is known from its tests only.

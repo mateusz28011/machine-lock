@@ -49,10 +49,24 @@ use crate::{
 };
 use record::{Jobs, Record, State};
 pub use supervisor::supervise;
-use supervisor::{BY_CANCEL, BY_INTERRUPT, Word};
+use supervisor::{BY_CANCEL, BY_INTERRUPT, Word, cannot_start};
+#[cfg(windows)]
+pub use supervisor::{start_from_between, supervise_after_between};
 
 /// The word that makes this program the supervisor of a job.
 pub const SUPERVISE: &str = "__supervise";
+/// The word that makes this program start the supervisor and end. On Windows a process keeps the number
+/// of its parent, and agents stop a call together with all that they find below it by those numbers.
+#[cfg(windows)]
+pub const BETWEEN: &str = "__between";
+/// As `SUPERVISE`, but there is no job before the process between is gone. During an update an earlier
+/// version can start this one with `SUPERVISE`, and it stays there to wait for the job.
+#[cfg(windows)]
+pub const SUPERVISE_AFTER_BETWEEN: &str = "__supervise_after_between";
+#[cfg(unix)]
+const START: &str = SUPERVISE;
+#[cfg(windows)]
+const START: &str = BETWEEN;
 /// The exit status for a job that is not known, or not any more.
 const UNKNOWN: i32 = 3;
 /// How many earlier jobs are looked at for the times of earlier runs, and how long that may take.
@@ -261,18 +275,17 @@ pub fn explain(options: &Options, pool: &Pool, request: &Request) -> Result<Stri
 
 /// Starts the supervisor and waits for its word.
 fn submit(args: &[OsString], owner: Option<Owner>, limit: Duration) -> Result<Word, String> {
-    let cannot = |error| format!("cannot start the job's supervisor: {error}");
     let until = now() + (limit - FOR_THE_WORD).as_millis() as u64;
-    let mut command = Command::new(std::env::current_exe().map_err(cannot)?);
+    let mut command = Command::new(std::env::current_exe().map_err(cannot_start)?);
     command
-        .arg(SUPERVISE)
+        .arg(START)
         .arg(until.to_string())
         .arg(serde_json::to_string(&owner).expect("numbers and text"))
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = system::start_apart(&mut command).map_err(cannot)?;
+    let mut child = system::start_apart(&mut command).map_err(cannot_start)?;
     let words = child.stdout.take().expect("a pipe was asked for");
     let (sender, word) = channel();
     thread::spawn(move || sender.send(Word::hear(BufReader::new(words))));

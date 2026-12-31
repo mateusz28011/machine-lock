@@ -32,7 +32,8 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-    GetCurrentProcess, GetProcessHandleCount, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+    GetCurrentProcess, GetProcessHandleCount, INFINITE, OpenThread, ResumeThread,
+    THREAD_SUSPEND_RESUME, WaitForSingleObject,
 };
 use windows_sys::core::BOOL;
 
@@ -40,7 +41,8 @@ use super::usage::Spent;
 use crate::owner::Process;
 use crate::pool::Held;
 use crate::system::{
-    create_shared_directory, keep_to_this_process, memory_of, owned, set_job_limits, succeeded,
+    create_shared_directory, keep_to_this_process, memory_of, open_parent, owned, set_job_limits,
+    succeeded,
 };
 
 /// The exit status of a command that was ended from outside, as `taskkill` sets it.
@@ -81,7 +83,7 @@ fn keep_handles_to_this_process() {
 }
 
 /// Starts `command` outside the caller's console, process group and, where that is allowed, job
-/// object.
+/// object. It is still the caller's child, which is why a process `BETWEEN` starts the supervisor.
 pub fn start_apart(command: &mut Command) -> io::Result<Child> {
     keep_handles_to_this_process();
     let apart = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
@@ -94,6 +96,13 @@ pub fn start_apart(command: &mut Command) -> io::Result<Child> {
 
 /// Nothing to do: `start_apart` let nothing come here.
 pub fn let_go_of_the_caller() {}
+
+/// Until then, what ends all processes below the parent's parent finds this one too.
+pub fn wait_until_the_parent_is_gone() {
+    if let Some(parent) = open_parent() {
+        unsafe { WaitForSingleObject(parent.as_raw_handle(), INFINITE) };
+    }
+}
 
 /// The way to the caller, which stays open when the standard output becomes the log.
 pub fn standard_output() -> io::Result<File> {

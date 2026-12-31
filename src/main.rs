@@ -585,6 +585,16 @@ fn dispatch(words: &[OsString]) -> Result<End, String> {
         "setup" => setup::setup(&texts[1..]),
         "update" => setup::update(args),
         "hook" => Ok(hook()),
+        #[cfg(windows)]
+        job::BETWEEN => {
+            job::start_from_between(args);
+            Ok(End::Exit(0))
+        }
+        #[cfg(windows)]
+        job::SUPERVISE_AFTER_BETWEEN => {
+            job::supervise_after_between(args);
+            Ok(End::Exit(0))
+        }
         job::SUPERVISE => {
             job::supervise(args);
             Ok(End::Exit(0))
