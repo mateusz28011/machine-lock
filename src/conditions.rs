@@ -51,7 +51,8 @@ impl Conditions {
 /// Looks at the machine and at one command again and again, in a thread of its own: a disk whose server
 /// is gone may never answer, and nothing else has to wait for that.
 pub struct Watcher {
-    seen: Arc<Mutex<(Option<Conditions>, Meter)>>,
+    /// With how long the last look at the command took.
+    seen: Arc<Mutex<(Option<Conditions>, Meter, Duration)>>,
     started: Instant,
     /// Closed when the time is over.
     stop: Sender<()>,
@@ -68,7 +69,7 @@ impl Watcher {
     ) -> Self {
         let (stop, is_stopped) = channel();
         let (done, is_done) = channel::<()>();
-        let seen = Arc::new(Mutex::new((None, Meter::default())));
+        let seen = Arc::new(Mutex::new((None, Meter::default(), Duration::ZERO)));
         let watcher = Watcher {
             seen: seen.clone(),
             started,
@@ -84,6 +85,7 @@ impl Watcher {
                 if let Some(spent) = spent() {
                     let mut seen = seen.lock().expect("nobody fails with it");
                     seen.1.look(started.elapsed(), spent);
+                    seen.2 = look.elapsed();
                 }
                 // With very many processes it looks less often, so that it never costs anybody much.
                 let next_pause = (look.elapsed() * 500).clamp(EACH, 5 * EACH);
@@ -108,7 +110,7 @@ impl Watcher {
     /// Only publish a mean when the most recent measurement is still fresh.
     pub fn running_mean(&self) -> Option<f64> {
         let seen = self.seen.try_lock().ok()?;
-        recent_mean(&seen.1, self.started.elapsed())
+        recent_mean(&seen.1, seen.2, self.started.elapsed())
     }
 
     /// The worst since the start and what the command took, with a last look unless that takes too long.
@@ -121,8 +123,12 @@ impl Watcher {
     }
 }
 
-// CPU time is cumulative even when a gap invalidates the busiest ten seconds.
-fn recent_mean(meter: &Meter, elapsed: Duration) -> Option<f64> {
+// CPU time is cumulative even when a gap invalidates the busiest ten seconds. In a look that took long
+// it was read at an unknown moment, and what was spent since then would be missing.
+fn recent_mean(meter: &Meter, look: Duration, elapsed: Duration) -> Option<f64> {
+    if look > EACH {
+        return None;
+    }
     let since = elapsed.saturating_sub(5 * EACH);
     Some(meter.usage(since)?.cores_mean)
 }
@@ -201,8 +207,9 @@ mod tests {
         }
         let end = Duration::from_secs(13);
         assert_eq!(meter.usage(end).unwrap().cores_peak, None);
-        assert_eq!(recent_mean(&meter, end), Some(1.0));
-        assert_eq!(recent_mean(&meter, end + 6 * EACH), None);
+        assert_eq!(recent_mean(&meter, EACH, end), Some(1.0));
+        assert_eq!(recent_mean(&meter, EACH, end + 6 * EACH), None);
+        assert_eq!(recent_mean(&meter, 2 * EACH, end), None);
     }
 
     #[test]
