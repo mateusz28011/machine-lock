@@ -84,6 +84,25 @@ fn a_waiting_job_keeps_its_place_when_run_is_killed() {
     place.wait(2).expect(0, "passed");
 }
 
+/// An agent on Windows stops a call together with all processes below it, which it finds by their parents.
+#[cfg(windows)]
+#[test]
+fn jobs_go_on_when_run_is_killed_with_all_processes_below_it() {
+    let place = Place::for_jobs();
+    let mut running = place.hold_job(&["--exclusive"], "running");
+    let mut waiting = place.queue_job(&[], "go", "waiting");
+    for call in [&mut running, &mut waiting] {
+        let mut kill = Command::new("taskkill");
+        kill.args(["/T", "/F", "/PID", &call.child.id().to_string()]);
+        let killed = kill.output().unwrap();
+        assert!(killed.status.success(), "{killed:?}");
+        call.child.wait().unwrap();
+    }
+    place.release("running");
+    place.wait(1).expect(0, "passed");
+    place.wait(2).expect(0, "passed");
+}
+
 #[test]
 fn a_job_ends_with_the_session_that_started_it() {
     let place = Place::for_jobs();

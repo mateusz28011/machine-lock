@@ -231,7 +231,7 @@ pub fn process(pid: u32) -> io::Result<Relative> {
 
 /// The parent, to be watched. One that is gone already is nobody to wait for (`start` ends like
 /// that), and its pid may by now belong to a process that is younger than this one.
-fn open_parent() -> Option<OwnedHandle> {
+pub fn open_parent() -> Option<OwnedHandle> {
     let own = entry_of(std::process::id()).ok()?;
     let parent = open_process(own.th32ParentProcessID).ok()?;
     let is_older =

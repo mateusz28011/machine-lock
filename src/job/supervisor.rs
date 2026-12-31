@@ -106,6 +106,32 @@ enum Ended {
     Stopped(State),
 }
 
+pub fn cannot_start(error: io::Error) -> String {
+    format!("cannot start the job's supervisor: {error}")
+}
+
+/// Starts the supervisor with these `args`. The end of this process then leaves nothing that leads from
+/// the caller to it.
+#[cfg(windows)]
+pub fn start_from_between(args: &[OsString]) {
+    let started = std::env::current_exe().and_then(|program| {
+        let mut command = std::process::Command::new(program);
+        command.arg(super::SUPERVISE_AFTER_BETWEEN).args(args);
+        command.stdin(Stdio::null()).stderr(Stdio::null());
+        system::start_apart(&mut command)
+    });
+    if let (Err(error), Ok(caller)) = (started, system::standard_output()) {
+        let _ = Word::Refused(cannot_start(error)).say(caller);
+    }
+}
+
+/// However long that takes: a job that comes too late for the caller is refused.
+#[cfg(windows)]
+pub fn supervise_after_between(args: &[OsString]) {
+    system::wait_until_the_parent_is_gone();
+    supervise(args);
+}
+
 /// The whole life of a supervisor. `args` are the time until which the caller listens, the owner, and
 /// then those of `run`.
 pub fn supervise(args: &[OsString]) {
