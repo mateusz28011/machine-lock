@@ -63,6 +63,25 @@ fn a_rule_of_the_project_holds_for_a_job() {
 }
 
 #[test]
+fn a_job_that_comes_too_late_for_its_caller_passes_nobody() {
+    let place = Place::for_jobs();
+    let mut first = place.hold_job(&["--use", "slots=1"], "first");
+    let mut big = place.queue_job(&["--use", "slots=2"], "go", "big");
+    let mut late = place.tool();
+    late.args(["__supervise", "0", "null", "--use", "slots=1"]);
+    late.args(place.helper("go", "late"));
+    let output = late.output().unwrap();
+    let word = String::from_utf8(output.stdout).unwrap();
+    assert!(word.starts_with("refused the job could not"), "{word}");
+    assert_eq!(place.record("big").unwrap()["passed"], 0);
+    place.release("first");
+    for job in [&mut first, &mut big] {
+        job.finish().expect(0, "passed");
+    }
+    assert!(!place.has("late", "started"));
+}
+
+#[test]
 fn a_waiting_job_goes_first_with_a_higher_priority() {
     let place = Place::with("slots 1");
     let first = place.hold(&[], "first");
